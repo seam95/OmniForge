@@ -351,6 +351,13 @@ enum ZcodeLimitsParsing {
         )
     }
 
+    /// 业务层鉴权失败：服务端用 HTTP 200 包裹 `code: 401/403`（如「登录状态已过期」），
+    /// 与 HTTP 层 401/403 同义，需重新登录而非重试。
+    static func requiresReauth(in body: [String: Any]?) -> Bool {
+        guard let code = UsageWindowParsing.numeric(body?["code"]) else { return false }
+        return code == 401 || code == 403
+    }
+
     // MARK: 设备标识（billing 端点强制要求 X-Device-Mid）
 
     /// 从本地文件对象提取设备标识：`onboarding-record.json` / `telemetry-state.json`
@@ -672,6 +679,9 @@ final class ZcodeLimitsFetcher: LimitsFetching {
         }
         guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LimitError.decoding("ZCode \(label) API returned non-JSON")
+        }
+        if ZcodeLimitsParsing.requiresReauth(in: payload) {
+            throw LimitError.reauthRequired
         }
         return payload
     }

@@ -437,6 +437,14 @@ final class ZcodeLimitsFetcherTests: XCTestCase {
         ]), "空白 apiKeyId 视为缺失")
     }
 
+    func test_requiresReauth_mapsBusinessAuthCodes() {
+        XCTAssertTrue(ZcodeLimitsParsing.requiresReauth(in: ["code": 401]))
+        XCTAssertTrue(ZcodeLimitsParsing.requiresReauth(in: ["code": 403]))
+        XCTAssertFalse(ZcodeLimitsParsing.requiresReauth(in: ["code": 0]))
+        XCTAssertFalse(ZcodeLimitsParsing.requiresReauth(in: ["code": 3001]))
+        XCTAssertFalse(ZcodeLimitsParsing.requiresReauth(in: nil))
+    }
+
     func test_projectAccessTokenURL_buildsOrgProjectPath() {
         let location = ZcodeProjectKeyLocation(
             origin: "https://bigmodel.cn", family: "bigmodel", team: false
@@ -583,6 +591,32 @@ final class ZcodeLimitsFetcherTests: XCTestCase {
                 return XCTFail("应为 network，实际 \(error)")
             }
         }
+    }
+
+    func test_codingPlan_tokenIssueBusiness401_throwsReauthRequired() async throws {
+        try writeProjectKeyLayout()
+        URLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/access_tokens") {
+                return .init(
+                    statusCode: 200,
+                    data: Data(#"{"code":401,"msg":"登录状态已过期","success":false}"#.utf8)
+                )
+            }
+            return .init(statusCode: 200, data: self.quotaJSON())
+        }
+        do {
+            _ = try await fetcher.fetchLimits(force: false)
+            XCTFail("业务 401 应抛 reauthRequired")
+        } catch let error as LimitError {
+            XCTAssertEqual(error, .reauthRequired)
+        }
+        XCTAssertFalse(
+            URLProtocolStub.recordedRequests.contains {
+                $0.url?.path.hasSuffix("/quota/limit") == true
+            },
+            "登录过期不得继续请求 quota"
+        )
     }
 
     // MARK: - enc:v2 凭据（ZCode 3.18+）
