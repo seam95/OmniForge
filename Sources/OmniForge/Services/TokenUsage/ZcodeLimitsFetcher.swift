@@ -813,17 +813,37 @@ final class ZcodeLimitsFetcher: LimitsFetching {
     }
 
     /// `credentials.json` 中按域索引的 OAuth access token（`oauth:{family}:access_token`）。
+    ///
+    /// 优先 `oauth:linked_{family}` 内的 `accessToken`：ZCode 刷新关联凭据后只更新该键，
+    /// `oauth:{family}:access_token` 可能仍是旧值（服务端返回业务码 401「登录状态已过期」）。
+    /// linked 缺失时回退旧键。
     private func oauthAccessTokens(at credentialsURL: URL) -> [String: String] {
         guard let parsed = readJSONObject(credentialsURL) else { return [:] }
         var out: [String: String] = [:]
         for family in ["bigmodel", "zai"] {
-            let key = "oauth:\(family):access_token"
-            if let token = decrypted(parsed[key], credentialsURL: credentialsURL)?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            if let token = linkedAccessToken(family: family, parsed: parsed, credentialsURL: credentialsURL) {
                 out[family] = token
             }
         }
         return out
+    }
+
+    private func linkedAccessToken(
+        family: String,
+        parsed: [String: Any],
+        credentialsURL: URL
+    ) -> String? {
+        if let linked = decrypted(parsed["oauth:linked_\(family)"], credentialsURL: credentialsURL),
+           let data = linked.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let token = (object["accessToken"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty {
+            return token
+        }
+        guard let direct = decrypted(parsed["oauth:\(family):access_token"], credentialsURL: credentialsURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty else { return nil }
+        return direct
     }
 
     /// enc:v1 解密（AES-256-GCM，密钥 = sha256(secret)）或明文直通；失败 → nil。

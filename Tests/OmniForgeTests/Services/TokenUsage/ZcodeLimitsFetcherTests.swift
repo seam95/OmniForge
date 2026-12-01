@@ -557,6 +557,35 @@ final class ZcodeLimitsFetcherTests: XCTestCase {
         )
     }
 
+    func test_codingPlan_prefersLinkedBigmodelCredential() async throws {
+        try writeProjectKeyLayout()
+        // ZCode 刷新关联凭据后只更新 oauth:linked_bigmodel，旧 access_token 仍留在文件里
+        // 且已被服务端判过期；签发必须优先用 linked 内的新 token。
+        let credentialsURL = homeDir.appendingPathComponent("v2/credentials.json")
+        var creds = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: credentialsURL)
+        ) as! [String: Any]
+        creds["oauth:linked_bigmodel"] = #"{"accessToken":"access-linked","userId":"u-1","customerId":"c-1"}"#
+        try writeCredentials(String(
+            data: try JSONSerialization.data(withJSONObject: creds),
+            encoding: .utf8
+        )!)
+        URLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/access_tokens") {
+                return .init(statusCode: 200, data: self.projectTokenJSON())
+            }
+            return .init(statusCode: 200, data: self.quotaJSON())
+        }
+        _ = try await fetcher.fetchLimits(force: false)
+        let issue = URLProtocolStub.recordedRequests.first
+        XCTAssertEqual(
+            issue?.value(forHTTPHeaderField: "Authorization"),
+            "Bearer access-linked",
+            "优先用 linked 内的新 token"
+        )
+    }
+
     func test_codingPlan_reusesProjectTokenWithinCache() async throws {
         try writeProjectKeyLayout()
         URLProtocolStub.handler = { request in
