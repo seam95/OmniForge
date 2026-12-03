@@ -34,25 +34,44 @@ final class RuntimeClipboardCaptureSuspender: ClipboardCaptureSuspending {
 }
 
 /// 剪贴板快照：写入型临时操作的备份/恢复单元。
-/// 按条目保存全部可读类型的原始数据；动态/承诺类型不可读取，静默丢弃（业界通行限制）。
+/// 按条目保存可读类型的原始数据；主动跳过敏感/瞬态/动态承诺类型并限制体积上限，
+/// 防止备份时触发源应用昂贵的惰性数据兑现导致主线程阻塞。
 struct PasteboardSnapshot {
+    private static let maxItemCount = 20
+    private static let maxBytesPerType = 10 * 1024 * 1024
+    private static let maxTotalBytes = 20 * 1024 * 1024
+
     private let itemsData: [[NSPasteboard.PasteboardType: Data]]
 
     init(of pasteboard: NSPasteboard) {
         var collected: [[NSPasteboard.PasteboardType: Data]] = []
-        for item in pasteboard.pasteboardItems ?? [] {
+        var totalBytes = 0
+
+        for item in (pasteboard.pasteboardItems ?? []).prefix(Self.maxItemCount) {
             var itemData: [NSPasteboard.PasteboardType: Data] = [:]
             for type in item.types {
+                guard !Self.shouldSkipType(type) else { continue }
                 // 动态类型 data(forType:) 可能触发昂贵解析或失败；失败即放弃该类型。
-                if let data = item.data(forType: type) {
-                    itemData[type] = data
+                guard let data = item.data(forType: type),
+                      data.count <= Self.maxBytesPerType,
+                      totalBytes + data.count <= Self.maxTotalBytes else {
+                    continue
                 }
+                itemData[type] = data
+                totalBytes += data.count
             }
             if !itemData.isEmpty {
                 collected.append(itemData)
             }
         }
         itemsData = collected
+    }
+
+    static func shouldSkipType(_ type: NSPasteboard.PasteboardType) -> Bool {
+        let raw = type.rawValue
+        return raw.hasPrefix("org.nspasteboard.")
+            || raw.hasPrefix("dyn.")
+            || raw.hasPrefix("com.apple.pasteboard.promised-file")
     }
 
     /// 原样写回（clearContents + 逐条目逐类型重建）；空快照只清不写。

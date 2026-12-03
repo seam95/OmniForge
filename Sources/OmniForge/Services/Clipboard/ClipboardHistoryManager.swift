@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import ImageIO
 import Foundation
+import os
 import UniformTypeIdentifiers
 
 /// 剪贴板历史可配置范围与默认值（UI Stepper 与 Manager 共用）。
@@ -56,11 +57,20 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
+    nonisolated private static let logger = Logger(subsystem: "com.omniforge.clipboard", category: "history")
+    nonisolated private static let slowCaptureThresholdSeconds: TimeInterval = 0.5
+
     private let store: ClipboardStore
     private let userDefaults: UserDefaults
     private let pasteboard: PasteboardClient
+    private let captureQueue = DispatchQueue(label: "com.omniforge.clipboard.capture", qos: .utility)
+    private let persistenceQueue = DispatchQueue(label: "com.omniforge.clipboard.persistence", qos: .utility)
     private var pollTimer: Timer?
     private var lastChangeCount: Int?
+    /// 防堆积标志：同一时刻最多允许一轮后台剪贴板采集在途。
+    private(set) var isCaptureInFlight = false
+    /// 代际号：每次 suspend / resume / stop 递增，用于丢弃跨越暂停窗口或停用边界的迟到后台结果。
+    private var captureEpoch: UInt64 = 0
     /// 监控意图标志 — startMonitoring 被调用且未被 stopMonitoring 清除时为 true。
     /// 与 pollTimer 解耦：测试环境下 pollTimer 不会创建，但意图仍可观测。
     private var isMonitoringActive = false
@@ -71,13 +81,32 @@ final class ClipboardHistoryManager: ObservableObject {
     /// 暂停历史采集：临时操作期间的剪贴板变化不进历史。
     func suspendCapture() {
         captureSuspensionCount += 1
+        captureEpoch &+= 1
     }
 
     /// 恢复历史采集；把变更基线拉平到当前值，暂停期间的一切变化被整体丢弃。
     func resumeCapture() {
         captureSuspensionCount = max(0, captureSuspensionCount - 1)
-        if captureSuspensionCount == 0 {
+        captureEpoch &+= 1
+        guard captureSuspensionCount == 0 else { return }
+
+        if isRunningUnitTests {
             lastChangeCount = pasteboard.changeCount
+            return
+        }
+
+        // 生产环境在后台串行队列拉平基线：由于 captureQueue 串行，
+        // 后续 scheduleBackgroundPoll 必然排在本次基线同步之后，主线程无需同步读 NSPasteboard。
+        let expectedEpoch = captureEpoch
+        nonisolated(unsafe) let pasteboard = self.pasteboard
+        captureQueue.async { [weak self] in
+            let currentCount = pasteboard.changeCount
+            Task { @MainActor [weak self] in
+                guard let self, self.captureEpoch == expectedEpoch, self.captureSuspensionCount == 0 else {
+                    return
+                }
+                self.lastChangeCount = currentCount
+            }
         }
     }
 
@@ -139,7 +168,17 @@ final class ClipboardHistoryManager: ObservableObject {
         guard pollTimer == nil else { return }
         isMonitoringActive = true
         guard !isRunningUnitTests else { return }
-        lastChangeCount = pasteboard.changeCount
+        let expectedEpoch = captureEpoch
+        nonisolated(unsafe) let pasteboard = self.pasteboard
+        captureQueue.async { [weak self] in
+            let initialCount = pasteboard.changeCount
+            Task { @MainActor [weak self] in
+                guard let self, self.isMonitoringActive, self.captureEpoch == expectedEpoch else { return }
+                if self.lastChangeCount == nil {
+                    self.lastChangeCount = initialCount
+                }
+            }
+        }
         pollTimer = Timer.scheduledTimer(
             timeInterval: interval,
             target: self,
@@ -151,6 +190,7 @@ final class ClipboardHistoryManager: ObservableObject {
 
     func stopMonitoring() {
         isMonitoringActive = false
+        captureEpoch &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
     }
@@ -180,33 +220,106 @@ final class ClipboardHistoryManager: ObservableObject {
             )
             entries.remove(at: existingIndex)
             entries.insert(moved.lightweight(), at: 0)
-            store.saveEntry(moved)
+            persistEntry(moved)
             return
         }
-        store.saveEntry(entry)                      // 完整写入 DB
+        persistEntry(entry)                          // 完整写入 DB
         entries.insert(entry.lightweight(), at: 0)   // 内存只存轻量版
         pruneAndPersist()
     }
 
+    /// 同步轮询入口（保留供单元测试直接驱动验证采集与分类逻辑）。
     func pollPasteboard() {
         guard captureSuspensionCount == 0 else { return }
-        let changeCount = pasteboard.changeCount
-        if let lastChangeCount, lastChangeCount == changeCount {
+        let app = NSWorkspace.shared.frontmostApplication
+        let outcome = Self.performCapture(
+            pasteboard: pasteboard,
+            expectedLastChangeCount: lastChangeCount,
+            sourceAppBundleID: app?.bundleIdentifier,
+            sourceAppName: app?.localizedName
+        )
+        applyCaptureOutcome(outcome)
+    }
+
+    /// 后台异步轮询入口：生产定时器使用此路径，主线程零剪贴板/图像/DB 阻塞。
+    func scheduleBackgroundPoll(onComplete: (() -> Void)? = nil) {
+        guard isMonitoringActive, captureSuspensionCount == 0, !isCaptureInFlight else {
+            onComplete?()
             return
         }
-        lastChangeCount = changeCount
+        isCaptureInFlight = true
+        let scheduledEpoch = captureEpoch
+        let expectedLastChangeCount = lastChangeCount
+        let app = NSWorkspace.shared.frontmostApplication
+        let sourceAppBundleID = app?.bundleIdentifier
+        let sourceAppName = app?.localizedName
+        nonisolated(unsafe) let pasteboard = self.pasteboard
 
-        // 敏感内容拦截：按 nspasteboard.org 联盟约定，密码管理器（1Password / Bitwarden 等）
-        // 复制密码时会声明 org.nspasteboard.ConcealedType 标记，剪贴板工具不得记录该内容。
-        // 威胁：若不拦截，密码明文会随历史持久化入库，任何能读到历史库的进程都可取回。
-        // 检查必须发生在读取任何剪贴板内容之前（连明文都不进内存）；
-        // 命中时仅推进 lastChangeCount 基线并返回，后续同一变更不再重复判定。
-        if pasteboard.isConcealed {
+        captureQueue.async { [weak self] in
+            let outcome = Self.performCapture(
+                pasteboard: pasteboard,
+                expectedLastChangeCount: expectedLastChangeCount,
+                sourceAppBundleID: sourceAppBundleID,
+                sourceAppName: sourceAppName
+            )
+            Task { @MainActor [weak self] in
+                defer { onComplete?() }
+                guard let self else { return }
+                self.isCaptureInFlight = false
+                guard self.isMonitoringActive,
+                      self.captureSuspensionCount == 0,
+                      self.captureEpoch == scheduledEpoch else {
+                    return
+                }
+                self.applyCaptureOutcome(outcome)
+            }
+        }
+    }
+
+    private func applyCaptureOutcome(_ outcome: CaptureOutcome) {
+        switch outcome {
+        case .unchanged:
+            return
+        case .skipped(let changeCount):
+            lastChangeCount = changeCount
+        case .captured(let changeCount, let entry):
+            lastChangeCount = changeCount
+            if let entry {
+                addEntry(entry)
+            }
+        }
+    }
+
+    private func persistEntry(_ entry: ClipboardEntry) {
+        if isRunningUnitTests {
+            store.saveEntry(entry)
+            storageError = store.storageErrorMessage
             return
         }
+        nonisolated(unsafe) let store = self.store
+        persistenceQueue.async { [weak self] in
+            store.saveEntry(entry)
+            let errorMessage = store.storageErrorMessage
+            Task { @MainActor [weak self] in
+                self?.storageError = errorMessage
+            }
+        }
+    }
 
-        guard let entry = captureEntry() else { return }
-        addEntry(entry)
+    private func persistDeletions(_ ids: Set<UUID>) {
+        if isRunningUnitTests {
+            store.deleteEntries(ids: ids)
+            storageError = store.storageErrorMessage
+            return
+        }
+        nonisolated(unsafe) let store = self.store
+        persistenceQueue.async { [weak self] in
+            store.deleteEntries(ids: ids)
+            let errorMessage = store.storageErrorMessage
+            Task { @MainActor [weak self] in
+                self?.storageError = errorMessage
+            }
+        }
     }
 
     /// 获取条目的完整内容（按需从 DB 加载 blob）
@@ -261,7 +374,7 @@ final class ClipboardHistoryManager: ObservableObject {
         // 增量删除被裁剪的条目
         let removedIDs = Set(before.map(\.id)).subtracting(Set(entries.map(\.id)))
         if !removedIDs.isEmpty {
-            store.deleteEntries(ids: removedIDs)
+            persistDeletions(removedIDs)
         }
     }
 
@@ -272,73 +385,161 @@ final class ClipboardHistoryManager: ObservableObject {
             && lhs.contentHash == rhs.contentHash
     }
 
-    private func captureEntry() -> ClipboardEntry? {
+    private enum CaptureOutcome {
+        case unchanged
+        case skipped(changeCount: Int)
+        case captured(changeCount: Int, entry: ClipboardEntry?)
+    }
+
+    nonisolated private static func performCapture(
+        pasteboard: PasteboardClient,
+        expectedLastChangeCount: Int?,
+        sourceAppBundleID: String?,
+        sourceAppName: String?
+    ) -> CaptureOutcome {
+        let changeCount = pasteboard.changeCount
+        if let expectedLastChangeCount, expectedLastChangeCount == changeCount {
+            return .unchanged
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let declaredTypes = pasteboard.declaredTypes
+
+        // 敏感/瞬态/自动生成内容拦截：按 nspasteboard.org 联盟约定，
+        // 密码管理器或临时生成内容会声明对应标记，剪贴板工具不得记录。
+        // 检查必须发生在读取任何剪贴板内容之前（连明文都不进内存）；
+        // 命中时仅推进 lastChangeCount 基线并返回，后续同一变更不再重复判定。
+        if pasteboard.shouldSkipCapture(forTypes: declaredTypes) {
+            return .skipped(changeCount: changeCount)
+        }
+
+        let entry = captureEntry(
+            from: pasteboard,
+            declaredTypes: declaredTypes,
+            sourceAppBundleID: sourceAppBundleID,
+            sourceAppName: sourceAppName
+        )
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+        if elapsed >= slowCaptureThresholdSeconds {
+            let typeSummary = declaredTypes?.map(\.rawValue).joined(separator: ",") ?? "unknown"
+            logger.warning(
+                "slow pasteboard capture: \(String(format: "%.2f", elapsed), privacy: .public)s, types=[\(typeSummary, privacy: .public)]"
+            )
+        }
+
+        return .captured(changeCount: changeCount, entry: entry)
+    }
+
+    nonisolated private static func captureEntry(
+        from pasteboard: PasteboardClient,
+        declaredTypes: [NSPasteboard.PasteboardType]?,
+        sourceAppBundleID: String?,
+        sourceAppName: String?
+    ) -> ClipboardEntry? {
+        let probeAll = (declaredTypes == nil)
+        let typeSet = declaredTypes.map { Set($0) } ?? []
+
+        let hasImageType = probeAll || declaredTypes?.contains { type in
+            type == .png || type == .tiff || UTType(type.rawValue)?.conforms(to: .image) == true
+        } == true
+        let hasFileURLType = probeAll
+            || typeSet.contains(.fileURL)
+            || typeSet.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+        let hasURLType = probeAll || typeSet.contains(.URL)
+        let hasTextType = probeAll
+            || typeSet.contains(.string)
+            || typeSet.contains(NSPasteboard.PasteboardType("public.text"))
+            || typeSet.contains(NSPasteboard.PasteboardType("NSStringPboardType"))
+        let hasRTFType = probeAll || typeSet.contains(.rtf)
+
         // 图片数据优先于文件 URL：截图工具常见「PNG 数据 + 文件 URL」双写，
         // 按图片归档才有缩略图与图片详情（按文件归档两者皆失，且只能粘回文件引用）。
         // 纯文件复制（无图片数据，如访达里的 .png/.pdf）仍走 .file。
-        if let imageData = pasteboard.readImageData(),
+        if hasImageType,
+           let imageData = pasteboard.readImageData(forTypes: declaredTypes),
            ClipboardImageDownsampler.isDecodable(imageData) {
             return makeEntry(
                 type: .image,
                 preview: "Image",
                 content: .image(imageData),
-                thumbnailData: makeImageThumbnailData(from: imageData)
+                thumbnailData: makeImageThumbnailData(from: imageData),
+                sourceAppBundleID: sourceAppBundleID,
+                sourceAppName: sourceAppName
             )
         }
 
-        let fileURLs = pasteboard.readFileURLs()
-        if !fileURLs.isEmpty {
-            return makeEntry(
-                type: .file,
-                preview: previewForFiles(fileURLs),
-                content: .files(fileURLs)
-            )
+        if hasFileURLType {
+            let fileURLs = pasteboard.readFileURLs()
+            if !fileURLs.isEmpty {
+                return makeEntry(
+                    type: .file,
+                    preview: previewForFiles(fileURLs),
+                    content: .files(fileURLs),
+                    sourceAppBundleID: sourceAppBundleID,
+                    sourceAppName: sourceAppName
+                )
+            }
         }
 
         // public.url 槽位同样要过白名单：源应用（如 Otty）会把「单词+冒号」的
         // 普通文本塞进该槽位，URL(string:) 解析后自动百分号编码会破坏原文
         // （"INFO: …" → "INFO:%20…"）。不过白名单时落回纯文本分支，保住原文。
-        // preview 用槽位原始串而非 absoluteString，避免含非 ASCII 字符的合法 URL 被二次编码。
-        if let urlString = pasteboard.readURLString(),
-           let url = URL(string: urlString),
-           Self.isWhitelistedURL(url) {
-            return makeEntry(
-                type: .url,
-                preview: urlString,
-                content: .url(url)
-            )
+        // 缓存本次读取结果供后续兜底分支复用，避免同一槽位二次 XPC 往返。
+        var cachedURLString: String?
+        if hasURLType {
+            cachedURLString = pasteboard.readURLString()
+            if let urlString = cachedURLString,
+               let url = URL(string: urlString),
+               isWhitelistedURL(url) {
+                return makeEntry(
+                    type: .url,
+                    preview: urlString,
+                    content: .url(url),
+                    sourceAppBundleID: sourceAppBundleID,
+                    sourceAppName: sourceAppName
+                )
+            }
         }
 
-        if let text = pasteboard.readText() {
-            if let url = URL(string: text), Self.isWhitelistedURL(url) {
+        if hasTextType, let text = pasteboard.readText() {
+            if let url = URL(string: text), isWhitelistedURL(url) {
                 return makeEntry(
                     type: .url,
                     preview: text,
-                    content: .url(url)
+                    content: .url(url),
+                    sourceAppBundleID: sourceAppBundleID,
+                    sourceAppName: sourceAppName
                 )
             }
             return makeEntry(
                 type: .text,
                 preview: previewForText(text),
-                content: .text(text)
+                content: .text(text),
+                sourceAppBundleID: sourceAppBundleID,
+                sourceAppName: sourceAppName
             )
         }
 
-        if let rtfData = pasteboard.readRTFData() {
+        if hasRTFType, let rtfData = pasteboard.readRTFData() {
             return makeEntry(
                 type: .rtf,
                 preview: "RTF",
-                content: .rtf(rtfData)
+                content: .rtf(rtfData),
+                sourceAppBundleID: sourceAppBundleID,
+                sourceAppName: sourceAppName
             )
         }
 
         // 兜底：剪贴板只有 public.url 槽位且内容非标准 URL（无纯文本槽位可回退），
-        // 用槽位原始串按纯文本归档，不丢内容。
-        if let urlString = pasteboard.readURLString(), !urlString.isEmpty {
+        // 直接复用前面缓存的槽位原始串按纯文本归档，不丢内容且不重读剪贴板。
+        if let urlString = cachedURLString, !urlString.isEmpty {
             return makeEntry(
                 type: .text,
                 preview: previewForText(urlString),
-                content: .text(urlString)
+                content: .text(urlString),
+                sourceAppBundleID: sourceAppBundleID,
+                sourceAppName: sourceAppName
             )
         }
 
@@ -350,7 +551,7 @@ final class ClipboardHistoryManager: ObservableObject {
     /// 并自动百分号编码（"Re: Meeting tomorrow" → "Re:%20Meeting%20tomorrow"），
     /// 因此不能只看 scheme != nil；https/http 还要求 host 非空（"http://" 残缺串按文本原样保存），
     /// 其余 scheme（如自定义 myapp://）一律归 .text，保证粘贴回原文不被破坏。
-    private static func isWhitelistedURL(_ url: URL) -> Bool {
+    nonisolated private static func isWhitelistedURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         switch scheme {
         case "https", "http":
@@ -363,29 +564,30 @@ final class ClipboardHistoryManager: ObservableObject {
     }
 
     @objc private func handleTimerTick() {
-        pollPasteboard()
+        scheduleBackgroundPoll()
     }
 
-    private func makeEntry(
+    nonisolated private static func makeEntry(
         type: ClipboardContentType,
         preview: String,
         content: ClipboardContent,
-        thumbnailData: Data? = nil
+        thumbnailData: Data? = nil,
+        sourceAppBundleID: String?,
+        sourceAppName: String?
     ) -> ClipboardEntry {
-        let app = NSWorkspace.shared.frontmostApplication
-        return ClipboardEntry(
+        ClipboardEntry(
             id: UUID(),
             createdAt: Date(),
             type: type,
             preview: preview,
-            sourceAppBundleID: app?.bundleIdentifier,
-            sourceAppName: app?.localizedName,
+            sourceAppBundleID: sourceAppBundleID,
+            sourceAppName: sourceAppName,
             content: content,
             thumbnailData: thumbnailData
         )
     }
 
-    private func makeImageThumbnailData(from imageData: Data) -> Data? {
+    nonisolated private static func makeImageThumbnailData(from imageData: Data) -> Data? {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCache: false
         ]
@@ -415,7 +617,7 @@ final class ClipboardHistoryManager: ObservableObject {
         return destinationData as Data
     }
 
-    private func previewForText(_ text: String) -> String {
+    nonisolated private static func previewForText(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count <= 80 {
             return trimmed
@@ -424,7 +626,7 @@ final class ClipboardHistoryManager: ObservableObject {
         return String(trimmed[..<index]) + "…"
     }
 
-    private func previewForFiles(_ urls: [URL]) -> String {
+    nonisolated private static func previewForFiles(_ urls: [URL]) -> String {
         guard let first = urls.first else { return "Files" }
         if urls.count == 1 {
             return first.lastPathComponent
@@ -434,6 +636,8 @@ final class ClipboardHistoryManager: ObservableObject {
 
     private var isRunningUnitTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.processName == "xctest"
+            || NSClassFromString("XCTestCase") != nil
     }
 
     nonisolated static func makeDefaultStore() -> ClipboardStore {

@@ -131,4 +131,23 @@ final class FallbackSelectionCopierTests: XCTestCase {
         XCTAssertEqual(items.first?.string(forType: .string), "文本条目")
         XCTAssertEqual(items.last?.string(forType: .URL), "https://example.com")
     }
+
+    func test_snapshot_skipsTransientAndDynamicTypes() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString("正常文本", forType: .string)
+        item.setData(Data("secret".utf8), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        item.setData(Data("lazy".utf8), forType: NSPasteboard.PasteboardType("dyn.ah62d4rv4gq8y"))
+        pasteboard.writeObjects([item])
+
+        let snapshot = PasteboardSnapshot(of: pasteboard)
+        pasteboard.clearContents()
+        snapshot.restore(to: pasteboard)
+
+        let restored = pasteboard.pasteboardItems?.first
+        XCTAssertEqual(restored?.string(forType: .string), "正常文本")
+        XCTAssertNil(restored?.data(forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType")))
+        XCTAssertNil(restored?.data(forType: NSPasteboard.PasteboardType("dyn.ah62d4rv4gq8y")))
+    }
 }

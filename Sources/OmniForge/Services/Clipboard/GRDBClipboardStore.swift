@@ -8,9 +8,13 @@ final class GRDBClipboardStore: ClipboardStore {
     private static let logger = Logger(subsystem: "com.omniforge.clipboard", category: "store")
 
     private let databaseQueue: DatabaseQueue?
+    private let errorLock = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// 最近一次存储层错误；nil = 健康。init 失败与读写 catch 都会更新，
     /// 由 Manager 透出为界面错误态（不再伪装空库静默丢写）。
-    private(set) var storageErrorMessage: String?
+    var storageErrorMessage: String? {
+        get { errorLock.withLock { $0 } }
+        set { errorLock.withLock { $0 = newValue } }
+    }
 
     init(
         databaseURL: URL,
