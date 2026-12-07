@@ -88,12 +88,15 @@ final class ClipboardHistoryManager: ObservableObject {
         baselineSyncingEpoch == captureEpoch
     }
 
-    /// 本应用自己刚把内容写入系统剪贴板（从历史 / 快捷短语粘贴）：这次变化不是用户复制，
-    /// 不得进入历史。等价于一个零长度的暂停窗口——作废在途的后台采集，并把变更基线
-    /// 拉平到写入后的值。必须在写入完成之后调用。
-    func skipCurrentPasteboardChange() {
+    var isCaptureSuspended: Bool { captureSuspensionCount > 0 }
+
+    /// 执行一次「本应用自己写剪贴板」的操作：期间暂停采集，结束后把基线对齐到写入后的值。
+    /// 暂停必须包住写入本身：写入链路会先关面板，关面板可能跑 runloop 让在途采集回流，
+    /// 写完之后再暂停就来不及了。
+    func performSelfInitiatedPasteboardWrite(_ write: () -> Void) {
         suspendCapture()
-        resumeCapture()
+        defer { resumeCapture() }
+        write()
     }
 
     /// 暂停历史采集：临时操作期间的剪贴板变化不进历史。
@@ -185,6 +188,9 @@ final class ClipboardHistoryManager: ObservableObject {
     func startMonitoring(interval: TimeInterval = 0.4) {
         guard pollTimer == nil else { return }
         isMonitoringActive = true
+        // 重启监控不带着旧的「对齐中」状态：若上次对齐因采集队列被慢读取占住而未完成，
+        // 残留状态会让采集一直停扑。
+        baselineSyncingEpoch = nil
         guard !isRunningUnitTests else { return }
         let expectedEpoch = captureEpoch
         nonisolated(unsafe) let pasteboard = self.pasteboard

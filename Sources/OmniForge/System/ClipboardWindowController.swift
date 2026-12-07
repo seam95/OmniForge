@@ -5,28 +5,16 @@ import SwiftUI
 
 @MainActor
 final class ClipboardWindowController: NSObject, NSWindowDelegate {
-    /// 粘贴入口：决定粘贴成功后对历史的影响。
+    /// 粘贴入口：决定粘贴成功后是否把该条历史置顶。
     enum PasteOrigin {
         case history
         case quickPhrase
     }
 
-    /// 粘贴成功后对历史要做的事。
-    enum HistoryPasteEffect: Equatable {
-        /// 只跳过「自己写回剪贴板」带来的重复。
-        case skipSelfWrite
-        /// 跳过重复，并把该条历史置顶。
-        case skipSelfWriteAndMarkUsed(UUID)
-    }
-
-    /// 从历史面板粘贴过的条目置顶；快捷短语不是从历史里选的，只跳过重复，不动历史。
-    nonisolated static func historyPasteEffect(for origin: PasteOrigin, entry: ClipboardEntry) -> HistoryPasteEffect {
-        switch origin {
-        case .history:
-            return .skipSelfWriteAndMarkUsed(entry.id)
-        case .quickPhrase:
-            return .skipSelfWrite
-        }
+    /// 从历史取的条目置顶；快捷短语不是从历史里选的，不改动历史（即使历史里有相同文本）。
+    /// 跳过「本应用自己写回剪贴板」对所有入口一视同仁，由 pasteEntry 统一承担。
+    nonisolated static func shouldPinEntryPasted(from origin: PasteOrigin) -> Bool {
+        origin == .history
     }
 
     private final class KeyablePanel: NSPanel {
@@ -606,20 +594,26 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         if reactivate != nil {
             PanelKeySuppression.begin()
         }
-        let written = pasteService.paste(
-            entry: entryToPaste,
-            close: { [weak self] in self?.hide() },
-            reactivate: reactivate
-        )
+        // 暂停 → 写入 → 恢复必须包住写入本身：粘贴链路内部会先关面板，
+        // 关面板可能跑 runloop 让在途采集回流，写完之后再暂停就来不及了。
+        var written = false
+        let write = {
+            written = self.pasteService.paste(
+                entry: entryToPaste,
+                close: { [weak self] in self?.hide() },
+                reactivate: reactivate
+            )
+        }
+        if let clipboardHistory {
+            clipboardHistory.performSelfInitiatedPasteboardWrite(write)
+        } else {
+            write()
+        }
         // 未写入（内容未加载）时剪贴板没变化，无需处置历史。
         guard written else { return }
 
-        switch Self.historyPasteEffect(for: origin, entry: entry) {
-        case .skipSelfWrite:
-            clipboardHistory?.skipCurrentPasteboardChange()
-        case .skipSelfWriteAndMarkUsed(let entryID):
-            clipboardHistory?.skipCurrentPasteboardChange()
-            clipboardHistory?.markEntryUsed(entryID)
+        if Self.shouldPinEntryPasted(from: origin) {
+            clipboardHistory?.markEntryUsed(entry.id)
         }
     }
 

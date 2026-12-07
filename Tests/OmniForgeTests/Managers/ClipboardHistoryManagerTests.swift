@@ -262,7 +262,9 @@ final class ClipboardHistoryManagerTests: XCTestCase {
 
     /// 回归：从历史粘贴图片后列表多出一条重复。写回后系统剪贴板里是重新编码的字节，
     /// 摘要与原条目不同，去重兜底接不住；必须从源头识别「这是本应用自己写的」。
-    func test_skipCurrentPasteboardChange_doesNotRecordSelfInitiatedWrite() {
+    /// 关键时序：「暂停 → 写入 → 恢复」必须成对包住写入本身，而不是写完之后再暂停——
+    /// 写入链路内部会先关面板，关面板可能跑 runloop 让在途采集回流。
+    func test_selfInitiatedWrite_suspendsDuringWriteAndDiscardsIt() {
         let pasteboard = FakeHistoryPasteboardClient()
         pasteboard.declaredTypesValue = [.png]
         pasteboard.imageData = Self.tinyPNG(edge: 8)
@@ -278,8 +280,15 @@ final class ClipboardHistoryManagerTests: XCTestCase {
 
         // 粘贴把同一张图写回剪贴板：像素一致，文件字节不同。
         pasteboard.imageData = Self.tinyPNG(edge: 9)
-        pasteboard.changeCountValue = 2
-        manager.skipCurrentPasteboardChange()
+        var suspendedDuringWrite: Bool?
+        manager.performSelfInitiatedPasteboardWrite {
+            suspendedDuringWrite = manager.isCaptureSuspended
+            pasteboard.changeCountValue = 2
+        }
+
+        XCTAssertEqual(suspendedDuringWrite, true, "写入期间必须处于暂停状态")
+        XCTAssertTrue(manager.isPasteboardBaselineSyncing, "写入后基线在后台对齐")
+
         waitUntilBaselineSynced(manager)
         manager.pollPasteboard()
 
@@ -287,8 +296,8 @@ final class ClipboardHistoryManagerTests: XCTestCase {
         XCTAssertEqual(pasteboard.imageReadCount, 1, "跳过后不得再读取内容")
     }
 
-    /// 回归：基线对齐完成前，新一轮后台轮询不得以旧基线启动并把粘贴内容采回。
-    func test_skipCurrentPasteboardChange_skipsPollsUntilBaselineRealigned() {
+    /// 回归：基线对齐完成前，新一轮后台轮询不得以旧基线启动并把写入内容采回。
+    func test_selfInitiatedWrite_skipsPollsUntilBaselineRealigned() {
         let pasteboard = FakeHistoryPasteboardClient()
         pasteboard.declaredTypesValue = [.string]
         pasteboard.text = "用户复制的内容"
@@ -315,8 +324,9 @@ final class ClipboardHistoryManagerTests: XCTestCase {
             _ = releaseRead.wait(timeout: .now() + 5)   // 断言失败提前退出时不阻塞采集队列
         }
         pasteboard.text = "粘贴出去的内容"
-        pasteboard.changeCountValue = 2
-        manager.skipCurrentPasteboardChange()
+        manager.performSelfInitiatedPasteboardWrite {
+            pasteboard.changeCountValue = 2
+        }
         XCTAssertTrue(manager.isPasteboardBaselineSyncing)
         wait(for: [readStarted], timeout: 2.0)
 
@@ -341,6 +351,45 @@ final class ClipboardHistoryManagerTests: XCTestCase {
     }
 
     // MARK: - 最近使用置顶
+
+    /// 回归：基线对齐卡住（采集队列被慢读取占住）后重新开始监控，不得带着旧的「对齐中」状态停摆。
+    func test_startMonitoring_clearsStaleBaselineSync() {
+        let pasteboard = FakeHistoryPasteboardClient()
+        pasteboard.declaredTypesValue = [.string]
+        pasteboard.text = "用户复制"
+        pasteboard.changeCountValue = 1
+        let manager = ClipboardHistoryManager(
+            store: FakeClipboardStore(entries: []),
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_staleSync")!,
+            pasteboard: pasteboard
+        )
+        manager.startMonitoring()
+
+        // 卡住基线读取，把「对齐中」撑开。
+        let readStarted = expectation(description: "baseline read started")
+        let releaseRead = DispatchSemaphore(value: 0)
+        pasteboard.onReadChangeCount = {
+            readStarted.fulfill()
+            _ = releaseRead.wait(timeout: .now() + 5)
+        }
+        manager.performSelfInitiatedPasteboardWrite {}
+        wait(for: [readStarted], timeout: 2.0)
+        XCTAssertTrue(manager.isPasteboardBaselineSyncing)
+
+        manager.stopMonitoring()
+        manager.startMonitoring()
+        defer {
+            releaseRead.signal()
+            manager.stopMonitoring()
+        }
+
+        XCTAssertFalse(manager.isPasteboardBaselineSyncing, "重新开始监控不带着旧的对齐状态")
+        // 采集不应再因残留状态停摆。
+        pasteboard.changeCountValue += 1
+        pasteboard.text = "新复制"
+        manager.pollPasteboard()
+        XCTAssertEqual(manager.entries.map(\.preview), ["新复制"])
+    }
 
     func test_markEntryUsed_movesEntryToTopAndKeepsCopiedAtAndSource() {
         let now = Date()
