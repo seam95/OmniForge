@@ -201,6 +201,39 @@ final class CodexUsageCollectorTests: XCTestCase {
         XCTAssertTrue(submitted.isEmpty, "会话里没有快照 → 不提交")
     }
 
+    func test_scan_extractsSnapshotFromTokenCountEventWithoutInfo() throws {
+        // 官方事件类型里 info 是可选项（TokenCountEvent.info: Option）：被限流等场景可能只带限额、不带用量。
+        var submitted: [ProviderUsageLimits] = []
+        collector.rateLimitSink = { submitted.append($0) }
+        let resetsAt = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
+        try writeRollout(sessionsDir, contents: readLines([
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-08-22T01:50:04Z\",\"payload\":{\"type\":\"token_count\",\"info\":null,"
+                + "\"rate_limits\":{\"plan_type\":\"plus\",\"primary\":{\"used_percent\":91,\"window_minutes\":300,\"resets_at\":\(resetsAt)}}}}",
+        ]))
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+
+        XCTAssertEqual(submitted.count, 1, "无用量信息的事件也要提交限额快照")
+        XCTAssertEqual(submitted.first?.windows[.session]?.usedPercent, 91)
+        XCTAssertEqual(store.totalTokens(), 0, "没有用量信息时不产生计数")
+    }
+
+    func test_scan_malformedRateLimits_stillCountsTokenUsage() throws {
+        // 限额字段结构异常时只丢弃快照，同一行的用量必须照常入桶（用量页签不能因此偏少）。
+        collector.rateLimitSink = { _ in }
+        try writeRollout(sessionsDir, contents: readLines([
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-08-22T01:50:04Z\",\"payload\":{\"type\":\"token_count\","
+                + "\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"total_tokens\":10},\"total_token_usage\":{\"input_tokens\":10,\"total_tokens\":10}},"
+                + "\"rate_limits\":{\"primary\":{\"used_percent\":\"62.0\"}}}}",
+        ]))
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+
+        XCTAssertEqual(store.totalTokens(), 10, "限额字段变样不影响用量统计")
+    }
+
     // MARK: - 端到端：采集器提交的快照经真实限额缓存，成为主动请求失败时的回退
 
     func test_submittedSnapshot_servesAsFallbackWhenLimitsFetchFails() throws {

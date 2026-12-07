@@ -309,6 +309,28 @@ final class CodexUsageProcessingTests: XCTestCase {
         XCTAssertEqual(limits.windows[.weekly]?.usedPercent, 0)
     }
 
+    // MARK: - 限额字段解码失败不得连累同行用量（审查修正）
+
+    func test_rateLimitsMalformed_degradesToNilWithoutBreakingTokenCountDecoding() throws {
+        // 服务端若把限额里的数值改成字符串、或调整嵌套结构：快照丢弃，但同一行的用量必须照常可读——
+        // 整行一次解码，限额字段不能把用量统计一起拖下水。
+        let stringPercent = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"type":"token_count",\
+        "info":{"total_token_usage":{"input_tokens":10,"total_tokens":10}},\
+        "rate_limits":{"primary":{"used_percent":"62.0","window_minutes":300,"resets_at":1792400000}}}}
+        """))
+        XCTAssertEqual(stringPercent.tokenCountResource?.totalTokenUsage?.inputTokens, 10, "数值变字符串：用量字段照常解码")
+        XCTAssertNil(CodexUsageProcessing.rateLimitSnapshot(from: stringPercent), "限额快照降级为空")
+
+        let reshapedReset = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"msg":{"type":"token_count",\
+        "info":{"total_token_usage":{"input_tokens":7,"total_tokens":7}},\
+        "rate_limits":{"primary":{"resets_at":{"seconds":1792400000}}}}}}
+        """))
+        XCTAssertEqual(reshapedReset.tokenCountResource?.totalTokenUsage?.inputTokens, 7, "结构变化（包壳形态）：同样降级")
+        XCTAssertNil(CodexUsageProcessing.rateLimitSnapshot(from: reshapedReset))
+    }
+
     // MARK: - 时间桶与模型名
 
     func test_bucketStart_floorsToUtcHalfHour() {

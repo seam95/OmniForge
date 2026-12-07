@@ -289,14 +289,14 @@ final class CodexUsageCollector: UsageCollecting {
                 state.model = model
             }
         case "event_msg":
-            guard entry.isTokenCountEvent, let resource = entry.tokenCountResource else {
-                return
-            }
-            // 限额快照先于去重判断提取：已见事件里也可能带着更新的服务端数字。
+            guard entry.isTokenCountEvent else { return }
+            // 限额快照只依赖事件类型，不依赖用量信息（官方事件里 info 是可选项），且先于去重判断提取：
+            // 已见事件里也可能带着更新的服务端数字。
             if let snapshot = CodexUsageProcessing.rateLimitSnapshot(from: entry),
                latestRateLimit.map({ snapshot.capturedAt > $0.capturedAt }) ?? true {
                 latestRateLimit = snapshot
             }
+            guard let resource = entry.tokenCountResource else { return }
             let delta = CodexUsageProcessing.delta(
                 last: resource.lastTokenUsage,
                 total: resource.totalTokenUsage,

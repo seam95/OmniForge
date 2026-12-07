@@ -285,6 +285,43 @@ final class TokenUsageLimitsCacheTests: XCTestCase {
         XCTAssertNil(cache.localSnapshot(for: .codex), "带错误态的快照不是服务端下发的有效数字")
     }
 
+    // MARK: - 时钟异常防护（审查修正）
+
+    func test_storeLocalSnapshot_rejectsFutureTimestamp() {
+        let cache = makeCache()
+        cache.storeLocalSnapshot(snapshot(
+            provider: .codex,
+            windows: [.session: window(resetAt: current.addingTimeInterval(3600))],
+            capturedAt: current.addingTimeInterval(2 * 86400)
+        ))
+        XCTAssertNil(cache.localSnapshot(for: .codex), "采集时间在未来一天以上（时钟异常）→ 不写入")
+    }
+
+    func test_storeLocalSnapshot_realSnapshotOverwritesPoisonedFutureOne() throws {
+        // 旧版本可能已把时钟异常的快照写到磁盘：它不得阻止真实快照覆盖，否则永远无法自愈。
+        let cache = makeCache()
+        let poisoned = snapshot(
+            provider: .codex,
+            windows: [.session: window(resetAt: current.addingTimeInterval(3600))],
+            capturedAt: current.addingTimeInterval(10 * 86400)
+        )
+        let url = cache.localSnapshotFileURL(for: .codex)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try JSONEncoder().encode(poisoned).write(to: url)
+
+        let real = snapshot(provider: .codex, windows: [.weekly: window()], capturedAt: current)
+        cache.storeLocalSnapshot(real)
+
+        XCTAssertEqual(
+            TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current }).localSnapshot(for: .codex),
+            real,
+            "真实快照覆盖磁盘上的未来快照"
+        )
+    }
+
     // MARK: 429 冷却持久化
 
     func test_cooldown_persistsAndExpires() {

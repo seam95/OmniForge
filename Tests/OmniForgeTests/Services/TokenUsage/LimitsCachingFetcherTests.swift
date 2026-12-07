@@ -298,6 +298,64 @@ final class LimitsCachingFetcherTests: XCTestCase {
         XCTAssertEqual(cache.localSnapshotReads, [], "成功路径不读本地快照")
     }
 
+    // MARK: - 采用本地快照时沿用 last-good 的附加窗口与重置权益（审查修正）
+
+    private func lastGoodWithExtras(capturedAt: Date) -> ProviderUsageLimits {
+        var lastGood = snapshot(windows: [.session: window()], capturedAt: capturedAt)
+        lastGood.labeledWindows = [
+            LabeledUsageWindow(label: "Spark 5h", window: window(resetAt: now.addingTimeInterval(1800))),
+            LabeledUsageWindow(label: "Spark 7d", window: window(resetAt: now.addingTimeInterval(-60))),
+        ]
+        lastGood.resetBank = UsageResetBank(
+            availableCount: 1,
+            totalEarnedCount: nil,
+            credits: [UsageResetCreditEntry(grantedAt: nil, expiresAt: now.addingTimeInterval(86_400))]
+        )
+        return lastGood
+    }
+
+    func test_networkFailure_preferringLocalSnapshot_inheritsLastGoodExtras() async throws {
+        let cache = FakeLimitsCache()
+        let lastGood = lastGoodWithExtras(capturedAt: now.addingTimeInterval(-2 * 86400))
+        cache.lastGoodSnapshotResult = lastGood
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, local.windows, "主窗口来自更新的本地快照")
+        XCTAssertEqual(result?.labeledWindows?.map(\.label), ["Spark 5h"], "沿用 last-good 的附加窗口；已过重置时间的不再沿用")
+        XCTAssertEqual(result?.resetBank, lastGood.resetBank, "沿用重置权益：卡片行与重置提醒不因换来源而消失")
+        XCTAssertEqual(result?.capturedAt, local.capturedAt)
+    }
+
+    func test_networkFailure_localSnapshotNewerWithoutLastGood_carriesNoExtras() async throws {
+        let cache = FakeLimitsCache()
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, local.windows)
+        XCTAssertNil(result?.labeledWindows, "没有 last-good 可沿用")
+        XCTAssertNil(result?.resetBank)
+    }
+
+    func test_networkFailure_equalCapturedAt_keepsLastGood() async throws {
+        let cache = FakeLimitsCache()
+        let lastGood = lastGoodWithExtras(capturedAt: now.addingTimeInterval(-600))
+        cache.lastGoodSnapshotResult = lastGood
+        cache.localSnapshotResult = localSnapshot(capturedAt: lastGood.capturedAt)
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, lastGood.windows, "采集时间相同 → 保留字段更全的 last-good")
+        XCTAssertEqual(result?.labeledWindows?.map(\.label), ["Spark 5h", "Spark 7d"], "不混入本地快照")
+    }
+
     // MARK: - 工具
 
     private func assertRateLimited(_ issue: LimitError?, retryAt: Date) {

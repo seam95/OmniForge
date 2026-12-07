@@ -49,12 +49,32 @@ struct CodexRolloutEntry: Decodable, Equatable {
                 case type, info
                 case rateLimits = "rate_limits"
             }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                type = try container.decodeIfPresent(String.self, forKey: .type)
+                info = try container.decodeIfPresent(CodexTokenCountResource.self, forKey: .info)
+                rateLimits = try? container.decodeIfPresent(CodexRateLimitSnapshot.self, forKey: .rateLimits)
+            }
         }
 
         enum CodingKeys: String, CodingKey {
             case type, model, id, info, msg
             case modelProvider = "model_provider"
             case rateLimits = "rate_limits"
+        }
+
+        /// 手写解码的唯一理由：限额快照的字段类型与嵌套结构随服务端演进，解码失败只丢快照，
+        /// 不能把同一行的 token 用量一起拖下水（用量页签会静默偏少）。
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            type = try container.decodeIfPresent(String.self, forKey: .type)
+            model = try container.decodeIfPresent(String.self, forKey: .model)
+            id = try container.decodeIfPresent(String.self, forKey: .id)
+            modelProvider = try container.decodeIfPresent(String.self, forKey: .modelProvider)
+            info = try container.decodeIfPresent(CodexTokenCountResource.self, forKey: .info)
+            msg = try container.decodeIfPresent(Msg.self, forKey: .msg)
+            rateLimits = try? container.decodeIfPresent(CodexRateLimitSnapshot.self, forKey: .rateLimits)
         }
     }
 }

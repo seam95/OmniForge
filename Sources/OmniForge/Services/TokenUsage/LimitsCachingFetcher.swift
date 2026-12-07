@@ -68,18 +68,10 @@ final class LimitsCachingFetcher: LimitsFetching {
     /// 标 stale、保留该快照的采集时间并附原错误；两者都没有则返回空窗口错误态。
     private func fallback(issue: LimitError, now: Date) -> ProviderUsageLimits {
         let lastGood = cache.lastGoodSnapshot(for: provider)
-        let local = cache.localSnapshot(for: provider)
-        let candidate: ProviderUsageLimits?
-        switch (lastGood, local) {
-        case let (lastGood?, local?):
-            // 采集时间相同则保留 last-good：它来自主动请求，附带字段更全（重置权益、附加窗口）。
-            candidate = local.capturedAt > lastGood.capturedAt ? local : lastGood
-        case let (lastGood?, nil):
-            candidate = lastGood
-        case let (nil, local?):
-            candidate = local
-        case (nil, nil):
-            candidate = nil
+        // 默认 last-good：采集时间相同时保留它，因为它来自主动请求，字段更全。
+        var candidate = lastGood
+        if let local = cache.localSnapshot(for: provider), local.capturedAt > (lastGood?.capturedAt ?? .distantPast) {
+            candidate = local.inheritingExtras(from: lastGood, now: now)
         }
         guard var copy = candidate else {
             return ProviderUsageLimits(
@@ -96,6 +88,17 @@ final class LimitsCachingFetcher: LimitsFetching {
         }
         copy.stale = true
         copy.issue = issue
+        return copy
+    }
+}
+
+private extension ProviderUsageLimits {
+    /// 本地快照只含主/副两个窗口：采用它当回退时沿用 last-good 的附加窗口（已过重置时间的除外）与重置权益。
+    /// 否则卡片上这些行消失，重置提醒同步也会把附加窗口当成「已消失」撤掉闹钟。
+    func inheritingExtras(from lastGood: ProviderUsageLimits?, now: Date) -> ProviderUsageLimits {
+        var copy = self
+        copy.labeledWindows = lastGood?.labeledWindows?.filter { $0.window.resetAt.map { $0 > now } ?? true }
+        copy.resetBank = lastGood?.resetBank
         return copy
     }
 }

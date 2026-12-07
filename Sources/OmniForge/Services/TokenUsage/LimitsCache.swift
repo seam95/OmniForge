@@ -63,6 +63,8 @@ final class TokenUsageLimitsCache: LimitsCaching {
     static let relativeDirectory = "TokenUsage"
     /// 冷却上限 1 小时（参考 06 `CLAUDE_RATE_LIMIT_MAX_COOLDOWN_SEC`）。
     static let maxCooldown: TimeInterval = 60 * 60
+    /// 本地快照采集时间允许落在未来的上限：超出即视为时钟异常写出的快照。
+    static let maximumClockSkew: TimeInterval = 24 * 60 * 60
 
     private struct CooldownRecord: Codable {
         let retryAt: Date
@@ -121,9 +123,16 @@ final class TokenUsageLimitsCache: LimitsCaching {
     func storeLocalSnapshot(_ limits: ProviderUsageLimits) {
         // 只有服务端下发的有效数字才配当兜底；带错误态或未配置的快照不存。
         guard limits.configured, limits.issue == nil else { return }
-        let windows = LimitsCachePolicy.discardingExpiredWindows(limits.windows, at: now())
+        let current = now()
+        // 会话时间戳来自本机时钟：落在未来的「时钟异常」快照一旦写入，之后所有真实快照都因更旧被拒，
+        // 兜底会被永久占住 —— 不写入，也不让它阻止真实快照覆盖（旧版本可能已写到磁盘）。
+        let latestPlausible = current.addingTimeInterval(Self.maximumClockSkew)
+        guard limits.capturedAt <= latestPlausible else { return }
+        let windows = LimitsCachePolicy.discardingExpiredWindows(limits.windows, at: current)
         guard !windows.isEmpty else { return }
-        if let existing = storedLocalSnapshot(for: limits.provider), existing.capturedAt >= limits.capturedAt {
+        if let existing = storedLocalSnapshot(for: limits.provider),
+           existing.capturedAt >= limits.capturedAt,
+           existing.capturedAt <= latestPlausible {
             return // 回填扫描会连续遇到大量旧快照：采集时间只前进，不倒退。
         }
         var copy = limits
