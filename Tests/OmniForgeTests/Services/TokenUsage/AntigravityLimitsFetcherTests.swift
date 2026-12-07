@@ -225,10 +225,15 @@ final class AntigravityLimitsFetcherTests: XCTestCase {
         var psOutput: String = ""
         var lsofOutput: String = ""
         var agyOutput: String = ""
+        /// 按 launchPath 注入失败，模拟真实 shell 对非零退出的映射（network 错误）。
+        var failuresByLaunchPath: [String: LimitError] = [:]
 
         func run(_ launchPath: String, _ arguments: [String], timeout: TimeInterval) async throws -> String {
             lock.withLock {
                 callsStorage.append(Call(launchPath: launchPath, arguments: arguments))
+            }
+            if let error = failuresByLaunchPath[launchPath] {
+                throw error
             }
             if launchPath.hasSuffix("ps") { return psOutput }
             if launchPath.hasSuffix("lsof") { return lsofOutput }
@@ -598,5 +603,114 @@ final class AntigravityLimitsFetcherTests: XCTestCase {
         let fetcher = makeFetcher(shell: shell, client: FakeLocalClient(), fileExists: { _ in false })
         let limits = try await fetcher.fetchLimits(force: false)
         XCTAssertEqual(limits?.issue, .notRunning)
+    }
+
+    // MARK: - IDE 2.38+ 后台进程不带 CSRF（回归）
+
+    private static let ideLanguageServerPath = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+
+    /// Antigravity 2.38.0 的 IDE 后台进程：不再有 --csrf_token / --extension_server_port，
+    /// 改为 --host_bridge_url + --read_host_bridge_token_from_stdin（令牌走 stdin，命令行拿不到）。
+    private var ideLanguageServerLine: String {
+        "  52428 \(Self.ideLanguageServerPath) --standalone --override_ide_name antigravity --subclient_type hub"
+            + " --override_ide_version 2.38.0 --override_user_agent_name antigravity --https_server_port 0"
+            + " --app_data_dir antigravity --api_server_url https://generativelanguage.googleapis.com"
+            + " --enable_sidecars --host_bridge_url=http://127.0.0.1:60618 --read_host_bridge_token_from_stdin"
+    }
+
+    /// 真实 `agy --print /quota` 输出：从未使用的 Claude 桶 reset_time 为 1970-01-01T00:00:00Z 占位。
+    private let cliQuotaTsv = """
+    Gemini Models\tWeekly Limit Remaining\t98%\t2026-12-14T00:59:19Z
+    Gemini Models\tFive Hour Limit Remaining\t97%\t2026-12-07T05:59:19Z
+    Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z
+    Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z
+    """
+
+    func test_firstMatch_ide238LanguageServer_isDetectedWithoutCsrfToken() {
+        let match = AntigravityProcessProbe.firstMatch(in: "  100 /sbin/launchd\n\(ideLanguageServerLine)")
+        XCTAssertEqual(match?.pid, 52428, "IDE 后台进程带 antigravity 标记 → 判定为运行中")
+        XCTAssertNil(match?.csrfToken, "2.38.0 起命令行不再暴露 CSRF 令牌")
+        XCTAssertNil(match?.extensionPort)
+    }
+
+    func test_fetchLimits_ideLanguageServerWithoutCsrf_runsRealCliInsteadOfLanguageServer() async throws {
+        let shell = FakeShellRunner()
+        shell.psOutput = ideLanguageServerLine
+        shell.agyOutput = cliQuotaTsv
+        // 真实 shell：language_server 不认识 --print /quota，退出码 2。
+        shell.failuresByLaunchPath[Self.ideLanguageServerPath] = .network("\(Self.ideLanguageServerPath) exited 2")
+        let fetcher = makeFetcher(
+            shell: shell,
+            client: FakeLocalClient(),
+            fileExists: { $0 == Self.ideLanguageServerPath || $0 == "/Users/tester/.local/bin/agy" }
+        )
+
+        let limits = try await fetcher.fetchLimits(force: false)
+
+        XCTAssertEqual(limits?.provider, .antigravity)
+        XCTAssertEqual(limits?.issue, nil)
+        XCTAssertEqual(limits?.windows[.session]?.usedPercent, 0, "Cl 5h：从未使用 → 0% 已用")
+        XCTAssertEqual(limits?.windows[.weekly]?.usedPercent, 0, "Cl 7d：从未使用 → 0% 已用")
+        XCTAssertEqual(limits?.labeledWindows?.map(\.label), ["Gm 7d", "Gm 5h"])
+        XCTAssertEqual(limits?.labeledWindows?.first?.window.usedPercent ?? -1, 2, accuracy: 0.5, "Gm 7d：98% 剩余 → 2% 已用")
+        let launched = shell.calls
+            .filter { !$0.launchPath.hasSuffix("ps") && !$0.launchPath.hasSuffix("lsof") }
+            .map(\.launchPath)
+        XCTAssertEqual(launched, ["/Users/tester/.local/bin/agy"], "改用常规位置的 agy 取数")
+    }
+
+    /// 守卫：运行中的进程就是 agy CLI 本身（任意安装位置）时，仍复用其路径。
+    func test_fetchLimits_runningCliAtCustomPath_reusesThatPathAsBinary() async throws {
+        let shell = FakeShellRunner()
+        shell.psOutput = "  50001 /opt/custom/tools/agy\n"
+        shell.agyOutput = cliQuotaTsv
+        let fetcher = makeFetcher(shell: shell, client: FakeLocalClient(), fileExists: { $0 == "/opt/custom/tools/agy" })
+
+        let limits = try await fetcher.fetchLimits(force: false)
+
+        XCTAssertEqual(limits?.issue, nil)
+        XCTAssertEqual(shell.calls.map(\.launchPath).filter { $0.hasSuffix("agy") }, ["/opt/custom/tools/agy"])
+    }
+
+    func test_parseDate_epochPlaceholderString_isTreatedAsNoResetTime() {
+        XCTAssertNil(
+            AntigravityUsageDecoder.parseDate("1970-01-01T00:00:00Z"),
+            "agy 对「从未使用」窗口给出的 1970 占位 → 无重置时间（与数字 0 同口径）"
+        )
+    }
+
+    func test_decodeCliQuotaOutput_untouchedWindowsHaveNoResetTime() throws {
+        let windows = try XCTUnwrap(AntigravityUsageDecoder.decodeCliQuotaOutput(cliQuotaTsv))
+        XCTAssertEqual(windows.map(\.label), ["Cl 7d", "Cl 5h", "Gm 7d", "Gm 5h"])
+        XCTAssertNil(windows[0].window.resetAt, "Cl 7d 100% 剩余：1970 占位不是真实重置时间")
+        XCTAssertNil(windows[1].window.resetAt, "Cl 5h 100% 剩余：同上")
+        XCTAssertEqual(windows[2].window.resetAt, ISO8601DateFormatter().date(from: "2026-12-14T00:59:19Z"))
+    }
+
+    /// 端到端：CLI 取数成功 → 随后 agy 失败 → 回退 last-good 时，未使用的 Claude 窗口
+    /// 不得因 1970 占位被缓存层当成「已过期」丢弃（否则卡片只剩错误行）。
+    func test_cachedCliSnapshot_keepsUntouchedWindowsOnFallback() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omniforge-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TokenUsageLimitsCache(applicationSupportRoot: root)
+        let shell = FakeShellRunner()
+        shell.psOutput = ideLanguageServerLine
+        shell.agyOutput = cliQuotaTsv
+        let inner = makeFetcher(shell: shell, client: FakeLocalClient(), fileExists: { $0 == "/Users/tester/.local/bin/agy" })
+        let fetcher = LimitsCachingFetcher(inner: inner, cache: cache)
+
+        let fresh = try await fetcher.fetchLimits(force: false)
+        XCTAssertEqual(fresh?.issue, nil)
+        XCTAssertEqual(fresh?.windows[.session]?.usedPercent, 0)
+
+        // agy 偶发非零退出（真机可见退出码 1）→ 取数失败 → 回退 last-good。
+        shell.failuresByLaunchPath["/Users/tester/.local/bin/agy"] = .network("agy exited 1")
+        let fallback = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(fallback?.stale, true)
+        XCTAssertEqual(fallback?.issue, .network("agy exited 1"))
+        XCTAssertEqual(fallback?.windows[.session]?.usedPercent, 0, "未使用的 Claude 5h 窗口保留在回退快照中")
+        XCTAssertEqual(fallback?.windows[.weekly]?.usedPercent, 0, "未使用的 Claude 7d 窗口保留在回退快照中")
     }
 }

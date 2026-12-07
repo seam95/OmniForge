@@ -354,7 +354,12 @@ enum AntigravityUsageDecoder {
             if let double = Double(string), double > 0 {
                 return Date(timeIntervalSince1970: double)
             }
-            return UsageTimestampSanitizer.isoDate(string)
+            // 1970-01-01T00:00:00Z 是 agy CLI 对「窗口从未使用、无重置计划」给出的占位，
+            // 与数字 0 同样视作 nil：否则缓存层会把它当成「已过期」而丢弃窗口。
+            guard let date = UsageTimestampSanitizer.isoDate(string), date.timeIntervalSince1970 > 0 else {
+                return nil
+            }
+            return date
         }
         return nil
     }
@@ -392,10 +397,10 @@ enum AntigravityProcessProbe {
     static func matches(_ commandLine: String) -> Bool {
         let raw = commandLine
         let lower = raw.lowercased()
-        let executable = firstCommandToken(raw).split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
+        let executable = executableName(of: raw)
 
         // agy CLI 二进制本身以 server 运行（basename 匹配，绝对路径不误判）。
-        if executable == "agy" || executable == "agy.exe" { return true }
+        if isCliExecutableName(executable) { return true }
 
         // IDE language_server：必须伴随 antigravity 特征标记，避免误认 Windsurf 等兄弟产品。
         let hasLangServerBinary = executable == "language_server"
@@ -409,6 +414,16 @@ enum AntigravityProcessProbe {
             raw.range(of: "--override_ide_name(?:=|\\s+[\"']?)antigravity\\b", options: [.regularExpression, .caseInsensitive]) != nil
 
         return hasLangServerBinary && hasMarker
+    }
+
+    /// 命令行首段（可执行路径）的文件名：`/x/bin/agy` → `agy`。
+    static func executableName(of commandLine: String) -> String {
+        firstCommandToken(commandLine).split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
+    }
+
+    /// 是否为 agy CLI 二进制的文件名。
+    static func isCliExecutableName(_ name: String) -> Bool {
+        name == "agy" || name == "agy.exe"
     }
 
     /// 从命令行提取 flag 值（`--flag value` / `--flag=value`）。
@@ -527,7 +542,8 @@ final class AntigravityLimitsFetcher: LimitsFetching {
             }
         }
 
-        // ③ 无 CSRF token（agy CLI 场景）或 Connect-RPC 失败 → 降级 CLI 直接取数
+        // ③ 无 CSRF token（agy CLI 以 server 运行；或 IDE 2.38+ 的 language_server 不再在命令行
+        //    暴露令牌）或 Connect-RPC 失败 → 降级 CLI 直接取数
         do {
             if let cliLimits = try await fetchViaCli(runningCommand: match.command) {
                 return cliLimits
@@ -554,8 +570,13 @@ final class AntigravityLimitsFetcher: LimitsFetching {
             return binaryOverride
         }
         if let runningCommand {
+            // 仅当运行中的进程就是 agy CLI 本身时才复用其路径。IDE 的 language_server（2.38+ 不再
+            // 暴露 CSRF 令牌，必走本分支）不是 CLI：拿它执行 /quota 会以非零码退出，被误报为网络错误。
+            let isCliBinary = AntigravityProcessProbe.isCliExecutableName(
+                AntigravityProcessProbe.executableName(of: runningCommand)
+            )
             let candidate = AntigravityProcessProbe.firstCommandToken(runningCommand)
-            if candidate.hasPrefix("/") && fileExists(candidate) {
+            if isCliBinary, candidate.hasPrefix("/"), fileExists(candidate) {
                 return candidate
             }
         }
