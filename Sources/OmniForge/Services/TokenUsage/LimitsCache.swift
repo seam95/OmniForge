@@ -34,6 +34,12 @@ protocol LimitsCaching: AnyObject {
     func lastGoodSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits?
     /// 成功快照：写内存（按 TTL/reset 计算到期）+ 磁盘原子写 + 清 429 冷却。
     func storeSuccess(_ limits: ProviderUsageLimits)
+    /// 本地快照（会话日志里服务端下发的限额，如 Codex 的 token_count 事件）：内存优先、其次磁盘，
+    /// 读取时丢弃已过期窗口；无或窗口全过期 → nil。
+    func localSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits?
+    /// 记录本地快照：仅当采集时间晚于已存快照，且至少一个窗口未过重置时间；磁盘原子写。
+    /// 主动请求成功时不读不写（它是失败回退的候选，不参与正常路径）。
+    func storeLocalSnapshot(_ limits: ProviderUsageLimits)
     /// 未配置：清空该 provider 的内存与磁盘 last-good。
     func storeNotConfigured(_ provider: TokenUsageProvider)
     /// 记录 429 冷却（持久化到磁盘，时长上限 1 小时）。
@@ -75,6 +81,8 @@ final class TokenUsageLimitsCache: LimitsCaching {
     /// 必须加锁；磁盘文件本身是原子写，无需持锁。
     private let memoryLock = NSLock()
     private var memory: [TokenUsageProvider: MemoryEntry] = [:]
+    /// 本地快照的内存副本（无 TTL：它不是「新鲜缓存」，只是失败回退的候选，按采集时间择新）。
+    private var localSnapshots: [TokenUsageProvider: ProviderUsageLimits] = [:]
 
     init(
         applicationSupportRoot: URL = TokenUsageLimitsCache.defaultApplicationSupportDirectory,
@@ -98,15 +106,47 @@ final class TokenUsageLimitsCache: LimitsCaching {
     }
 
     func lastGoodSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits? {
-        var candidate: ProviderUsageLimits?
         memoryLock.lock()
-        if let entry = memory[provider] {
-            candidate = entry.limits
-        }
+        let cached = memory[provider]?.limits
         memoryLock.unlock()
-        if candidate == nil, let disk = loadLastGood(from: lastGoodFileURL(for: provider)) {
-            candidate = disk
+        return usableSnapshot(cached ?? loadSnapshot(from: lastGoodFileURL(for: provider)))
+    }
+
+    // MARK: 本地快照
+
+    func localSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits? {
+        usableSnapshot(storedLocalSnapshot(for: provider))
+    }
+
+    func storeLocalSnapshot(_ limits: ProviderUsageLimits) {
+        // 只有服务端下发的有效数字才配当兜底；带错误态或未配置的快照不存。
+        guard limits.configured, limits.issue == nil else { return }
+        let windows = LimitsCachePolicy.discardingExpiredWindows(limits.windows, at: now())
+        guard !windows.isEmpty else { return }
+        if let existing = storedLocalSnapshot(for: limits.provider), existing.capturedAt >= limits.capturedAt {
+            return // 回填扫描会连续遇到大量旧快照：采集时间只前进，不倒退。
         }
+        var copy = limits
+        copy.windows = windows
+        copy.stale = false
+        memoryLock.lock()
+        localSnapshots[limits.provider] = copy
+        memoryLock.unlock()
+        if let data = try? JSONEncoder().encode(copy) {
+            try? writeAtomically(data, to: localSnapshotFileURL(for: limits.provider))
+        }
+    }
+
+    /// 已存本地快照的原始值（内存优先，其次磁盘；不过滤过期窗口，仅用于采集时间比较）。
+    private func storedLocalSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits? {
+        memoryLock.lock()
+        let cached = localSnapshots[provider]
+        memoryLock.unlock()
+        return cached ?? loadSnapshot(from: localSnapshotFileURL(for: provider))
+    }
+
+    /// 丢弃已过重置时间的窗口；窗口全过期 → nil（last-good 与本地快照共用）。
+    private func usableSnapshot(_ candidate: ProviderUsageLimits?) -> ProviderUsageLimits? {
         guard var copy = candidate else { return nil }
         copy.windows = LimitsCachePolicy.discardingExpiredWindows(copy.windows, at: now())
         guard !copy.windows.isEmpty else { return nil }
@@ -133,8 +173,10 @@ final class TokenUsageLimitsCache: LimitsCaching {
     func storeNotConfigured(_ provider: TokenUsageProvider) {
         memoryLock.lock()
         memory[provider] = nil
+        localSnapshots[provider] = nil
         memoryLock.unlock()
         try? fileManager.removeItem(at: lastGoodFileURL(for: provider))
+        try? fileManager.removeItem(at: localSnapshotFileURL(for: provider))
         clearCooldown(for: provider)
     }
 
@@ -183,9 +225,14 @@ final class TokenUsageLimitsCache: LimitsCaching {
         directoryURL.appendingPathComponent("\(provider.rawValue)-usage-rate-limit.json", isDirectory: false)
     }
 
+    /// 本地快照文件名（会话日志里服务端下发的限额，失败回退时与 last-good 择新）。
+    func localSnapshotFileURL(for provider: TokenUsageProvider) -> URL {
+        directoryURL.appendingPathComponent("\(provider.rawValue)-usage-limits-local-snapshot.json", isDirectory: false)
+    }
+
     // MARK: - 原子写（tmp + rename，文件 0600 / 目录 0700）
 
-    private func loadLastGood(from url: URL) -> ProviderUsageLimits? {
+    private func loadSnapshot(from url: URL) -> ProviderUsageLimits? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(ProviderUsageLimits.self, from: data)
     }

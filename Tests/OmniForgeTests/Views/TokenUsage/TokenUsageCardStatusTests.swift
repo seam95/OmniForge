@@ -140,4 +140,111 @@ final class TokenUsageCardStatusTests: XCTestCase {
         )
         XCTAssertEqual(caption, "Antigravity not running · relaunch to refresh")
     }
+
+    // MARK: - 回退旧缓存时标明数据时间（网络 / 解码 / 限频）
+
+    private var cachedAt20261205: Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 10, minute: 19))!
+    }
+
+    private var cacheStamp: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d HH:mm"
+        return formatter.string(from: cachedAt20261205)
+    }
+
+    func test_errorCaption_networkWithCachedAt_includesCacheTimestamp() {
+        let caption = TokenUsageFormat.errorCaption(
+            for: .network("The request timed out."),
+            now: Date(),
+            strings: Strings.zhHans,
+            provider: .codex,
+            cachedAt: cachedAt20261205
+        )
+        XCTAssertEqual(caption, "网络错误 · 显示为 \(cacheStamp) 缓存，可重试", "错误详情字符串不进入文案")
+    }
+
+    func test_errorCaption_decodingWithCachedAt_includesCacheTimestamp() {
+        let caption = TokenUsageFormat.errorCaption(
+            for: .decoding("bad payload"),
+            now: Date(),
+            strings: Strings.zhHans,
+            cachedAt: cachedAt20261205
+        )
+        XCTAssertEqual(caption, "暂时无法获取 · 显示为 \(cacheStamp) 缓存，可重试")
+    }
+
+    func test_errorCaption_rateLimitedWithCachedAt_appendsCacheTimestamp() {
+        let now = Date()
+        let retryAt = now.addingTimeInterval(5 * 60)
+        let caption = TokenUsageFormat.errorCaption(
+            for: .rateLimited(retryAt: retryAt),
+            now: now,
+            strings: Strings.zhHans,
+            cachedAt: cachedAt20261205
+        )
+        let retryTime = TokenUsageFormat.exactTime(max(retryAt, now), strings: Strings.zhHans)
+        XCTAssertEqual(caption, "请求过于频繁，\(retryTime) 前可重试 · 显示为 \(cacheStamp) 缓存")
+    }
+
+    func test_errorCaption_withoutCachedAt_keepsExistingCopy() {
+        XCTAssertEqual(
+            TokenUsageFormat.errorCaption(for: .network("x"), now: Date(), strings: Strings.zhHans, cachedAt: nil),
+            "网络错误 · 可重试",
+            "纯错误态（无回退数据）文案不变"
+        )
+        XCTAssertEqual(
+            TokenUsageFormat.errorCaption(for: .decoding("x"), now: Date(), strings: Strings.zhHans, cachedAt: nil),
+            "暂时无法获取 · 可重试"
+        )
+    }
+
+    func test_errorCaption_withCachedAt_english() {
+        let now = Date()
+        XCTAssertEqual(
+            TokenUsageFormat.errorCaption(
+                for: .network("The request timed out."),
+                now: now,
+                strings: Strings.en,
+                cachedAt: cachedAt20261205
+            ),
+            "Network error · showing cache from \(cacheStamp), retry available"
+        )
+        let retryAt = now.addingTimeInterval(5 * 60)
+        let retryTime = TokenUsageFormat.exactTime(max(retryAt, now), strings: Strings.en)
+        XCTAssertEqual(
+            TokenUsageFormat.errorCaption(
+                for: .rateLimited(retryAt: retryAt),
+                now: now,
+                strings: Strings.en,
+                cachedAt: cachedAt20261205
+            ),
+            "Rate limited, retry before \(retryTime) · showing cache from \(cacheStamp)"
+        )
+    }
+
+    func test_fallbackCapturedAt_onlyWhenStaleWindowsAreShown() {
+        let capturedAt = Date(timeIntervalSince1970: 1_792_000_000)
+        var limits = ProviderUsageLimits(
+            provider: .codex,
+            configured: true,
+            subscriptionStatus: .active,
+            planLabel: nil,
+            windows: sessionWindow(),
+            confidence: .official,
+            capturedAt: capturedAt,
+            stale: true,
+            issue: .network("timed out")
+        )
+        XCTAssertEqual(TokenUsageFormat.fallbackCapturedAt(for: limits), capturedAt, "展示回退窗口 → 标注采集时间")
+
+        limits.stale = false
+        XCTAssertNil(TokenUsageFormat.fallbackCapturedAt(for: limits), "新鲜数据不是回退，不标")
+
+        limits.stale = true
+        limits.windows = [:]
+        XCTAssertNil(TokenUsageFormat.fallbackCapturedAt(for: limits), "纯错误态没有数据可标：不得把失败时刻当成缓存时间")
+    }
 }

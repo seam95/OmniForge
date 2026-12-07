@@ -193,8 +193,11 @@ enum TokenUsageFormat {
     }
 
     /// 错误条说明文案（卡片体为空时使用）。
-    /// `provider`/`cachedAt` 仅服务于 .notRunning：点名主体并标注缓存采集时间，
-    /// 消解「余量条还在却提示未运行」的矛盾感；缺省回退通用文案。
+    ///
+    /// `provider` 仅服务于 .notRunning：点名主体。
+    /// `cachedAt` = 正在展示的回退数据（last-good 或本地快照）的采集时间：所有回退类错误都会
+    /// 把它写进文案（如「网络错误 · 显示为 12/5 10:19 缓存，可重试」），消解「数字还在却报错」
+    /// 以及「数字是几天前的却不自知」的矛盾感；缺省时不带时间。
     static func errorCaption(
         for issue: LimitError,
         now: Date,
@@ -207,21 +210,45 @@ enum TokenUsageFormat {
             return strings.tokenReauthHint
         case .rateLimited(let retryAt):
             let retryTime = max(retryAt, now)
+            if let cachedAt {
+                return String(
+                    format: strings.tokenErrorRateLimitedCachedFormat,
+                    exactTime(retryTime, strings: strings),
+                    cacheStamp(cachedAt)
+                )
+            }
             return String(format: strings.tokenRateLimitedCaptionFormat, exactTime(retryTime, strings: strings))
         case .network:
+            if let cachedAt {
+                return String(format: strings.tokenErrorCachedFormat, strings.tokenErrorNetwork, cacheStamp(cachedAt))
+            }
             return strings.tokenErrorNetwork + " · " + strings.tokenErrorRetryableHint
         case .decoding:
+            if let cachedAt {
+                return String(format: strings.tokenErrorCachedFormat, strings.tokenErrorTransient, cacheStamp(cachedAt))
+            }
             return strings.tokenErrorTransient + " · " + strings.tokenErrorRetryableHint
         case .notRunning:
             guard let provider else {
                 return strings.tokenErrorNotRunning + " · " + strings.tokenErrorNotRunningHint
             }
             if let cachedAt {
-                let stamp = differentDayTimeFormatter.string(from: cachedAt)
-                return String(format: strings.tokenErrorNotRunningCachedFormat, provider.displayName, stamp)
+                return String(format: strings.tokenErrorNotRunningCachedFormat, provider.displayName, cacheStamp(cachedAt))
             }
             return String(format: strings.tokenErrorNotRunningNamedFormat, provider.displayName)
         }
+    }
+
+    /// 错误行应标注的回退数据采集时间：仅当卡片确实在展示回退窗口（stale 且有窗口）时才有值。
+    /// 纯错误态没有数据可标 —— 否则会把「刚才失败的时刻」当成缓存时间写进文案。
+    static func fallbackCapturedAt(for limits: ProviderUsageLimits) -> Date? {
+        guard limits.stale, !limits.windows.isEmpty else { return nil }
+        return limits.capturedAt
+    }
+
+    /// 回退数据的采集时间（跨天也只到分钟，如「12/5 10:19」）。
+    private static func cacheStamp(_ date: Date) -> String {
+        differentDayTimeFormatter.string(from: date)
     }
 
     // MARK: - 限额行纯函数（#11 视觉口径对齐）

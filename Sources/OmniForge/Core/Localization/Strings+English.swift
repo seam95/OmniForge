@@ -1070,6 +1070,8 @@ extension Strings {
         tokenErrorNotRunningHint: "launch the app to resume",
         tokenErrorNotRunningNamedFormat: "%@ not running · relaunch to refresh",
         tokenErrorNotRunningCachedFormat: "%@ not running · showing cache from %@, relaunch to refresh",
+        tokenErrorCachedFormat: "%@ · showing cache from %@, retry available",
+        tokenErrorRateLimitedCachedFormat: "Rate limited, retry before %@ · showing cache from %@",
         tokenBackfilling: "Calculating historical usage…",
         tokenResetInApproxFormat: "Resets at %@",
         tokenPaceOver: "Will run out at current pace",

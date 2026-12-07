@@ -257,8 +257,8 @@ struct TokenUsageLimitCardView: View {
     // MARK: - 错误态
 
     private func errorRow(_ issue: LimitError) -> some View {
-        // stale 快照保留 last-good 的 capturedAt，作为缓存时间写进文案。
-        let cachedAt = limits.stale ? limits.capturedAt : nil
+        // 正在展示回退窗口时，把该数据的采集时间写进文案（纯错误态不带时间）。
+        let cachedAt = TokenUsageFormat.fallbackCapturedAt(for: limits)
         let caption = TokenUsageFormat.errorCaption(
             for: issue,
             now: now,

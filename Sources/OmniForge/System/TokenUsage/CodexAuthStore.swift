@@ -98,9 +98,13 @@ enum CodexPlanExtractor {
 
     /// 显示用套餐名：`free/none/unknown/invalid` 不可显示 → nil（参考 isDisplayablePlanType）。
     static func displayablePlan(accessToken: String?, idToken: String?) -> String? {
-        guard let raw = rawPlan(accessToken: accessToken, idToken: idToken), !raw.isEmpty else {
-            return nil
-        }
+        guard let raw = rawPlan(accessToken: accessToken, idToken: idToken) else { return nil }
+        return displayablePlanName(fromRaw: raw)
+    }
+
+    /// 原始套餐名 → 显示名；不可显示的档位 → nil。令牌声明与会话日志快照的 `plan_type` 共用此口径。
+    static func displayablePlanName(fromRaw raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
         switch raw.lowercased() {
         case "free", "none", "unknown", "invalid": return nil
         default: return PlanLabelNormalizer.normalize(raw)

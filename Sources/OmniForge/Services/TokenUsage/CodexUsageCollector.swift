@@ -4,20 +4,24 @@ import Foundation
 /// Codex 用量采集器（A 类本地 JSONL）。
 ///
 /// 管线：目录监听信号 + 5 分钟定时兜底 → 串行队列扫描 →
-/// rollout JSONL 增量读（inode/offset 游标）→ 行解码（只取事件身份/用量字段）→
+/// rollout JSONL 增量读（inode/offset 游标）→ 行解码（只取事件身份/用量/限额数值字段）→
 /// (session, timestamp, 用量签名) 去重 key → cached 减法归一化 →
-/// 半小时桶聚合（累计快照 upsert，共用 GRDB store）→ 通知管理器刷新快照。
+/// 半小时桶聚合（累计快照 upsert，共用 GRDB store）→ 通知管理器刷新快照；
+/// 同一轮里把采集时间最新的服务端限额快照（token_count 事件的 rate_limits）交给 `rateLimitSink`。
 ///
 /// 数据源（参考 01/08）：`~/.codex/sessions/**/rollout-*.jsonl` + `archived_sessions/`；
 /// `CODEX_HOME` 可覆盖。
 ///
-/// 隐私红线（SPEC 2.6）：行解码只接触 type/timestamp/payload 的身份与 usage/模型字段；
+/// 隐私红线（SPEC 2.6）：行解码只接触 type/timestamp/payload 的身份、usage 与限额数值字段；
 /// prompt、消息正文与会话内容从不读取、绝不落盘。
 final class CodexUsageCollector: UsageCollecting {
     let provider: TokenUsageProvider = .codex
 
     var onUsageDidChange: ((TokenUsageProvider) -> Void)?
     var onBackfillStateChange: ((Bool) -> Void)?
+    /// 每轮扫描结束提交一次「采集时间最新的服务端限额快照」；在扫描串行队列上调用，
+    /// 未设置时不提交。生产接线把它交给限额缓存，作为主动请求失败时的回退兜底。
+    var rateLimitSink: ((ProviderUsageLimits) -> Void)?
 
     /// 定时兜底间隔（SPEC 5.6：5 分钟）。
     static let defaultScanInterval: TimeInterval = 5 * 60
@@ -200,6 +204,8 @@ final class CodexUsageCollector: UsageCollecting {
         // 同一事务落库；提交失败不推进任何进度，下轮从旧游标重读重算——
         // 此前游标先落库、桶写入失败时该段增量永久丢失。
         var commit = ScanCommit()
+        // 本轮扫描到的、采集时间最新的服务端限额快照（与文件扫描顺序无关）。
+        var latestRateLimit: ProviderUsageLimits?
 
         for fileURL in files {
             let cursor = cursors[fileURL.path]
@@ -217,12 +223,25 @@ final class CodexUsageCollector: UsageCollecting {
                 isStreamStart: cursor == nil || outcome.reset
             )
             for line in outcome.lines {
-                processLine(line, decoder: decoder, aggregator: aggregator, seen: &seen, newSeen: &newSeen, state: &state)
+                processLine(
+                    line,
+                    decoder: decoder,
+                    aggregator: aggregator,
+                    seen: &seen,
+                    newSeen: &newSeen,
+                    state: &state,
+                    latestRateLimit: &latestRateLimit
+                )
             }
             var updatedCursor = outcome.cursor
             updatedCursor.model = state.currentModel == CodexUsageProcessing.defaultModel ? nil : state.currentModel
             cursors[fileURL.path] = updatedCursor
             commit.cursors[fileURL.path] = updatedCursor
+        }
+
+        // 快照提交放在落库之前：即使本次 commitScan 失败，服务端下发的限额数字也不该丢。
+        if let latestRateLimit, let rateLimitSink {
+            rateLimitSink(latestRateLimit)
         }
 
         commit.buckets = aggregator.drainTouched()
@@ -240,14 +259,16 @@ final class CodexUsageCollector: UsageCollecting {
         }
     }
 
-    /// 单行处理：坏行跳过；身份/用量字段解码；token_count → 增量入桶（去重 + cached 减法）。
+    /// 单行处理：坏行跳过；身份/用量/限额字段解码；token_count → 增量入桶（去重 + cached 减法），
+    /// 并记住本轮采集时间最新的限额快照。
     private func processLine(
         _ line: String,
         decoder: JSONDecoder,
         aggregator: UsageAggregator,
         seen: inout Set<String>,
         newSeen: inout Set<String>,
-        state: inout FileScanState
+        state: inout FileScanState,
+        latestRateLimit: inout ProviderUsageLimits?
     ) {
         // 预筛：无关事件（正文/工具调用等）不触碰解码器（隐私最小化 + 性能）。
         guard line.contains("token_count") || line.contains("turn_context") || line.contains("session_meta") else {
@@ -270,6 +291,11 @@ final class CodexUsageCollector: UsageCollecting {
         case "event_msg":
             guard entry.isTokenCountEvent, let resource = entry.tokenCountResource else {
                 return
+            }
+            // 限额快照先于去重判断提取：已见事件里也可能带着更新的服务端数字。
+            if let snapshot = CodexUsageProcessing.rateLimitSnapshot(from: entry),
+               latestRateLimit.map({ snapshot.capturedAt > $0.capturedAt }) ?? true {
+                latestRateLimit = snapshot
             }
             let delta = CodexUsageProcessing.delta(
                 last: resource.lastTokenUsage,

@@ -1151,6 +1151,10 @@ struct Strings: Equatable {
     let tokenErrorNotRunningNamedFormat: String
     /// 未运行 + 展示 last-good 缓存：点名 provider 并附缓存采集时间。
     let tokenErrorNotRunningCachedFormat: String
+    /// 网络 / 解码错误 + 正在展示回退缓存：第 1 个参数为错误标题，第 2 个为缓存采集时间。
+    let tokenErrorCachedFormat: String
+    /// 限频 + 正在展示回退缓存：第 1 个参数为可重试时间，第 2 个为缓存采集时间。
+    let tokenErrorRateLimitedCachedFormat: String
     let tokenBackfilling: String
     let tokenResetInApproxFormat: String
     let tokenPaceOver: String

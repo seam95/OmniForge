@@ -197,6 +197,118 @@ final class CodexUsageProcessingTests: XCTestCase {
         XCTAssertEqual(meta?.payload?.modelProvider, "openai")
     }
 
+    // MARK: - 限额快照（token_count 事件的 rate_limits，服务端随响应下发并写入会话日志）
+
+    func test_rateLimitSnapshot_decodesPayloadRateLimits_andMapsWindows() throws {
+        let entry = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-05T02:19:33.119Z","payload":{"type":"token_count",\
+        "info":{"total_token_usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}},\
+        "rate_limits":{"limit_id":"codex","limit_name":"Codex","plan_type":"plus",\
+        "primary":{"used_percent":62.0,"window_minutes":300,"resets_at":1792400000},\
+        "secondary":{"used_percent":18.0,"window_minutes":10080,"resets_at":1799900000},\
+        "credits":{"has_credits":false,"unlimited":false},"individual_limit":null,\
+        "spend_control_reached":false,"rate_limit_reached_type":null}}}
+        """))
+
+        let limits = try XCTUnwrap(CodexUsageProcessing.rateLimitSnapshot(from: entry))
+
+        XCTAssertEqual(limits.provider, .codex)
+        XCTAssertEqual(limits.windows[.session]?.usedPercent, 62, "primary → session 槽")
+        XCTAssertEqual(limits.windows[.weekly]?.usedPercent, 18, "secondary → weekly 槽")
+        XCTAssertEqual(limits.windows[.session]?.windowSeconds, 18000, "300 分钟 → 18000 秒")
+        XCTAssertEqual(limits.windows[.weekly]?.windowSeconds, 604800, "10080 分钟 → 604800 秒")
+        XCTAssertEqual(limits.windows[.session]?.resetAt, Date(timeIntervalSince1970: 1_792_400_000))
+        XCTAssertEqual(limits.windows[.weekly]?.resetAt, Date(timeIntervalSince1970: 1_799_900_000))
+        XCTAssertEqual(limits.planLabel, "Plus")
+        XCTAssertEqual(limits.subscriptionStatus, .active)
+        XCTAssertEqual(
+            limits.capturedAt,
+            UsageTimestampSanitizer.isoDate("2026-12-05T02:19:33.119Z"),
+            "capturedAt = 事件时间（服务端下发该数字的时刻，保留毫秒）"
+        )
+        XCTAssertEqual(limits.confidence, .observed, "来自本地会话文件，不是 API 直读")
+        XCTAssertEqual(limits.configured, true)
+        XCTAssertNil(limits.issue)
+        XCTAssertFalse(limits.stale)
+    }
+
+    func test_rateLimitSnapshot_readsPayloadMsgFallback() throws {
+        let entry = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"msg":{"type":"token_count",\
+        "info":{"total_token_usage":{"input_tokens":1,"total_tokens":1}},\
+        "rate_limits":{"plan_type":"pro","primary":{"used_percent":5,"window_minutes":300,"resets_at":1792400000}}}}}
+        """))
+
+        let limits = try XCTUnwrap(CodexUsageProcessing.rateLimitSnapshot(from: entry))
+
+        XCTAssertEqual(limits.planLabel, "Pro")
+        XCTAssertEqual(limits.windows[.session]?.usedPercent, 5)
+        XCTAssertNil(limits.windows[.weekly], "只有 primary → weekly 槽为空")
+    }
+
+    func test_rateLimitSnapshot_missingPiecesReturnNil() throws {
+        XCTAssertNil(
+            CodexUsageProcessing.rateLimitSnapshot(from: try XCTUnwrap(CodexRolloutEntry.from(json: """
+            {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"type":"token_count",\
+            "info":{"total_token_usage":{"input_tokens":1,"total_tokens":1}}}}
+            """))),
+            "事件不带 rate_limits → nil"
+        )
+        XCTAssertNil(
+            CodexUsageProcessing.rateLimitSnapshot(from: try XCTUnwrap(CodexRolloutEntry.from(json: """
+            {"type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus",\
+            "primary":{"used_percent":1,"window_minutes":300,"resets_at":1792400000}}}}
+            """))),
+            "无事件时间 → 无法确定采集时刻，不采用"
+        )
+        XCTAssertNil(
+            CodexUsageProcessing.rateLimitSnapshot(from: try XCTUnwrap(CodexRolloutEntry.from(json: """
+            {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"type":"token_count",\
+            "rate_limits":{"plan_type":"plus","credits":{"has_credits":true}}}}
+            """))),
+            "两个窗口都缺失 → nil"
+        )
+        XCTAssertNil(
+            CodexUsageProcessing.rateLimitSnapshot(from: try XCTUnwrap(CodexRolloutEntry.from(json: """
+            {"type":"turn_context","timestamp":"2026-12-05T02:19:33Z","payload":{"model":"gpt-5-codex",\
+            "rate_limits":{"primary":{"used_percent":1,"window_minutes":300,"resets_at":1792400000}}}}
+            """))),
+            "非 token_count 事件不采用"
+        )
+    }
+
+    func test_rateLimitSnapshot_freePlanAndUnsetValuesAreNormalized() throws {
+        // 本机真实形态（free 账号）：30 天窗口、resets_at 为 0、credits 无余额。
+        let entry = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-04T02:23:13.119Z","payload":{"type":"token_count",\
+        "info":{"total_token_usage":{"input_tokens":1,"total_tokens":1}},\
+        "rate_limits":{"limit_id":"codex","plan_type":"free","primary":{"used_percent":0.0,\
+        "window_minutes":43200,"resets_at":0},"secondary":null}}}
+        """))
+
+        let limits = try XCTUnwrap(CodexUsageProcessing.rateLimitSnapshot(from: entry))
+
+        XCTAssertNil(limits.planLabel, "free 不显示套餐名（与主动请求口径一致）")
+        XCTAssertEqual(limits.subscriptionStatus, .unknown)
+        XCTAssertEqual(limits.windows[.session]?.usedPercent, 0)
+        XCTAssertEqual(limits.windows[.session]?.windowSeconds, 2_592_000, "43200 分钟 → 30 天")
+        XCTAssertNil(limits.windows[.session]?.resetAt, "resets_at 为 0 → 无重置时间")
+        XCTAssertNil(limits.windows[.weekly])
+    }
+
+    func test_rateLimitSnapshot_clampsOutOfRangePercent() throws {
+        let entry = try XCTUnwrap(CodexRolloutEntry.from(json: """
+        {"type":"event_msg","timestamp":"2026-12-05T02:19:33Z","payload":{"type":"token_count",\
+        "rate_limits":{"primary":{"used_percent":120,"window_minutes":300,"resets_at":1792400000},\
+        "secondary":{"used_percent":-3,"window_minutes":10080,"resets_at":1799900000}}}}
+        """))
+
+        let limits = try XCTUnwrap(CodexUsageProcessing.rateLimitSnapshot(from: entry))
+
+        XCTAssertEqual(limits.windows[.session]?.usedPercent, 100)
+        XCTAssertEqual(limits.windows[.weekly]?.usedPercent, 0)
+    }
+
     // MARK: - 时间桶与模型名
 
     func test_bucketStart_floorsToUtcHalfHour() {

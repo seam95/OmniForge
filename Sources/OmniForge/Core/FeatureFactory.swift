@@ -571,6 +571,8 @@ struct FeatureFactory {
         let usageStore = GRDBUsageStore(databaseURL: GRDBUsageStore.defaultDatabaseURL)
         let claudeCollector = ClaudeUsageCollector(store: usageStore)
         let codexCollector = CodexUsageCollector(store: usageStore)
+        // 会话日志里服务端下发的限额快照 → 限额缓存：主动请求失败时与 last-good 按采集时间择新。
+        codexCollector.rateLimitSink = { [cache] in cache.storeLocalSnapshot($0) }
         // Kimi wire.jsonl 增量（模型持久化游标）。
         let kimiCollector = KimiUsageCollector(store: usageStore)
         // #09：Cursor 云端账单 CSV 定时轮询（非实时；无本地日志，无监听/游标）。

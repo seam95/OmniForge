@@ -201,6 +201,103 @@ final class LimitsCachingFetcherTests: XCTestCase {
         XCTAssertTrue(cache.clearedProviders.contains(.claude), "未配置时清空该 provider 缓存")
     }
 
+    // MARK: - 本地快照兜底（主动请求失败时与 last-good 按采集时间择新）
+
+    private func localSnapshot(capturedAt: Date) -> ProviderUsageLimits {
+        var local = snapshot(
+            windows: [.weekly: window(resetAt: now.addingTimeInterval(3600))],
+            capturedAt: capturedAt
+        )
+        local.confidence = .observed
+        return local
+    }
+
+    func test_networkFailure_prefersNewerLocalSnapshot() async throws {
+        let cache = FakeLimitsCache()
+        cache.lastGoodSnapshotResult = snapshot(windows: [.session: window()], capturedAt: now.addingTimeInterval(-2 * 86400))
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, local.windows, "本地快照更新 → 改用它")
+        XCTAssertEqual(result?.capturedAt, local.capturedAt, "采集时间跟随所用快照")
+        XCTAssertEqual(result?.issue, .network("timed out"), "仍保留原错误，卡片保留错误行")
+        XCTAssertEqual(result?.stale, true)
+    }
+
+    func test_networkFailure_keepsLastGoodWhenLocalSnapshotIsOlder() async throws {
+        let cache = FakeLimitsCache()
+        let lastGood = snapshot(windows: [.session: window()], capturedAt: now.addingTimeInterval(-600))
+        cache.lastGoodSnapshotResult = lastGood
+        cache.localSnapshotResult = localSnapshot(capturedAt: now.addingTimeInterval(-2 * 86400))
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, lastGood.windows, "本地快照更旧 → 仍用 last-good")
+        XCTAssertEqual(result?.capturedAt, lastGood.capturedAt)
+        XCTAssertEqual(result?.issue, .network("timed out"))
+    }
+
+    func test_networkFailureWithoutLastGood_fallsBackToLocalSnapshot() async throws {
+        let cache = FakeLimitsCache()
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("timed out"))])
+
+        let result = try await fetcher.fetchLimits(force: false)
+
+        XCTAssertEqual(result?.windows, local.windows, "没有 last-good 时本地快照兜底，而不是纯错误态")
+        XCTAssertEqual(result?.capturedAt, local.capturedAt)
+        XCTAssertEqual(result?.issue, .network("timed out"))
+        XCTAssertEqual(result?.stale, true)
+    }
+
+    func test_rateLimitedFallback_alsoPrefersNewerLocalSnapshot() async throws {
+        let cache = FakeLimitsCache()
+        cache.cooldownResult = now.addingTimeInterval(300)
+        cache.lastGoodSnapshotResult = snapshot(windows: [.session: window()], capturedAt: now.addingTimeInterval(-2 * 86400))
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let (fetcher, _) = make(cache: cache, results: [.failure(LimitError.network("should not be hit"))])
+
+        let result = try await fetcher.fetchLimits(force: true)
+
+        XCTAssertEqual(result?.windows, local.windows, "429 冷却回退同样按采集时间择新")
+        XCTAssertEqual(result?.capturedAt, local.capturedAt)
+        assertRateLimited(result?.issue, retryAt: cache.cooldownResult!)
+    }
+
+    func test_issueSnapshotFallback_alsoPrefersNewerLocalSnapshot() async throws {
+        // 取数器直接返回带 issue 的快照（如 Antigravity「未运行」）时同样走回退择新。
+        let cache = FakeLimitsCache()
+        cache.lastGoodSnapshotResult = nil
+        let local = localSnapshot(capturedAt: now.addingTimeInterval(-600))
+        cache.localSnapshotResult = local
+        let errored = snapshot(windows: [:], issue: .notRunning, stale: false)
+        let (fetcher, _) = make(cache: cache, results: [.success(errored)])
+
+        let result = try await fetcher.fetchLimits(force: false)
+
+        XCTAssertEqual(result?.windows, local.windows)
+        XCTAssertEqual(result?.issue, .notRunning)
+        XCTAssertEqual(result?.stale, true)
+    }
+
+    func test_success_doesNotReadLocalSnapshot() async throws {
+        let cache = FakeLimitsCache()
+        cache.localSnapshotResult = localSnapshot(capturedAt: now.addingTimeInterval(-60))
+        let fresh = snapshot(windows: [.session: window()], capturedAt: now)
+        let (fetcher, _) = make(cache: cache, results: [.success(fresh)])
+
+        let result = try await fetcher.fetchLimits(force: false)
+
+        XCTAssertEqual(result, fresh, "主动请求成功时行为不变")
+        XCTAssertEqual(cache.localSnapshotReads, [], "成功路径不读本地快照")
+    }
+
     // MARK: - 工具
 
     private func assertRateLimited(_ issue: LimitError?, retryAt: Date) {

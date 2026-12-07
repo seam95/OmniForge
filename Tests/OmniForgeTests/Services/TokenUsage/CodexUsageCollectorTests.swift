@@ -97,19 +97,36 @@ final class CodexUsageCollectorTests: XCTestCase {
     private func tokenCountLine(
         last: [String: Int]?,
         total: [String: Int],
-        timestamp: String = "2026-08-22T01:50:04Z"
+        timestamp: String = "2026-08-22T01:50:04Z",
+        rateLimits: [String: Any]? = nil
     ) -> String {
         let info: [String: Any] = (last.map { ["last_token_usage": $0] } ?? [:])
             .merging(["total_token_usage": total]) { _, new in new }
+        var payload: [String: Any] = [
+            "type": "token_count",
+            "info": info,
+        ]
+        if let rateLimits {
+            payload["rate_limits"] = rateLimits
+        }
         let json = try! JSONSerialization.data(withJSONObject: [
             "type": "event_msg",
             "timestamp": timestamp,
-            "payload": [
-                "type": "token_count",
-                "info": info,
-            ] as [String: Any],
+            "payload": payload as [String: Any],
         ])
         return String(decoding: json, as: UTF8.self)
+    }
+
+    /// token_count 事件携带的服务端限额快照（官方 CLI 随响应写入会话日志）。
+    /// 重置时间默认取未来一小时：回退侧会丢弃已过重置时间的窗口。
+    private func rateLimits(
+        usedPercent: Double,
+        resetsAt: Double = Date().addingTimeInterval(3600).timeIntervalSince1970
+    ) -> [String: Any] {
+        [
+            "plan_type": "plus",
+            "primary": ["used_percent": usedPercent, "window_minutes": 300, "resets_at": resetsAt],
+        ]
     }
 
     private func usageDict(input: Int = 0, cached: Int = 0, creation: Int? = nil, output: Int = 0, total: Int) -> [String: Int] {
@@ -119,6 +136,111 @@ final class CodexUsageCollectorTests: XCTestCase {
         ]
         if let creation { dict["cache_creation_input_tokens"] = creation }
         return dict
+    }
+
+    // MARK: - 限额快照（token_count 事件的 rate_limits；主动请求失败时的本地兜底）
+
+    func test_scan_submitsNewestRateLimitSnapshotOncePerCycle() throws {
+        var submitted: [ProviderUsageLimits] = []
+        collector.rateLimitSink = { submitted.append($0) }
+        // 文件按路径排序扫描：最新快照在先扫描的文件里，后扫描的是更旧的快照。
+        try writeRollout(sessionsDir, name: "rollout-2026-08-22-aaaaaaaa-2222-3333-4444-555555555555.jsonl", contents: readLines([
+            tokenCountLine(last: usageDict(input: 10, total: 10), total: usageDict(input: 10, total: 10), timestamp: "2026-08-22T02:30:00Z", rateLimits: rateLimits(usedPercent: 70)),
+        ]))
+        try writeRollout(sessionsDir, name: "rollout-2026-08-22-bbbbbbbb-2222-3333-4444-555555555555.jsonl", contents: readLines([
+            tokenCountLine(last: usageDict(input: 10, total: 10), total: usageDict(input: 10, total: 10), timestamp: "2026-08-22T01:50:04Z", rateLimits: rateLimits(usedPercent: 10)),
+            tokenCountLine(last: usageDict(input: 10, total: 10), total: usageDict(input: 20, total: 20), timestamp: "2026-08-22T02:10:00Z", rateLimits: rateLimits(usedPercent: 40)),
+        ]))
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 && self.usageChanges == 1 }
+
+        XCTAssertEqual(submitted.count, 1, "每轮扫描只提交一次")
+        XCTAssertEqual(submitted.first?.provider, .codex)
+        XCTAssertEqual(submitted.first?.windows[.session]?.usedPercent, 70, "取采集时间最新的快照，与扫描顺序无关")
+        XCTAssertEqual(submitted.first?.capturedAt, ISO8601DateFormatter().date(from: "2026-08-22T02:30:00Z"))
+        XCTAssertEqual(submitted.first?.planLabel, "Plus")
+    }
+
+    func test_incrementalScan_submitsSnapshotFromNewBytesOnly() throws {
+        var submitted: [ProviderUsageLimits] = []
+        collector.rateLimitSink = { submitted.append($0) }
+        let file = try writeRollout(sessionsDir, contents: readLines([
+            tokenCountLine(last: usageDict(input: 10, total: 10), total: usageDict(input: 10, total: 10), timestamp: "2026-08-22T01:50:04Z", rateLimits: rateLimits(usedPercent: 10)),
+        ]))
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+        XCTAssertEqual(submitted.map { $0.windows[.session]?.usedPercent }, [10])
+
+        try appendText(readLines([
+            tokenCountLine(last: usageDict(input: 5, total: 5), total: usageDict(input: 15, total: 15), timestamp: "2026-08-22T01:56:00Z", rateLimits: rateLimits(usedPercent: 25)),
+        ]), to: file)
+        watcher.simulateChange()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 2 }
+
+        XCTAssertEqual(submitted.map { $0.windows[.session]?.usedPercent }, [10, 25], "增量扫描只提交新增字节里的快照")
+    }
+
+    func test_scan_withoutRateLimitsOrWithoutSink_isNoOp() throws {
+        collector.rateLimitSink = nil
+        try writeRollout(sessionsDir, contents: readLines([
+            tokenCountLine(last: usageDict(input: 10, total: 10), total: usageDict(input: 10, total: 10)),
+        ]))
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 10, "未设置出口时用量统计照常")
+
+        var submitted: [ProviderUsageLimits] = []
+        collector.rateLimitSink = { submitted.append($0) }
+        watcher.simulateChange()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 2 }
+        XCTAssertTrue(submitted.isEmpty, "会话里没有快照 → 不提交")
+    }
+
+    // MARK: - 端到端：采集器提交的快照经真实限额缓存，成为主动请求失败时的回退
+
+    func test_submittedSnapshot_servesAsFallbackWhenLimitsFetchFails() throws {
+        let limitsRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CodexUsageCollectorLimitsCache_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: limitsRoot) }
+        let cache = TokenUsageLimitsCache(applicationSupportRoot: limitsRoot)
+        let codexCollector = CodexUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            archivedDirectory: archivedDir,
+            scheduler: scheduler,
+            watcher: watcher
+        )
+        // 与 FeatureFactory 相同的接线。
+        codexCollector.rateLimitSink = { [cache] in cache.storeLocalSnapshot($0) }
+        try writeRollout(sessionsDir, contents: readLines([
+            tokenCountLine(
+                last: usageDict(input: 10, total: 10),
+                total: usageDict(input: 10, total: 10),
+                timestamp: "2026-08-22T01:50:04Z",
+                rateLimits: rateLimits(usedPercent: 33)
+            ),
+        ]))
+        codexCollector.start()
+        codexCollector.waitForIdle()
+        pumpUntil { codexCollector.scanCount == 1 }
+
+        // 主动请求失败（如 chatgpt.com 不可达）→ 回退应拿到会话里的快照，而不是纯错误态。
+        let failing = StubLimitsFetcher(provider: .codex, results: [.failure(LimitError.network("timed out"))])
+        let fetcher = LimitsCachingFetcher(inner: failing, cache: cache)
+        let fetched = expectation(description: "fetch")
+        Task {
+            let result = try? await fetcher.fetchLimits(force: true)
+            XCTAssertEqual(result?.windows[.session]?.usedPercent, 33, "回退使用会话日志里的服务端快照")
+            XCTAssertEqual(result?.issue, .network("timed out"), "错误行保留")
+            XCTAssertEqual(result?.stale, true)
+            fetched.fulfill()
+        }
+        wait(for: [fetched], timeout: 2)
     }
 
     // MARK: - 回填

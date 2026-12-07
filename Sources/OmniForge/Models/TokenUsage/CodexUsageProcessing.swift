@@ -20,6 +20,11 @@ struct CodexRolloutEntry: Decodable, Equatable {
         payload?.info ?? payload?.msg?.info
     }
 
+    /// token_count 事件携带的服务端限额快照：`payload.rate_limits`（新版本）或 `payload.msg.rate_limits`（包壳兼容）。
+    var rateLimitSnapshot: CodexRateLimitSnapshot? {
+        payload?.rateLimits ?? payload?.msg?.rateLimits
+    }
+
     struct Payload: Decodable, Equatable {
         let type: String?
         /// turn_context：当前模型。
@@ -32,15 +37,24 @@ struct CodexRolloutEntry: Decodable, Equatable {
         let info: CodexTokenCountResource?
         /// 部分版本把 token_count 包在 payload.msg 内。
         let msg: Msg?
+        /// token_count 事件携带的服务端限额快照。
+        let rateLimits: CodexRateLimitSnapshot?
 
         struct Msg: Decodable, Equatable {
             let type: String?
             let info: CodexTokenCountResource?
+            let rateLimits: CodexRateLimitSnapshot?
+
+            enum CodingKeys: String, CodingKey {
+                case type, info
+                case rateLimits = "rate_limits"
+            }
         }
 
         enum CodingKeys: String, CodingKey {
             case type, model, id, info, msg
             case modelProvider = "model_provider"
+            case rateLimits = "rate_limits"
         }
     }
 }
@@ -75,6 +89,35 @@ struct CodexTokenCounts: Decodable, Equatable {
         case outputTokens = "output_tokens"
         case reasoningOutputTokens = "reasoning_output_tokens"
         case totalTokens = "total_tokens"
+    }
+}
+
+// MARK: - 限额快照（token_count 事件的服务端限额数字）
+
+/// token_count 事件携带的服务端限额快照 — 只声明套餐与两个窗口的数值字段。
+///
+/// 官方 Codex CLI 在每次模型响应后把该快照写入会话日志；`credits` / `individual_limit` /
+/// `spend_control_reached` 等其余键由 JSONDecoder 直接丢弃（隐私红线：不含会话内容）。
+struct CodexRateLimitSnapshot: Decodable, Equatable {
+    let planType: String?
+    let primary: Window?
+    let secondary: Window?
+
+    enum CodingKeys: String, CodingKey {
+        case planType = "plan_type"
+        case primary, secondary
+    }
+
+    struct Window: Decodable, Equatable {
+        let usedPercent: Double?
+        let windowMinutes: Double?
+        let resetsAt: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case usedPercent = "used_percent"
+            case windowMinutes = "window_minutes"
+            case resetsAt = "resets_at"
+        }
     }
 }
 
@@ -222,9 +265,70 @@ enum CodexUsageProcessing {
 
     /// 行时间戳 → UTC 半小时桶起点（参考 02 `toUtcHalfHourStart`）。
     static func bucketStart(from timestamp: String?) -> Date? {
-        guard let timestamp, !timestamp.isEmpty else { return nil }
-        guard let date = UsageTimestampSanitizer.isoDate(timestamp) else { return nil }
+        guard let date = eventDate(from: timestamp) else { return nil }
         return UsageTimestampSanitizer.halfHourBucket(fromSeconds: date.timeIntervalSince1970)
+    }
+
+    /// 行时间戳 → 事件时刻（ISO8601，带/不带小数秒）；缺失或非法 → nil。
+    static func eventDate(from timestamp: String?) -> Date? {
+        guard let timestamp, !timestamp.isEmpty else { return nil }
+        return UsageTimestampSanitizer.isoDate(timestamp)
+    }
+
+    // MARK: 限额快照
+
+    /// token_count 事件的服务端限额快照 → 限额快照（主动请求失败时的本地兜底来源）。
+    ///
+    /// 口径：`primary` → session 槽、`secondary` → weekly 槽（与 wham 解码的位置兜底一致，
+    /// `window_minutes` 仅换算为窗口时长）；`capturedAt` 取事件时间（服务端下发该数字的时刻）。
+    /// 非 token_count 事件、无事件时间或两个窗口都缺失时返回 nil，调用方不采用。
+    static func rateLimitSnapshot(from entry: CodexRolloutEntry) -> ProviderUsageLimits? {
+        guard entry.isTokenCountEvent, let snapshot = entry.rateLimitSnapshot,
+              let capturedAt = eventDate(from: entry.timestamp) else {
+            return nil
+        }
+        var windows: [LimitWindowKind: UsageWindow] = [:]
+        if let window = rateLimitWindow(from: snapshot.primary) { windows[.session] = window }
+        if let window = rateLimitWindow(from: snapshot.secondary) { windows[.weekly] = window }
+        guard !windows.isEmpty else { return nil }
+        let planLabel = CodexPlanExtractor.displayablePlanName(fromRaw: snapshot.planType)
+        return ProviderUsageLimits(
+            provider: .codex,
+            configured: true,
+            subscriptionStatus: planLabel != nil ? .active : .unknown,
+            planLabel: planLabel,
+            windows: windows,
+            confidence: .observed,
+            capturedAt: capturedAt,
+            stale: false,
+            issue: nil
+        )
+    }
+
+    /// 单个限额窗口：已用百分比夹到 0…100（非有限值 → nil）；`resets_at` 大于 0 才作为重置时间。
+    private static func rateLimitWindow(from window: CodexRateLimitSnapshot.Window?) -> UsageWindow? {
+        guard let window, let usedPercent = UsageWindowParsing.clampPercent(window.usedPercent) else { return nil }
+        let resetAt: Date?
+        if let resetsAt = window.resetsAt, resetsAt.isFinite, resetsAt > 0 {
+            resetAt = Date(timeIntervalSince1970: resetsAt)
+        } else {
+            resetAt = nil
+        }
+        let windowSeconds: Double?
+        if let minutes = window.windowMinutes, minutes.isFinite, minutes > 0 {
+            windowSeconds = minutes * 60
+        } else {
+            windowSeconds = nil
+        }
+        return UsageWindow(
+            usedPercent: usedPercent,
+            resetAt: resetAt,
+            limit: nil,
+            used: nil,
+            remaining: nil,
+            unit: nil,
+            windowSeconds: windowSeconds
+        )
     }
 
     /// 模型名：trim 后非空，否则回退 `unknown`。

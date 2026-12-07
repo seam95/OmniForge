@@ -1070,6 +1070,8 @@ extension Strings {
         tokenErrorNotRunningHint: "启动应用后自动恢复",
         tokenErrorNotRunningNamedFormat: "%@ 未运行 · 启动后自动更新",
         tokenErrorNotRunningCachedFormat: "%@ 未运行 · 显示为 %@ 缓存，启动后自动更新",
+        tokenErrorCachedFormat: "%@ · 显示为 %@ 缓存，可重试",
+        tokenErrorRateLimitedCachedFormat: "请求过于频繁，%@ 前可重试 · 显示为 %@ 缓存",
         tokenBackfilling: "正在统计历史用量…",
         tokenResetInApproxFormat: "重置于 %@",
         tokenPaceOver: "按当前步速将提前用尽",

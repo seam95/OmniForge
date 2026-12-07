@@ -152,6 +152,22 @@ final class FakeLimitsCache: LimitsCaching {
         clearedProviders.insert(provider)
     }
 
+    var localSnapshotResult: ProviderUsageLimits?
+
+    /// 每次回退择新时读取（测试断言「仅失败回退时才读本地快照」）。
+    private(set) var localSnapshotReads: [TokenUsageProvider] = []
+
+    private(set) var storedLocalSnapshots: [ProviderUsageLimits] = []
+
+    func localSnapshot(for provider: TokenUsageProvider) -> ProviderUsageLimits? {
+        localSnapshotReads.append(provider)
+        return localSnapshotResult
+    }
+
+    func storeLocalSnapshot(_ limits: ProviderUsageLimits) {
+        storedLocalSnapshots.append(limits)
+    }
+
     func storeRateLimit(for provider: TokenUsageProvider, retryAt: Date) {
         storedRateLimits[provider, default: []].append(retryAt)
     }

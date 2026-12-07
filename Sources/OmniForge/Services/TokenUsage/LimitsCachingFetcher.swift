@@ -1,10 +1,11 @@
 import Foundation
 
-/// 限额取数缓存装饰器 — 在原始取数器外加「内存 TTL / 磁盘 last-good / 429 冷却持久化」（参考 06）。
+/// 限额取数缓存装饰器 — 在原始取数器外加「内存 TTL / 磁盘 last-good / 本地快照兜底 / 429 冷却持久化」（参考 06）。
 ///
 /// 语义（#03 决策）：
 /// - `force`（手动刷新）穿透内存新鲜缓存，但**不能**穿透 429 冷却；
-/// - 网络/解码失败回退 last-good 快照并标 `stale`（保留 `capturedAt`）；
+/// - 网络/解码失败回退 last-good 快照并标 `stale`（保留 `capturedAt`）；last-good 与
+///   本地快照（会话日志里服务端下发的限额）同时存在时取采集时间较新者；
 /// - 429 结果写冷却文件，冷却期跳过上游并回退 last-good；
 /// - `reauthRequired` 短路回抛：不回退、不覆盖缓存。
 final class LimitsCachingFetcher: LimitsFetching {
@@ -63,24 +64,38 @@ final class LimitsCachingFetcher: LimitsFetching {
         }
     }
 
-    /// 失败回退：优先 last-good 快照（标 stale、保留 capturedAt），否则空窗口错误态。
+    /// 失败回退：last-good 与本地快照（会话日志里服务端下发的限额）按采集时间取较新者，
+    /// 标 stale、保留该快照的采集时间并附原错误；两者都没有则返回空窗口错误态。
     private func fallback(issue: LimitError, now: Date) -> ProviderUsageLimits {
-        if let lastGood = cache.lastGoodSnapshot(for: provider) {
-            var copy = lastGood
-            copy.stale = true
-            copy.issue = issue
-            return copy
+        let lastGood = cache.lastGoodSnapshot(for: provider)
+        let local = cache.localSnapshot(for: provider)
+        let candidate: ProviderUsageLimits?
+        switch (lastGood, local) {
+        case let (lastGood?, local?):
+            // 采集时间相同则保留 last-good：它来自主动请求，附带字段更全（重置权益、附加窗口）。
+            candidate = local.capturedAt > lastGood.capturedAt ? local : lastGood
+        case let (lastGood?, nil):
+            candidate = lastGood
+        case let (nil, local?):
+            candidate = local
+        case (nil, nil):
+            candidate = nil
         }
-        return ProviderUsageLimits(
-            provider: provider,
-            configured: true,
-            subscriptionStatus: .unknown,
-            planLabel: nil,
-            windows: [:],
-            confidence: .official,
-            capturedAt: now,
-            stale: true,
-            issue: issue
-        )
+        guard var copy = candidate else {
+            return ProviderUsageLimits(
+                provider: provider,
+                configured: true,
+                subscriptionStatus: .unknown,
+                planLabel: nil,
+                windows: [:],
+                confidence: .official,
+                capturedAt: now,
+                stale: true,
+                issue: issue
+            )
+        }
+        copy.stale = true
+        copy.issue = issue
+        return copy
     }
 }

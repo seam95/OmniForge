@@ -84,7 +84,7 @@ final class TokenUsageLimitsCacheTests: XCTestCase {
         TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current })
     }
 
-    private func window(resetAt: Date?) -> UsageWindow {
+    private func window(resetAt: Date? = nil) -> UsageWindow {
         UsageWindow(
             usedPercent: 20,
             resetAt: resetAt,
@@ -190,6 +190,99 @@ final class TokenUsageLimitsCacheTests: XCTestCase {
         XCTAssertNil(cache.lastGoodSnapshot(for: .claude))
         let reloaded = TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current })
         XCTAssertNil(reloaded.lastGoodSnapshot(for: .claude), "磁盘 last-good 同时清除")
+    }
+
+    // MARK: - 本地快照（会话日志里服务端下发的限额，主动请求失败时与 last-good 择新）
+
+    func test_storeLocalSnapshot_persistsAndSurvivesRestart() {
+        let cache = makeCache()
+        cache.storeLocalSnapshot(snapshot(
+            provider: .codex,
+            windows: [.session: window(resetAt: current.addingTimeInterval(3600))],
+            capturedAt: current.addingTimeInterval(-60)
+        ))
+
+        let reloaded = TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current })
+        let stored = reloaded.localSnapshot(for: .codex)
+        XCTAssertEqual(stored?.windows[.session]?.usedPercent, 20)
+        XCTAssertEqual(stored?.capturedAt, current.addingTimeInterval(-60), "沿用服务端下发时刻")
+        XCTAssertEqual(stored?.stale, false)
+        XCTAssertNil(stored?.issue)
+        XCTAssertNil(reloaded.localSnapshot(for: .claude), "其他供应商没有本地快照")
+    }
+
+    func test_storeLocalSnapshot_ignoresOlderSnapshot() {
+        let cache = makeCache()
+        let newer = snapshot(provider: .codex, windows: [.session: window()], capturedAt: current)
+        cache.storeLocalSnapshot(newer)
+
+        // 回填扫描历史会话时会连续遇到大量旧快照，不得倒退。
+        cache.storeLocalSnapshot(snapshot(
+            provider: .codex,
+            windows: [.weekly: window(resetAt: current.addingTimeInterval(7200))],
+            capturedAt: current.addingTimeInterval(-300)
+        ))
+
+        XCTAssertEqual(cache.localSnapshot(for: .codex), newer, "旧快照不得覆盖新快照")
+    }
+
+    func test_storeLocalSnapshot_skipsWhenAllWindowsExpired() {
+        let cache = makeCache()
+        cache.storeLocalSnapshot(snapshot(
+            provider: .codex,
+            windows: [.session: window(resetAt: current.addingTimeInterval(-1))],
+            capturedAt: current
+        ))
+        XCTAssertNil(cache.localSnapshot(for: .codex), "窗口全部已过重置时间 → 不存")
+        let reloaded = TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current })
+        XCTAssertNil(reloaded.localSnapshot(for: .codex), "磁盘上也没有")
+    }
+
+    func test_localSnapshot_dropsExpiredWindowsOnRead() {
+        let cache = makeCache()
+        cache.storeLocalSnapshot(snapshot(
+            provider: .codex,
+            windows: [
+                .session: window(resetAt: current.addingTimeInterval(60)),
+                .weekly: window(resetAt: current.addingTimeInterval(7200)),
+            ],
+            capturedAt: current
+        ))
+        current = current.addingTimeInterval(120)
+
+        let stored = cache.localSnapshot(for: .codex)
+        XCTAssertNil(stored?.windows[.session], "已过重置时间的窗口在读取时丢弃")
+        XCTAssertNotNil(stored?.windows[.weekly])
+
+        current = current.addingTimeInterval(7200)
+        XCTAssertNil(cache.localSnapshot(for: .codex), "窗口全部过期 → 视为无本地快照")
+    }
+
+    func test_storeNotConfigured_clearsLocalSnapshot() {
+        let cache = makeCache()
+        cache.storeLocalSnapshot(snapshot(provider: .codex, windows: [.session: window()], capturedAt: current))
+        cache.storeNotConfigured(.codex)
+
+        XCTAssertNil(cache.localSnapshot(for: .codex))
+        let reloaded = TokenUsageLimitsCache(applicationSupportRoot: tempRoot, now: { self.current })
+        XCTAssertNil(reloaded.localSnapshot(for: .codex), "磁盘本地快照同时清除（登出后不残留旧账号数据）")
+    }
+
+    func test_storeSuccess_leavesLocalSnapshotUntouched() {
+        let cache = makeCache()
+        let local = snapshot(provider: .codex, windows: [.session: window()], capturedAt: current.addingTimeInterval(-60))
+        cache.storeLocalSnapshot(local)
+        cache.storeSuccess(snapshot(provider: .codex, windows: [.weekly: window()], capturedAt: current))
+
+        XCTAssertEqual(cache.localSnapshot(for: .codex), local, "主动请求成功不读写本地快照")
+    }
+
+    func test_storeLocalSnapshot_issueOrUnconfiguredSnapshotIsIgnored() {
+        let cache = makeCache()
+        var errored = snapshot(provider: .codex, windows: [.session: window()], capturedAt: current)
+        errored.issue = .network("x")
+        cache.storeLocalSnapshot(errored)
+        XCTAssertNil(cache.localSnapshot(for: .codex), "带错误态的快照不是服务端下发的有效数字")
     }
 
     // MARK: 429 冷却持久化
