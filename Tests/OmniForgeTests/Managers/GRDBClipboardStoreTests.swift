@@ -480,4 +480,151 @@ final class GRDBClipboardStoreTests: XCTestCase {
             Data(SHA256.hash(data: Data("file:///tmp/a.txt\nfile:///tmp/b.txt".utf8)))
         )
     }
+
+    // MARK: - 最近使用时间
+
+    func test_touchEntry_updatesLastUsedAtOnly_andKeepsContent() throws {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_touch_\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tempDB)
+        }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        // 不小于 32 字节：重新开库时的占位图片清理不会波及这一行。
+        let imageData = Data(repeating: 0x01, count: 64)
+        let thumbnailData = Data([0x0a, 0x0b])
+        let entry = ClipboardEntry(
+            id: UUID(uuidString: "dddddddd-dddd-4ddd-8ddd-dddddddddddd")!,
+            createdAt: createdAt,
+            type: .image,
+            preview: "Image",
+            sourceAppBundleID: "com.tencent.xinWeChat",
+            sourceAppName: "微信",
+            content: .image(imageData),
+            thumbnailData: thumbnailData
+        )
+        store.saveEntry(entry)
+
+        let usedAt = createdAt.addingTimeInterval(3600)
+        store.touchEntry(id: entry.id, lastUsedAt: usedAt)
+
+        let reopened = GRDBClipboardStore(databaseURL: tempDB)
+        let loaded = try XCTUnwrap(reopened.loadEntries().first)
+        XCTAssertEqual(loaded.lastUsedAt, usedAt)
+        XCTAssertEqual(loaded.createdAt, createdAt, "置顶不得改写复制时间")
+        XCTAssertEqual(loaded.sourceAppName, "微信", "置顶不得改写来源")
+        XCTAssertEqual(loaded.thumbnailData, thumbnailData)
+        XCTAssertEqual(
+            reopened.loadFullContent(for: entry.id), .image(imageData),
+            "只更新一列，图片本体保持不变"
+        )
+    }
+
+    func test_loadEntries_ordersByRecentActivity() {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_order_\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tempDB)
+        }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let olderButUsed = makeTextEntry(
+            id: UUID(uuidString: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")!, createdAt: base, text: "older"
+        )
+        let newerCopied = makeTextEntry(
+            id: UUID(uuidString: "ffffffff-ffff-4fff-8fff-ffffffffffff")!,
+            createdAt: base.addingTimeInterval(100),
+            text: "newer"
+        )
+        store.saveEntry(olderButUsed)
+        store.saveEntry(newerCopied)
+        XCTAssertEqual(
+            store.loadEntries().map(\.id), [newerCopied.id, olderButUsed.id],
+            "都没用过时按复制时间倒序"
+        )
+
+        store.touchEntry(id: olderButUsed.id, lastUsedAt: base.addingTimeInterval(200))
+        XCTAssertEqual(
+            store.loadEntries().map(\.id), [olderButUsed.id, newerCopied.id],
+            "存储层自行按最近活动时间排序：重试加载不经过内存裁剪"
+        )
+    }
+
+    func test_initMigratesLegacyDatabaseWithoutLastUsedAt() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_lastused_\(UUID().uuidString)", isDirectory: true)
+        let dbURL = baseDir.appendingPathComponent("entries.sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+
+        let createdAt = Date(timeIntervalSince1970: 1_700_004_000)
+        let legacyID = UUID(uuidString: "abababab-abab-4bab-8bab-abababababab")!
+        // 手工构造「加列迁移之前」的旧库并直接 SQL 写一行：绕过记录层（记录层会带上新列）。
+        let legacyQueue = try DatabaseQueue(path: dbURL.path)
+        try legacyQueue.write { db in
+            try db.create(table: "clipboard_entries") { t in
+                t.column("id", .text).notNull().primaryKey()
+                t.column("createdAt", .datetime).notNull().indexed()
+                t.column("type", .text).notNull()
+                t.column("preview", .text).notNull()
+                t.column("sourceAppBundleID", .text)
+                t.column("sourceAppName", .text)
+                t.column("textValue", .text)
+                t.column("urlValue", .text)
+                t.column("filesJSON", .text)
+                t.column("blobData", .blob)
+                t.column("thumbnailData", .blob)
+                t.column("blobSize", .integer)
+                t.column("imageWidth", .integer)
+                t.column("imageHeight", .integer)
+                t.column("contentHash", .blob)
+            }
+            try db.execute(sql: "CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)")
+            try db.execute(sql: """
+                INSERT INTO grdb_migrations (identifier)
+                VALUES ('createClipboardEntries'), ('addBlobMetadata'), ('backfillBlobMetadata')
+                """)
+            try db.execute(
+                sql: """
+                    INSERT INTO clipboard_entries (id, createdAt, type, preview, textValue, blobSize)
+                    VALUES (?, ?, 'text', 'legacy', '旧库内容', 15)
+                    """,
+                arguments: [legacyID.uuidString, createdAt]
+            )
+        }
+
+        let store = GRDBClipboardStore(databaseURL: dbURL)
+        XCTAssertNil(store.storageErrorMessage)
+        let loaded = store.loadEntries()
+        let legacy = try XCTUnwrap(loaded.first)
+        XCTAssertEqual(loaded.count, 1, "迁移保留旧数据")
+        XCTAssertEqual(legacy.id, legacyID)
+        XCTAssertNil(legacy.lastUsedAt, "旧数据的最近使用时间为空")
+        XCTAssertEqual(store.loadFullContent(for: legacyID), .text("旧库内容"))
+
+        let usedAt = createdAt.addingTimeInterval(60)
+        store.touchEntry(id: legacyID, lastUsedAt: usedAt)
+        XCTAssertEqual(
+            GRDBClipboardStore(databaseURL: dbURL).loadEntries().first?.lastUsedAt,
+            usedAt,
+            "加列后可写入最近使用时间"
+        )
+    }
+
+    private func makeTextEntry(id: UUID, createdAt: Date, text: String) -> ClipboardEntry {
+        ClipboardEntry(
+            id: id,
+            createdAt: createdAt,
+            type: .text,
+            preview: text,
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text(text)
+        )
+    }
 }

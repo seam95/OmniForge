@@ -33,6 +33,8 @@ struct ClipboardEntry: Identifiable, Equatable {
     let imageWidth: Int?
     let imageHeight: Int?
     let contentHash: Data?
+    /// 最近一次从历史面板粘贴的时刻；nil = 从未粘贴过。
+    let lastUsedAt: Date?
 
     init(
         id: UUID,
@@ -46,7 +48,8 @@ struct ClipboardEntry: Identifiable, Equatable {
         blobSize: Int64? = nil,
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
-        contentHash: Data? = nil
+        contentHash: Data? = nil,
+        lastUsedAt: Date? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -108,6 +111,35 @@ struct ClipboardEntry: Identifiable, Equatable {
                 self.contentHash = Self.sha256(Data(joined.utf8))
             }
         }
+
+        self.lastUsedAt = lastUsedAt
+    }
+
+    /// 排序、时间分组与保留期裁剪的依据：复制时间与最近使用时间中较晚者。
+    var sortDate: Date {
+        if let lastUsedAt, lastUsedAt > createdAt {
+            return lastUsedAt
+        }
+        return createdAt
+    }
+
+    /// 记录一次使用的副本：仅更新最近使用时间，其余字段（含复制时间与来源）原样保留。
+    func markingUsed(at date: Date) -> ClipboardEntry {
+        ClipboardEntry(
+            id: id,
+            createdAt: createdAt,
+            type: type,
+            preview: preview,
+            sourceAppBundleID: sourceAppBundleID,
+            sourceAppName: sourceAppName,
+            content: content,
+            thumbnailData: thumbnailData,
+            blobSize: blobSize,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            contentHash: contentHash,
+            lastUsedAt: date
+        )
     }
 
     /// 从图片 Data 中读取像素尺寸（不解码像素，仅读元数据）
@@ -153,7 +185,8 @@ struct ClipboardEntry: Identifiable, Equatable {
             blobSize: blobSize,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
-            contentHash: contentHash
+            contentHash: contentHash,
+            lastUsedAt: lastUsedAt
         )
     }
 
@@ -171,7 +204,8 @@ struct ClipboardEntry: Identifiable, Equatable {
             blobSize: blobSize,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
-            contentHash: contentHash
+            contentHash: contentHash,
+            lastUsedAt: lastUsedAt
         )
     }
 

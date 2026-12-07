@@ -10,4 +10,12 @@ protocol ClipboardStore {
     func deleteEntries(ids: Set<UUID>)
     func loadFullContent(for entryID: UUID) -> ClipboardContent?
     func releaseMemory()
+    /// 只更新条目的最近使用时间，不重写内容。
+    ///
+    /// 默认空实现仅供不关心置顶的测试替身使用；生产实现 `GRDBClipboardStore` 必须显式实现。
+    func touchEntry(id: UUID, lastUsedAt: Date)
+}
+
+extension ClipboardStore {
+    func touchEntry(id: UUID, lastUsedAt: Date) {}
 }

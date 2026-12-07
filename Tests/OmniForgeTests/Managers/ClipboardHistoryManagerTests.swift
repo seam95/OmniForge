@@ -176,10 +176,15 @@ final class ClipboardHistoryManagerTests: XCTestCase {
 
     /// 8×8 合法 PNG（远大于 32 字节阈值）。
     static func tinyPNG() -> Data {
-        let image = NSImage(size: NSSize(width: 8, height: 8))
+        tinyPNG(edge: 8)
+    }
+
+    /// 指定边长的合法纯色 PNG：不同边长得到字节不同的图片，用于模拟「写回后重新编码」。
+    static func tinyPNG(edge: Int) -> Data {
+        let image = NSImage(size: NSSize(width: edge, height: edge))
         image.lockFocus()
         NSColor.systemBlue.setFill()
-        NSRect(x: 0, y: 0, width: 8, height: 8).fill()
+        NSRect(x: 0, y: 0, width: edge, height: edge).fill()
         image.unlockFocus()
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
@@ -209,6 +214,13 @@ final class ClipboardHistoryManagerTests: XCTestCase {
         pasteboard.changeCountValue += 1
         pasteboard.text = "恢复的原内容"
         manager.resumeCapture()
+        // 基线在后台队列对齐：完成前的新一轮轮询必须直接跳过，不得以旧基线把恢复的内容采回来。
+        XCTAssertTrue(manager.isPasteboardBaselineSyncing, "resume 后基线尚在后台对齐")
+        manager.pollPasteboard()
+        XCTAssertTrue(manager.entries.isEmpty, "基线对齐完成前不采集")
+        XCTAssertEqual(pasteboard.contentReadCount, 0, "对齐完成前不得读取任何内容")
+
+        waitUntilBaselineSynced(manager)
         manager.pollPasteboard()
         XCTAssertTrue(manager.entries.isEmpty, "resume 拉平基线，暂停期间变化整体丢弃")
 
@@ -231,16 +243,216 @@ final class ClipboardHistoryManagerTests: XCTestCase {
         manager.suspendCapture()
         manager.suspendCapture()
         manager.resumeCapture()
+        XCTAssertFalse(manager.isPasteboardBaselineSyncing, "嵌套计数未归零时不重新对齐基线")
         pasteboard.changeCountValue += 1
         pasteboard.text = "仍处于暂停"
         manager.pollPasteboard()
         XCTAssertTrue(manager.entries.isEmpty, "嵌套计数未归零时保持暂停")
 
         manager.resumeCapture()
+        // 窗口关闭后才发生的复制才会被采集：先等基线对齐，再模拟新复制。
+        waitUntilBaselineSynced(manager)
         pasteboard.changeCountValue += 1
         pasteboard.text = "归零后恢复采集"
         manager.pollPasteboard()
         XCTAssertEqual(manager.entries.count, 1)
+    }
+
+    // MARK: - 本应用自己写入剪贴板（从历史 / 快捷短语粘贴）
+
+    /// 回归：从历史粘贴图片后列表多出一条重复。写回后系统剪贴板里是重新编码的字节，
+    /// 摘要与原条目不同，去重兜底接不住；必须从源头识别「这是本应用自己写的」。
+    func test_skipCurrentPasteboardChange_doesNotRecordSelfInitiatedWrite() {
+        let pasteboard = FakeHistoryPasteboardClient()
+        pasteboard.declaredTypesValue = [.png]
+        pasteboard.imageData = Self.tinyPNG(edge: 8)
+        pasteboard.changeCountValue = 1
+        let manager = ClipboardHistoryManager(
+            store: FakeClipboardStore(entries: []),
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_selfwrite")!,
+            pasteboard: pasteboard
+        )
+
+        manager.pollPasteboard()
+        XCTAssertEqual(manager.entries.count, 1, "用户复制进入历史")
+
+        // 粘贴把同一张图写回剪贴板：像素一致，文件字节不同。
+        pasteboard.imageData = Self.tinyPNG(edge: 9)
+        pasteboard.changeCountValue = 2
+        manager.skipCurrentPasteboardChange()
+        waitUntilBaselineSynced(manager)
+        manager.pollPasteboard()
+
+        XCTAssertEqual(manager.entries.count, 1, "本应用自己写回的内容不得进入历史")
+        XCTAssertEqual(pasteboard.imageReadCount, 1, "跳过后不得再读取内容")
+    }
+
+    /// 回归：基线对齐完成前，新一轮后台轮询不得以旧基线启动并把粘贴内容采回。
+    func test_skipCurrentPasteboardChange_skipsPollsUntilBaselineRealigned() {
+        let pasteboard = FakeHistoryPasteboardClient()
+        pasteboard.declaredTypesValue = [.string]
+        pasteboard.text = "用户复制的内容"
+        pasteboard.changeCountValue = 1
+        let manager = ClipboardHistoryManager(
+            store: FakeClipboardStore(entries: []),
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_selfwrite_bg")!,
+            pasteboard: pasteboard
+        )
+        manager.startMonitoring()
+
+        let initialDone = expectation(description: "initial poll finished")
+        manager.scheduleBackgroundPoll {
+            initialDone.fulfill()
+        }
+        wait(for: [initialDone], timeout: 2.0)
+        XCTAssertEqual(manager.entries.count, 1)
+
+        // 卡住 changeCount 读取，把「基线对齐中」的窗口撑开。
+        let readStarted = expectation(description: "baseline read started")
+        let releaseRead = DispatchSemaphore(value: 0)
+        pasteboard.onReadChangeCount = {
+            readStarted.fulfill()
+            _ = releaseRead.wait(timeout: .now() + 5)   // 断言失败提前退出时不阻塞采集队列
+        }
+        pasteboard.text = "粘贴出去的内容"
+        pasteboard.changeCountValue = 2
+        manager.skipCurrentPasteboardChange()
+        XCTAssertTrue(manager.isPasteboardBaselineSyncing)
+        wait(for: [readStarted], timeout: 2.0)
+
+        let skippedDone = expectation(description: "poll during realign finished")
+        manager.scheduleBackgroundPoll {
+            skippedDone.fulfill()
+        }
+        wait(for: [skippedDone], timeout: 1.0)
+        XCTAssertEqual(pasteboard.textReadCount, 1, "对齐完成前的轮询必须直接跳过，不得读取内容")
+
+        releaseRead.signal()
+        waitUntilBaselineSynced(manager)
+
+        let afterDone = expectation(description: "poll after realign finished")
+        manager.scheduleBackgroundPoll {
+            afterDone.fulfill()
+        }
+        wait(for: [afterDone], timeout: 2.0)
+        XCTAssertEqual(pasteboard.textReadCount, 1, "对齐后基线已拉平，同一变化不得补采集")
+        XCTAssertEqual(manager.entries.count, 1)
+        XCTAssertEqual(manager.entries.first?.preview, "用户复制的内容")
+    }
+
+    // MARK: - 最近使用置顶
+
+    func test_markEntryUsed_movesEntryToTopAndKeepsCopiedAtAndSource() {
+        let now = Date()
+        let copiedAt = now.addingTimeInterval(-3 * 24 * 60 * 60)
+        let usedAt = now
+        let used = ClipboardEntry(
+            id: UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!,
+            createdAt: copiedAt,
+            type: .image,
+            preview: "Image",
+            sourceAppBundleID: "com.tencent.xinWeChat",
+            sourceAppName: "微信",
+            content: .image(nil)
+        )
+        let newer = ClipboardEntry(
+            id: UUID(),
+            createdAt: now.addingTimeInterval(-60),
+            type: .text,
+            preview: "更新的条目",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("更新的条目")
+        )
+        let store = FakeClipboardStore(entries: [newer, used])
+        let manager = ClipboardHistoryManager(
+            store: store,
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_markused")!
+        )
+
+        manager.markEntryUsed(used.id, at: usedAt)
+
+        XCTAssertEqual(manager.entries.first?.id, used.id, "用过的条目置顶")
+        XCTAssertEqual(manager.entries.first?.createdAt, copiedAt, "复制时间保持原值")
+        XCTAssertEqual(manager.entries.first?.sourceAppName, "微信", "来源应用保持原值")
+        XCTAssertEqual(manager.entries.first?.lastUsedAt, usedAt)
+        XCTAssertEqual(manager.entries.first?.lightweight().lastUsedAt, usedAt, "轻量副本须保留最近使用时间")
+        XCTAssertEqual(store.touchedEntryIDs, [used.id], "置顶只更新最近使用时间")
+        XCTAssertEqual(store.savedEntries.count, 0, "置顶不得整行重写：轻量条目的内容为空，会清掉图片本体")
+
+        manager.addEntry(ClipboardEntry(
+            id: UUID(),
+            createdAt: usedAt.addingTimeInterval(60),
+            type: .text,
+            preview: "更晚复制",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("更晚复制")
+        ))
+        XCTAssertEqual(manager.entries.map(\.preview), ["更晚复制", "Image", "更新的条目"])
+    }
+
+    func test_addEntry_duplicateKeepsExistingLastUsedAt() {
+        let copiedAt = Date().addingTimeInterval(-3 * 24 * 60 * 60)
+        let usedAt = copiedAt.addingTimeInterval(60)
+        let original = ClipboardEntry(
+            id: UUID(),
+            createdAt: copiedAt,
+            type: .text,
+            preview: "same",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("same"),
+            lastUsedAt: usedAt
+        )
+        // 前面还有一条更新的内容：重复内容不在首位，才会走到「移到首位」分支。
+        let newer = ClipboardEntry(
+            id: UUID(),
+            createdAt: Date().addingTimeInterval(-60),
+            type: .text,
+            preview: "other",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("other")
+        )
+        let manager = ClipboardHistoryManager(
+            store: FakeClipboardStore(entries: [newer, original]),
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_dedup_used")!
+        )
+
+        // 用户再次复制相同内容：既有行为是刷新复制时间，最近使用时间沿用。
+        manager.addEntry(makeTextEntry(id: UUID(), text: "same"))
+
+        XCTAssertEqual(manager.entries.count, 2, "去重命中，不新增")
+        XCTAssertEqual(manager.entries.first?.id, original.id, "重复内容移到首位")
+        XCTAssertNotEqual(manager.entries.first?.createdAt, copiedAt)
+        XCTAssertEqual(manager.entries.first?.lastUsedAt, usedAt)
+    }
+
+    func test_pruneEntries_keepsRecentlyUsedBeyondRetention() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let day: TimeInterval = 24 * 60 * 60
+        let expiredButUsed = ClipboardEntry(
+            id: UUID(), createdAt: now.addingTimeInterval(-10 * day), type: .text, preview: "used",
+            sourceAppBundleID: nil, sourceAppName: nil, content: .text("used"), lastUsedAt: now.addingTimeInterval(-day)
+        )
+        let expired = ClipboardEntry(
+            id: UUID(), createdAt: now.addingTimeInterval(-10 * day), type: .text, preview: "expired",
+            sourceAppBundleID: nil, sourceAppName: nil, content: .text("expired")
+        )
+        let fresh = ClipboardEntry(
+            id: UUID(), createdAt: now.addingTimeInterval(-3600), type: .text, preview: "fresh",
+            sourceAppBundleID: nil, sourceAppName: nil, content: .text("fresh")
+        )
+
+        let pruned = ClipboardHistoryManager.pruneEntries(
+            [expired, expiredButUsed, fresh],
+            retentionDays: 7,
+            maxEntries: 50,
+            now: now
+        )
+
+        XCTAssertEqual(pruned.map(\.id), [fresh.id, expiredButUsed.id], "过期裁剪与排序都以最近活动时间为准")
     }
 
     // MARK: - 敏感内容跳过（密码管理器 concealed 标记）
@@ -564,6 +776,19 @@ final class ClipboardHistoryManagerTests: XCTestCase {
             content: .text(text)
         )
     }
+
+    /// 基线在后台队列对齐、回主线程落地：需跑 runloop 才能等到。
+    private func waitUntilBaselineSynced(
+        _ manager: ClipboardHistoryManager,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let deadline = Date().addingTimeInterval(2)
+        while manager.isPasteboardBaselineSyncing, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertFalse(manager.isPasteboardBaselineSyncing, "基线对齐超时", file: file, line: line)
+    }
 }
 
 /// 可控 changeCount / 文本 / 图片 / 文件 URL 的 PasteboardClient 假件。
@@ -584,9 +809,18 @@ private final class FakeHistoryPasteboardClient: PasteboardClient {
     private(set) var imageReadCount = 0
     private(set) var textReadCount = 0
     private(set) var rtfReadCount = 0
+    private(set) var changeCountReadCount = 0
     var onReadText: (() -> Void)?
+    var onReadChangeCount: (() -> Void)?
 
-    var changeCount: Int { changeCountValue }
+    var changeCount: Int {
+        changeCountReadCount += 1
+        // 钩子只触发一次：基线对齐与后续轮询都会读 changeCount，反复回调会让同一个 expectation 被多次 fulfill。
+        let hook = onReadChangeCount
+        onReadChangeCount = nil
+        hook?()
+        return changeCountValue
+    }
     var declaredTypes: [NSPasteboard.PasteboardType]? { declaredTypesValue }
 
     func readFileURLs() -> [URL] {
@@ -626,6 +860,7 @@ private final class FakeClipboardStore: ClipboardStore {
     private(set) var savedEntries: [ClipboardEntry] = []
     private(set) var deletedIDs: Set<UUID> = []
     private(set) var releaseMemoryCallCount = 0
+    private(set) var touchedEntryIDs: [UUID] = []
 
     init(entries: [ClipboardEntry]) {
         self.entries = entries
@@ -641,6 +876,10 @@ private final class FakeClipboardStore: ClipboardStore {
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
         savedEntries.append(entry)
+    }
+
+    func touchEntry(id: UUID, lastUsedAt: Date) {
+        touchedEntryIDs.append(id)
     }
 
     func deleteEntries(ids: Set<UUID>) {

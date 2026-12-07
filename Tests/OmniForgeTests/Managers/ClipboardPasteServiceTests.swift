@@ -31,11 +31,27 @@ final class ClipboardPasteServiceTests: XCTestCase {
         let poster = FakeKeyEventPoster()
         let service = makeService(writer: writer, poster: poster)
 
-        service.paste(entry: makeTextEntry(), close: nil)
+        let written = service.paste(entry: makeTextEntry(), close: nil)
 
+        XCTAssertTrue(written, "已写入剪贴板时返回 true：调用方据此判定「这次变化是本应用自己写的」")
         XCTAssertEqual(writer.clearCount, 1)
         XCTAssertEqual(writer.lastString, "Hello")
         XCTAssertEqual(poster.postCount, 1)
+    }
+
+    func test_unloadedPayloadReportsNotWritten() {
+        let service = makeService(poster: FakeKeyEventPoster())
+        let entry = ClipboardEntry(
+            id: UUID(),
+            createdAt: Date(),
+            type: .image,
+            preview: "missing",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .image(nil)
+        )
+
+        XCTAssertFalse(service.paste(entry: entry, close: nil), "内容未加载时未写入剪贴板")
     }
 
     func test_pasteCallsCloseBeforePosting() {
@@ -143,6 +159,19 @@ final class ClipboardPasteServiceTests: XCTestCase {
 
         XCTAssertEqual(poster.postCount, 1)
         XCTAssertEqual(deniedPromptCount, 0)
+    }
+
+    func test_pasteWithoutAccessibilityReportsWritten() {
+        let writer = FakePasteboardWriter()
+        let service = ClipboardPasteService(
+            writer: writer,
+            keyPoster: FakeKeyEventPoster(),
+            isAccessibilityGranted: { false }
+        )
+
+        // 只写不粘也是写入了剪贴板：调用方仍需把它当作「自己写的」，否则历史会记下这次粘贴。
+        XCTAssertTrue(service.paste(entry: makeTextEntry(), close: nil))
+        XCTAssertEqual(writer.lastString, "Hello")
     }
 
     func test_pasteWritesURLAsPlainTextAndURLFormats() {

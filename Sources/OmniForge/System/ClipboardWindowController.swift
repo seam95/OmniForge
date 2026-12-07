@@ -5,6 +5,30 @@ import SwiftUI
 
 @MainActor
 final class ClipboardWindowController: NSObject, NSWindowDelegate {
+    /// 粘贴入口：决定粘贴成功后对历史的影响。
+    enum PasteOrigin {
+        case history
+        case quickPhrase
+    }
+
+    /// 粘贴成功后对历史要做的事。
+    enum HistoryPasteEffect: Equatable {
+        /// 只跳过「自己写回剪贴板」带来的重复。
+        case skipSelfWrite
+        /// 跳过重复，并把该条历史置顶。
+        case skipSelfWriteAndMarkUsed(UUID)
+    }
+
+    /// 从历史面板粘贴过的条目置顶；快捷短语不是从历史里选的，只跳过重复，不动历史。
+    nonisolated static func historyPasteEffect(for origin: PasteOrigin, entry: ClipboardEntry) -> HistoryPasteEffect {
+        switch origin {
+        case .history:
+            return .skipSelfWriteAndMarkUsed(entry.id)
+        case .quickPhrase:
+            return .skipSelfWrite
+        }
+    }
+
     private final class KeyablePanel: NSPanel {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
@@ -247,7 +271,7 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
                         self?.hide()
                     },
                     onPasteEntry: { [weak self] entry in
-                        self?.pasteEntry(entry)
+                        self?.pasteEntry(entry, origin: .history)
                     }
                 ),
                 quickPhraseView: QuickPhraseView(
@@ -259,7 +283,7 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
                         self?.hide()
                     },
                     onPasteEntry: { [weak self] entry in
-                        self?.pasteEntry(entry)
+                        self?.pasteEntry(entry, origin: .quickPhrase)
                     }
                 )
             ))
@@ -562,7 +586,9 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
     }
 
     /// 统一粘贴链路（回车 / 双击共用）：blob 补全 + 写剪贴板 + 关面板 + 焦点交还 + 注入 Cmd+V。
-    private func pasteEntry(_ entry: ClipboardEntry) {
+    /// 统一粘贴链路（回车 / 双击 / 右键共用）：blob 补全 + 写剪贴板 + 关面板 + 焦点交还 + 注入 Cmd+V。
+    /// 写入成功后按入口处置历史：本应用自己写回的变化不入库，从历史取的条目置顶。
+    private func pasteEntry(_ entry: ClipboardEntry, origin: PasteOrigin) {
         var entryToPaste = entry
         // blob 类型可能未加载完整内容，先补全再写入
         switch entryToPaste.content {
@@ -580,11 +606,21 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         if reactivate != nil {
             PanelKeySuppression.begin()
         }
-        pasteService.paste(
+        let written = pasteService.paste(
             entry: entryToPaste,
             close: { [weak self] in self?.hide() },
             reactivate: reactivate
         )
+        // 未写入（内容未加载）时剪贴板没变化，无需处置历史。
+        guard written else { return }
+
+        switch Self.historyPasteEffect(for: origin, entry: entry) {
+        case .skipSelfWrite:
+            clipboardHistory?.skipCurrentPasteboardChange()
+        case .skipSelfWriteAndMarkUsed(let entryID):
+            clipboardHistory?.skipCurrentPasteboardChange()
+            clipboardHistory?.markEntryUsed(entryID)
+        }
     }
 
     private func pasteSelectedClipboardEntry() {
@@ -594,7 +630,7 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
               let entry = entries.first(where: { $0.id == selectedID }) else {
             return
         }
-        pasteEntry(entry)
+        pasteEntry(entry, origin: .history)
     }
 
     private func stopKeyMonitor() {
@@ -655,6 +691,6 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
             imageHeight: nil,
             contentHash: nil
         )
-        pasteEntry(entry)
+        pasteEntry(entry, origin: .quickPhrase)
     }
 }

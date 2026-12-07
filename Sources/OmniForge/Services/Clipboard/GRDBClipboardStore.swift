@@ -93,11 +93,13 @@ final class GRDBClipboardStore: ClipboardStore {
                     Column("sourceAppBundleID"), Column("sourceAppName"),
                     Column("urlValue"), Column("filesJSON"),
                     Column("thumbnailData"),
-                    Column("blobSize"), Column("imageWidth"), Column("imageHeight"), Column("contentHash")
+                    Column("blobSize"), Column("imageWidth"), Column("imageHeight"), Column("contentHash"),
+                    Column("lastUsedAt")
                 ]
                 let records = try ClipboardEntryDBRecord
                     .select(columns)
-                    .order(Column("createdAt").desc)
+                    // 存储层自行排序（「重试加载」不经过内存裁剪）；未用过的条目按复制时间参与排序。
+                    .order(sql: "COALESCE(lastUsedAt, createdAt) DESC, createdAt DESC")
                     .fetchAll(db)
                 return records.compactMap { $0.toLightweightClipboardEntry() }
             }
@@ -115,11 +117,28 @@ final class GRDBClipboardStore: ClipboardStore {
 
         do {
             try databaseQueue.write { db in
-                var record = ClipboardEntryDBRecord.from(entry)
+                let record = ClipboardEntryDBRecord.from(entry)
                 try record.save(db)
             }
         } catch {
             Self.logger.error("saveEntry failed: \(error.localizedDescription, privacy: .public)")
+            storageErrorMessage = error.localizedDescription
+        }
+    }
+
+    func touchEntry(id: UUID, lastUsedAt: Date) {
+        guard let databaseQueue else { return }
+
+        do {
+            try databaseQueue.write { db in
+                // 只更新一列：内存中的条目是轻量版（blob 为 nil），整行写入会把图片本体清掉。
+                try db.execute(
+                    sql: "UPDATE clipboard_entries SET lastUsedAt = ? WHERE id = ?",
+                    arguments: [lastUsedAt, id.uuidString]
+                )
+            }
+        } catch {
+            Self.logger.error("touchEntry failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
         }
     }
@@ -258,6 +277,13 @@ final class GRDBClipboardStore: ClipboardStore {
             }
         }
 
+        // 最近使用时间：从未从历史粘贴过的旧数据为空，行为与加列前一致。
+        migrator.registerMigration("addLastUsedAt") { db in
+            try db.alter(table: "clipboard_entries") { t in
+                t.add(column: "lastUsedAt", .datetime)
+            }
+        }
+
         migrator.registerMigration("backfillBlobMetadata") { db in
             // 旧库升级时待回填的行可能携带大量 blobData；fetchCursor 逐行流式处理，
             // 避免一次把全部行（含 blob）载入内存，造成升级瞬间的内存尖峰。
@@ -351,6 +377,7 @@ private struct ClipboardEntryDBRecord: Codable, FetchableRecord, PersistableReco
     let imageWidth: Int?
     let imageHeight: Int?
     let contentHash: Data?
+    let lastUsedAt: Date?
 
     static func from(_ entry: ClipboardEntry) -> ClipboardEntryDBRecord {
         let filesJSON: String?
@@ -409,7 +436,8 @@ private struct ClipboardEntryDBRecord: Codable, FetchableRecord, PersistableReco
             blobSize: entry.blobSize,
             imageWidth: entry.imageWidth,
             imageHeight: entry.imageHeight,
-            contentHash: entry.contentHash
+            contentHash: entry.contentHash,
+            lastUsedAt: entry.lastUsedAt
         )
     }
 
@@ -459,7 +487,8 @@ private struct ClipboardEntryDBRecord: Codable, FetchableRecord, PersistableReco
             blobSize: blobSize,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
-            contentHash: contentHash
+            contentHash: contentHash,
+            lastUsedAt: lastUsedAt
         )
     }
 
@@ -508,7 +537,8 @@ private struct ClipboardEntryDBRecord: Codable, FetchableRecord, PersistableReco
             blobSize: blobSize,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
-            contentHash: contentHash
+            contentHash: contentHash,
+            lastUsedAt: lastUsedAt
         )
     }
 }

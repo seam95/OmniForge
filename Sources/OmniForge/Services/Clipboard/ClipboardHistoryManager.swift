@@ -78,6 +78,24 @@ final class ClipboardHistoryManager: ObservableObject {
     /// 供「模拟 ⌘C 取词」等临时剪贴板操作开辟零污染窗口，可重入。
     private var captureSuspensionCount = 0
 
+    /// 基线对齐中的代际号。变更基线在后台队列对齐，完成前新一轮轮询会以旧基线启动，
+    /// 把刚写入 / 刚恢复的内容采回来；对齐期间轮询一律跳过。以代际号为钥匙：
+    /// stopMonitoring 或新的暂停窗口会推进代际号使其自动失效，不会造成永久跳过。
+    private var baselineSyncingEpoch: UInt64?
+
+    /// 变更基线是否正在后台对齐（供运行时诊断与测试同步）。
+    var isPasteboardBaselineSyncing: Bool {
+        baselineSyncingEpoch == captureEpoch
+    }
+
+    /// 本应用自己刚把内容写入系统剪贴板（从历史 / 快捷短语粘贴）：这次变化不是用户复制，
+    /// 不得进入历史。等价于一个零长度的暂停窗口——作废在途的后台采集，并把变更基线
+    /// 拉平到写入后的值。必须在写入完成之后调用。
+    func skipCurrentPasteboardChange() {
+        suspendCapture()
+        resumeCapture()
+    }
+
     /// 暂停历史采集：临时操作期间的剪贴板变化不进历史。
     func suspendCapture() {
         captureSuspensionCount += 1
@@ -89,15 +107,14 @@ final class ClipboardHistoryManager: ObservableObject {
         captureSuspensionCount = max(0, captureSuspensionCount - 1)
         captureEpoch &+= 1
         guard captureSuspensionCount == 0 else { return }
+        realignPasteboardBaseline()
+    }
 
-        if isRunningUnitTests {
-            lastChangeCount = pasteboard.changeCount
-            return
-        }
-
-        // 生产环境在后台串行队列拉平基线：由于 captureQueue 串行，
-        // 后续 scheduleBackgroundPoll 必然排在本次基线同步之后，主线程无需同步读 NSPasteboard。
+    /// 把变更基线拉平到当前值：读取在后台串行队列完成，主线程不触碰 NSPasteboard。
+    /// 由于 captureQueue 串行，本次读取必然先于其后调度的后台采集。
+    private func realignPasteboardBaseline() {
         let expectedEpoch = captureEpoch
+        baselineSyncingEpoch = expectedEpoch
         nonisolated(unsafe) let pasteboard = self.pasteboard
         captureQueue.async { [weak self] in
             let currentCount = pasteboard.changeCount
@@ -106,6 +123,7 @@ final class ClipboardHistoryManager: ObservableObject {
                     return
                 }
                 self.lastChangeCount = currentCount
+                self.baselineSyncingEpoch = nil
             }
         }
     }
@@ -216,7 +234,8 @@ final class ClipboardHistoryManager: ObservableObject {
                 blobSize: entry.blobSize,
                 imageWidth: entry.imageWidth,
                 imageHeight: entry.imageHeight,
-                contentHash: entry.contentHash
+                contentHash: entry.contentHash,
+                lastUsedAt: existing.lastUsedAt
             )
             entries.remove(at: existingIndex)
             entries.insert(moved.lightweight(), at: 0)
@@ -228,9 +247,18 @@ final class ClipboardHistoryManager: ObservableObject {
         pruneAndPersist()
     }
 
+    /// 记录条目被使用（从历史面板粘贴）：置顶，复制时间与来源保持原值。
+    func markEntryUsed(_ entryID: UUID, at date: Date = Date()) {
+        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        entries[index] = entries[index].markingUsed(at: date)
+        pruneAndPersist()
+        // 只更新最近使用时间：内存中的是轻量条目，整行写入会清掉图片本体。
+        persist { $0.touchEntry(id: entryID, lastUsedAt: date) }
+    }
+
     /// 同步轮询入口（保留供单元测试直接驱动验证采集与分类逻辑）。
     func pollPasteboard() {
-        guard captureSuspensionCount == 0 else { return }
+        guard captureSuspensionCount == 0, !isPasteboardBaselineSyncing else { return }
         let app = NSWorkspace.shared.frontmostApplication
         let outcome = Self.performCapture(
             pasteboard: pasteboard,
@@ -243,7 +271,7 @@ final class ClipboardHistoryManager: ObservableObject {
 
     /// 后台异步轮询入口：生产定时器使用此路径，主线程零剪贴板/图像/DB 阻塞。
     func scheduleBackgroundPoll(onComplete: (() -> Void)? = nil) {
-        guard isMonitoringActive, captureSuspensionCount == 0, !isCaptureInFlight else {
+        guard isMonitoringActive, captureSuspensionCount == 0, !isCaptureInFlight, !isPasteboardBaselineSyncing else {
             onComplete?()
             return
         }
@@ -290,15 +318,17 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
-    private func persistEntry(_ entry: ClipboardEntry) {
+    /// 存储写入统一出口：单元测试同步执行保证确定性；生产环境在后台串行队列执行，
+    /// 主线程不等待数据库。写入后的错误经 storageError 透出。
+    private func persist(_ write: @escaping @Sendable (any ClipboardStore) -> Void) {
         if isRunningUnitTests {
-            store.saveEntry(entry)
+            write(store)
             storageError = store.storageErrorMessage
             return
         }
         nonisolated(unsafe) let store = self.store
         persistenceQueue.async { [weak self] in
-            store.saveEntry(entry)
+            write(store)
             let errorMessage = store.storageErrorMessage
             Task { @MainActor [weak self] in
                 self?.storageError = errorMessage
@@ -306,20 +336,12 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
+    private func persistEntry(_ entry: ClipboardEntry) {
+        persist { $0.saveEntry(entry) }
+    }
+
     private func persistDeletions(_ ids: Set<UUID>) {
-        if isRunningUnitTests {
-            store.deleteEntries(ids: ids)
-            storageError = store.storageErrorMessage
-            return
-        }
-        nonisolated(unsafe) let store = self.store
-        persistenceQueue.async { [weak self] in
-            store.deleteEntries(ids: ids)
-            let errorMessage = store.storageErrorMessage
-            Task { @MainActor [weak self] in
-                self?.storageError = errorMessage
-            }
-        }
+        persist { $0.deleteEntries(ids: ids) }
     }
 
     /// 获取条目的完整内容（按需从 DB 加载 blob）
@@ -356,8 +378,9 @@ final class ClipboardHistoryManager: ObservableObject {
         now: Date = Date()
     ) -> [ClipboardEntry] {
         let cutoff = now.addingTimeInterval(-TimeInterval(retentionDays) * 24 * 60 * 60)
-        let filtered = entries.filter { $0.createdAt >= cutoff }
-            .sorted { $0.createdAt > $1.createdAt }
+        // 排序与保留期都以最近活动时间为准：用过的条目置顶，并随使用延长保留。
+        let filtered = entries.filter { $0.sortDate >= cutoff }
+            .sorted { $0.sortDate > $1.sortDate }
         if maxEntries <= 0 {
             return filtered
         }

@@ -43,7 +43,8 @@ enum ClipboardHistoryGrouper {
 
         var buckets: [ClipboardSection: [ClipboardEntry]] = [:]
         for entry in entries {
-            guard let section = section(for: entry.createdAt, calendar: calendar, now: now) else {
+            // 分组依据与排序一致：以最近活动时间（复制与最近使用取较晚者）为准。
+            guard let section = section(for: entry.sortDate, calendar: calendar, now: now) else {
                 continue
             }
             buckets[section, default: []].append(entry)

@@ -257,6 +257,37 @@ final class ClipboardWindowControllerTests: XCTestCase {
         XCTAssertNil(reactivateTarget)
         XCTAssertNil(previousTarget)
     }
+
+    // MARK: - 粘贴成功后对历史的影响（两条入口的差异）
+
+    /// 从历史面板粘贴：既要跳过「自己写回剪贴板」带来的重复，也要把该条置顶。
+    func test_historyPasteEffect_skipsSelfWriteAndMarksEntryUsed() {
+        let entry = makeTextEntry()
+        let effect = ClipboardWindowController.historyPasteEffect(for: .history, entry: entry)
+
+        XCTAssertEqual(effect, .skipSelfWriteAndMarkUsed(entry.id))
+    }
+
+    /// 快捷短语粘贴：不新增历史、也不改动历史中已有的相同文本（不是从历史里选的）。
+    func test_quickPhrasePasteEffect_onlySkipsSelfWrite() {
+        let entry = makeTextEntry()
+        let effect = ClipboardWindowController.historyPasteEffect(for: .quickPhrase, entry: entry)
+
+        XCTAssertEqual(effect, .skipSelfWrite)
+    }
+}
+
+@MainActor
+private func makeTextEntry() -> ClipboardEntry {
+    ClipboardEntry(
+        id: UUID(),
+        createdAt: Date(),
+        type: .text,
+        preview: "Hello",
+        sourceAppBundleID: nil,
+        sourceAppName: nil,
+        content: .text("Hello")
+    )
 }
 
 @MainActor

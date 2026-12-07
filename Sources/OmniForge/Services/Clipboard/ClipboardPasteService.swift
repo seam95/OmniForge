@@ -111,19 +111,33 @@ final class ClipboardPasteService {
     /// 返回 true 表示可注入；返回 false 表示焦点确认仍在本 app，注入会
     /// 错投（此时跳过注入，剪贴板已写入，用户可手动 Cmd+V）。
     /// 注入发生在闭包返回的同一调用栈内——隔一个 runloop 事件焦点可能回弹。
+    /// 写入系统剪贴板并注入 Cmd+V 粘贴回原输入框。
+    ///
+    /// 无 reactivate 时：面板为 nonactivating 且本 app 无其他可持焦窗口，
+    /// close（面板 orderOut）后同步注入即可命中原输入框。
+    ///
+    /// reactivate：本 app 内存在其他可成为 key 的窗口（便签）时，面板关闭后
+    /// 系统焦点可能滞留其中。闭包负责把焦点交还原应用（激活 + 等待确认），
+    /// 返回 true 表示可注入；返回 false 表示焦点确认仍在本 app，注入会
+    /// 错投（此时跳过注入，剪贴板已写入，用户可手动 Cmd+V）。
+    /// 注入发生在闭包返回的同一调用栈内——隔一个 runloop 事件焦点可能回弹。
+    ///
+    /// 返回值：本次是否真的写入了系统剪贴板。调用方据此判定「接下来的剪贴板变化
+    /// 是本应用自己写的」，不得记录为一次新复制（含权限缺失、只写不粘的路径）。
+    @discardableResult
     func paste(
         entry: ClipboardEntry,
         close: (() -> Void)?,
         reactivate: (() -> Bool)? = nil
-    ) {
-        guard writeEntry(entry) else { return }
+    ) -> Bool {
+        guard writeEntry(entry) else { return false }
 
         close?()
 
         // 无「辅助功能」权限时合成按键会静默失效：此时剪贴板内容已写入（可手动 Cmd+V 补救），改为引导授权。
         guard isAccessibilityGranted() else {
             onAccessibilityDenied()
-            return
+            return true
         }
 
         if let reactivate {
@@ -133,6 +147,7 @@ final class ClipboardPasteService {
         } else {
             keyPoster.postCommandV()
         }
+        return true
     }
 
     private func writeEntry(_ entry: ClipboardEntry) -> Bool {

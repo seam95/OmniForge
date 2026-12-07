@@ -49,4 +49,48 @@ final class ClipboardHistoryGroupingTests: XCTestCase {
             ]
         )
     }
+
+    /// 分组依据是最近活动时间：上周复制、今天用过的条目落在「今天」，而不是留在「上周」。
+    func test_groupsByRecentActivity_usedEntryLandsInToday() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 12))
+        )
+        let lastWeek = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 7, day: 6, hour: 10)))
+        let yesterday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 7, day: 14, hour: 10)))
+        let today = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 9)))
+        let usedJustNow = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 11)))
+
+        func makeEntry(_ preview: String, copiedAt: Date, lastUsedAt: Date? = nil) -> ClipboardEntry {
+            ClipboardEntry(
+                id: UUID(),
+                createdAt: copiedAt,
+                type: .text,
+                preview: preview,
+                sourceAppBundleID: nil,
+                sourceAppName: nil,
+                content: .text(preview),
+                lastUsedAt: lastUsedAt
+            )
+        }
+
+        // 传入顺序即列表顺序（已按最近活动时间排好）。
+        let usedLastWeek = makeEntry("上周复制今天用过", copiedAt: lastWeek, lastUsedAt: usedJustNow)
+        let copiedToday = makeEntry("今天复制", copiedAt: today)
+        let copiedYesterday = makeEntry("昨天复制", copiedAt: yesterday)
+        let untouchedLastWeek = makeEntry("上周复制未用过", copiedAt: lastWeek)
+
+        let groups = ClipboardHistoryGrouper.groups(
+            entries: [usedLastWeek, copiedToday, copiedYesterday, untouchedLastWeek],
+            calendar: calendar,
+            now: now
+        )
+
+        XCTAssertEqual(groups.map(\.section), [.today, .yesterday, .lastWeek])
+        XCTAssertEqual(
+            groups.first?.entries.map(\.preview), ["上周复制今天用过", "今天复制"],
+            "用过的条目排到「今天」分组第一位"
+        )
+    }
 }
