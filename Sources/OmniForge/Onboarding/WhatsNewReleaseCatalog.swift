@@ -11,6 +11,16 @@ enum WhatsNewReleaseCatalog {
     /// 历次版本的更新内容，新版本在前
     static let releases: [WhatsNewRelease] = [
         WhatsNewRelease(
+            version: "4.4.0",
+            entries: [
+                WhatsNewEntry(type: .added, text: "Token 用量：Codex 限额请求失败时改用本地会话中的最新快照兜底，卡片标明数据时间"),
+                WhatsNewEntry(type: .fixed, text: "修复 Antigravity IDE 2.38 及以上版本运行中，限额卡误报「网络错误」"),
+                WhatsNewEntry(type: .fixed, text: "修复 ZCode 3.18 刷新登录态后额度取数失效，凭证被拒时提示重新登录"),
+                WhatsNewEntry(type: .fixed, text: "剪贴板采集移出主线程，复制大图或源应用卡顿时应用不再无响应"),
+                WhatsNewEntry(type: .fixed, text: "修复从剪贴板历史粘贴后条目重复出现，用过的内容现在会置顶"),
+            ]
+        ),
+        WhatsNewRelease(
             version: "4.3.0",
             entries: [
                 WhatsNewEntry(type: .added, text: "Token 用量接入第 21 家供应商 Ollama Cloud：在设置页配置 API Key 即可查看余额与配额窗口"),
