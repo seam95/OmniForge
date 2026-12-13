@@ -11,6 +11,18 @@ enum WhatsNewReleaseCatalog {
     /// 历次版本的更新内容，新版本在前
     static let releases: [WhatsNewRelease] = [
         WhatsNewRelease(
+            version: "4.5.0",
+            entries: [
+                WhatsNewEntry(type: .added, text: "桌面便签管理页列表新增创建时间标签，按今天 / 昨天 / 今年 / 跨年自动分段显示，悬停可查看完整时间"),
+                WhatsNewEntry(type: .fixed, text: "便签正文与翻译原文框不再被系统自动替换引号、破折号与省略号，英文输入原样保留"),
+                WhatsNewEntry(type: .fixed, text: "便签行高设置在已有正文与新建便签中即时生效，不再需要重新输入"),
+                WhatsNewEntry(type: .fixed, text: "便签折叠再展开保留撤销记录与滚动位置，点击正文即可直接进入编辑"),
+                WhatsNewEntry(type: .fixed, text: "修复便签在前台或置顶时，三指上滑进入调度中心后窗口消失"),
+                WhatsNewEntry(type: .fixed, text: "修复翻译把 HTTPServerError 这类复合代码标识符误判为西班牙语"),
+                WhatsNewEntry(type: .fixed, text: "修复 Token 用量限额重置时间在非系统默认时区下偏移"),
+            ]
+        ),
+        WhatsNewRelease(
             version: "4.4.0",
             entries: [
                 WhatsNewEntry(type: .added, text: "Token 用量：Codex 限额请求失败时改用本地会话中的最新快照兜底，卡片标明数据时间"),
