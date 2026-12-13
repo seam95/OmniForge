@@ -100,6 +100,16 @@ struct NaturalLanguageTranslationLanguageDetector: TranslationLanguageDetecting 
             return .uncertain
         }
 
+        // 单个纯 ASCII 复合代码标识符（如 HTTPServerError、snake_case_name）：
+        // 拆词后部分高频拉丁词形（如 error）在部分系统版本会被 NLLanguageRecognizer 误判为西语，
+        // 编程标识符本身按英语处理，普通词与自然语言句子不命中此处。
+        if TranslationIdentifierSplitter.splitIfSingleIdentifier(text) != nil {
+            return TranslationLanguageDetection(
+                language: TranslationLanguage.english,
+                confidence: Self.minimumConfidence
+            )
+        }
+
         let probeText = TranslationIdentifierSplitter.normalizedForLanguageDetection(text)
         let isPureASCIILetters = letters.allSatisfy(\.isASCII)
 

@@ -222,6 +222,19 @@ final class TranslationLanguageResolverTests: XCTestCase {
         )
     }
 
+    func test_naturalLanguageDetector_keepsNonEnglishLatinSentencesUnaffected() {
+        let detector = NaturalLanguageTranslationLanguageDetector()
+        // 普通非英语拉丁语句子不得被代码标识符捷径误判为英语。
+        XCTAssertEqual(
+            TranslationLanguage.primaryLanguage(of: detector.detect("Error interno del servidor").language ?? ""),
+            "es"
+        )
+        XCTAssertEqual(
+            TranslationLanguage.primaryLanguage(of: detector.detect("Bonjour tout le monde").language ?? ""),
+            "fr"
+        )
+    }
+
     func test_identifierSplitter_splitsCompositeIdentifiersAndLeavesNormalTextUntouched() {
         XCTAssertEqual(
             TranslationIdentifierSplitter.splitIfSingleIdentifier("modelContextWindows"),
