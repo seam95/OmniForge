@@ -52,6 +52,11 @@ final class StickyNoteWindowLevelPolicyTests: XCTestCase {
         let behavior = StickyNoteWindowLevelPolicy.collectionBehavior(pinned: true)
 
         XCTAssertTrue(behavior.contains(.canJoinAllSpaces))
+        XCTAssertTrue(
+            behavior.contains(.managed),
+            "置顶处于 floating 层级，必须显式声明 .managed 才不会在调度中心隐藏"
+        )
+        XCTAssertFalse(behavior.contains(.transient))
         XCTAssertTrue(behavior.contains(.fullScreenAuxiliary))
         XCTAssertTrue(behavior.contains(.ignoresCycle))
     }
@@ -63,6 +68,11 @@ final class StickyNoteWindowLevelPolicyTests: XCTestCase {
             behavior.contains(.canJoinAllSpaces),
             "选中态不得跨 Space：跨 Space 会变成事实置顶"
         )
+        XCTAssertTrue(
+            behavior.contains(.managed),
+            "未置顶选中态抬升到 .normal + 1 时，必须显式声明 .managed 才不会退化为 .transient 并在调度中心隐藏"
+        )
+        XCTAssertFalse(behavior.contains(.transient))
         XCTAssertTrue(behavior.contains(.fullScreenAuxiliary))
         XCTAssertTrue(behavior.contains(.ignoresCycle))
     }

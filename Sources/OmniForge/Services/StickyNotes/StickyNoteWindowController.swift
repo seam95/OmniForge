@@ -486,6 +486,6 @@ final class StickyNoteKeyablePanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovableByWindowBackground = false
-        collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = StickyNoteWindowLevelPolicy.collectionBehavior(pinned: false)
     }
 }

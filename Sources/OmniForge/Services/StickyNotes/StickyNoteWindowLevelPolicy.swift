@@ -23,10 +23,12 @@ enum StickyNoteWindowLevelPolicy {
         return selectionPromoted ? selectionPromotedLevel : .normal
     }
 
-    /// 集合行为只由置顶决定：选中态不跨 Space（跨 Space 会变成事实置顶）。
+    /// 集合行为：Space 归属由置顶决定（选中态不跨 Space，否则变成事实置顶）；
+    /// 始终显式声明 `.managed`，防止非 `.normal` 层级（未置顶选中抬升 `.normal + 1`
+    /// 或置顶 `.floating`）被系统默认归为 `.transient` 而在调度中心（三指上滑）中隐藏。
     static func collectionBehavior(pinned: Bool) -> NSWindow.CollectionBehavior {
         pinned
-            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            : [.fullScreenAuxiliary, .ignoresCycle]
+            ? [.canJoinAllSpaces, .managed, .fullScreenAuxiliary, .ignoresCycle]
+            : [.managed, .fullScreenAuxiliary, .ignoresCycle]
     }
 }

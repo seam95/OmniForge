@@ -29,6 +29,10 @@ final class StickyNoteWindowControllerTests: XCTestCase {
 
         XCTAssertTrue(controller.isSelectionPromoted)
         XCTAssertEqual(panel.level, StickyNoteWindowLevelPolicy.selectionPromotedLevel)
+        XCTAssertTrue(
+            panel.collectionBehavior.contains(.managed),
+            "抬升到 .normal + 1 后必须显式保持 .managed，确保调度中心（三指上滑）仍可见"
+        )
         XCTAssertFalse(
             panel.collectionBehavior.contains(.canJoinAllSpaces),
             "选中态只抬层级，不得变成跨 Space 的事实置顶"
@@ -93,6 +97,10 @@ final class StickyNoteWindowControllerTests: XCTestCase {
 
         XCTAssertEqual(panel.level, .floating, "置顶便签层级不受选中态影响")
         XCTAssertTrue(panel.collectionBehavior.contains(.canJoinAllSpaces))
+        XCTAssertTrue(
+            panel.collectionBehavior.contains(.managed),
+            "置顶便签在调度中心（三指上滑）仍应可见"
+        )
     }
 
     // MARK: - 置顶切换与选中态叠加
@@ -126,6 +134,16 @@ final class StickyNoteWindowControllerTests: XCTestCase {
 
         XCTAssertEqual(panel.level, .floating)
         XCTAssertTrue(panel.collectionBehavior.contains(.canJoinAllSpaces))
+    }
+
+    func test_keyablePanelInit_explicitlyParticipatesInMissionControl() {
+        let panel = StickyNoteKeyablePanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 260))
+        defer { panel.close() }
+
+        XCTAssertTrue(
+            panel.collectionBehavior.contains(.managed),
+            "面板初始集合行为应与策略一致，避免首次同步前隐式退化为 transient"
+        )
     }
 
     // MARK: - Helpers
