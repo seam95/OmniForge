@@ -187,6 +187,7 @@ final class StickyNoteManagerTests: XCTestCase {
         let manager = makeManager()
         let note = manager.create()!
         store.resetRecording()
+        presenter.resetRecording()
 
         manager.updateContent(id: note.id, content: "第一句")
         XCTAssertTrue(manager.isSaving)
@@ -198,6 +199,11 @@ final class StickyNoteManagerTests: XCTestCase {
         XCTAssertEqual(store.savedNotes.count, 1)
         XCTAssertEqual(store.savedNotes[0].content, "第一句第二句")
         XCTAssertFalse(manager.isSaving)
+        XCTAssertEqual(presenter.savedIDs, [note.id], "防抖落库完成后应通过轻量 markSaved 复位状态栏")
+        XCTAssertTrue(
+            presenter.shownNotes.isEmpty,
+            "防抖落库完成后只应复位保存状态，不得触发 show 全量同步和窗口置前"
+        )
     }
 
     func test_setColor_togglesPin_updateRoundTripAndSyncWindow() {
@@ -1058,6 +1064,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
     private(set) var hideAllCount = 0
     private(set) var dismissAllCount = 0
     var frontedIDs: [UUID] = []
+    var savedIDs: [UUID] = []
 
     /// 清空调用记录。
     func resetRecording() {
@@ -1066,6 +1073,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
         hiddenIDs = []
         dismissedIDs = []
         frontedIDs = []
+        savedIDs = []
     }
 
     func show(note: StickyNote) { shownNotes.append(note) }
@@ -1079,6 +1087,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
     func hideAll() { hideAllCount += 1 }
     func dismissAll() { dismissAllCount += 1 }
     func bringToFront(id: UUID) { frontedIDs.append(id) }
+    func markSaved(id: UUID) { savedIDs.append(id) }
 }
 
 private final class FakeStickyNoteHotkeyClient: StickyNoteHotkeyClient {

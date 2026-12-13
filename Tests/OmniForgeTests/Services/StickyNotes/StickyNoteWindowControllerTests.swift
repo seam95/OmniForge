@@ -146,6 +146,214 @@ final class StickyNoteWindowControllerTests: XCTestCase {
         )
     }
 
+    // MARK: - 正文编辑区回归契约
+
+    func test_editor_disablesAutomaticTextSubstitutionsAndPreservesASCIIQuotes() {
+        let controller = makeController(note: StickyNote(content: ""))
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+
+        XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled, "不得把英文直引号自动替换成中文样式弯引号")
+        XCTAssertFalse(textView.isAutomaticDashSubstitutionEnabled, "不得把 -- 自动替换成破折号")
+        XCTAssertFalse(textView.isAutomaticTextReplacementEnabled, "不得启用系统自动文本替换")
+        XCTAssertFalse(textView.isAutomaticSpellingCorrectionEnabled, "不得自动纠错改写输入")
+        XCTAssertFalse(textView.isGrammarCheckingEnabled, "不得启用语法检查")
+        XCTAssertFalse(textView.isContinuousSpellCheckingEnabled, "不得启用连续拼写检查")
+        XCTAssertFalse(textView.isAutomaticTextCompletionEnabled, "不得启用系统自动文本补全")
+        XCTAssertFalse(textView.smartInsertDeleteEnabled, "不得在删改/粘贴时自动增删空格")
+        XCTAssertFalse(textView.usesFontPanel)
+        XCTAssertFalse(textView.usesRuler)
+        XCTAssertEqual(textView.enabledTextCheckingTypes, 0)
+
+        let raw = "\"hello\" 'world' -- wait..."
+        textView.insertText(raw, replacementRange: NSRange(location: NSNotFound, length: 0))
+        textView.checkTextInDocument(nil)
+        drainMainRunLoop()
+
+        XCTAssertEqual(textView.string, raw, "英文引号、双短横与省略号必须原样保留")
+    }
+
+    func test_editor_lineHeightChangeImmediatelyUpdatesExistingAndTypedText() {
+        var note = StickyNote(content: "Line 1\nLine 2\nLine 3", fontSize: 13, lineHeight: 1.0)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller),
+              let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else {
+            return XCTFail("未找到便签正文布局组件")
+        }
+
+        layoutManager.ensureLayout(for: textContainer)
+        let heightAt1x = layoutManager.usedRect(for: textContainer).height
+
+        note.lineHeight = 2.0
+        controller.apply(note: note)
+        drainMainRunLoop()
+        layoutManager.ensureLayout(for: textContainer)
+        let heightAt2x = layoutManager.usedRect(for: textContainer).height
+
+        XCTAssertGreaterThan(heightAt2x, heightAt1x + 20, "已有正文切换行高 1.0 -> 2.0 后布局高度必须立刻增加")
+        let storagePS = textView.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        let typingPS = textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        XCTAssertEqual(storagePS?.lineSpacing ?? -1, 13, accuracy: 0.01)
+        XCTAssertEqual(typingPS?.lineSpacing ?? -1, 13, accuracy: 0.01)
+    }
+
+    func test_editor_blankNoteWithCustomLineHeight_appliesLineSpacingWhenTyping() {
+        let note = StickyNote(content: "", fontSize: 13, lineHeight: 2.0)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+
+        textView.insertText("A\nB\nC", replacementRange: NSRange(location: NSNotFound, length: 0))
+        let storagePS = textView.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+
+        XCTAssertEqual(storagePS?.lineSpacing ?? -1, 13, accuracy: 0.01, "空便签预设行高 2.0 后直接打字必须立即带出对应行距")
+    }
+
+    func test_editor_collapseAndExpand_preservesTextViewInstanceAndUndoHistory() {
+        var note = StickyNote(content: "")
+        let controller = makeController(note: note)
+        guard let panel = panel(of: controller),
+              let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签窗口或正文 NSTextView")
+        }
+
+        panel.makeFirstResponder(textView)
+        textView.insertText("第一段", replacementRange: NSRange(location: NSNotFound, length: 0))
+        textView.breakUndoCoalescing()
+        textView.insertText("第二段", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(textView.undoManager?.canUndo ?? false)
+
+        note.content = textView.string
+        note.collapsed = true
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        XCTAssertFalse(textView.isEditable, "折叠后正文不得继续接收编辑")
+        XCTAssertFalse(panel.firstResponder === textView, "折叠后必须解除正文焦点，避免盲打字")
+
+        note.collapsed = false
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        let expandedTextView = renderedTextView(in: controller)
+        XCTAssertTrue(expandedTextView === textView, "折叠再展开应保留同一 NSTextView 实例")
+        XCTAssertTrue(textView.isEditable, "展开后应恢复可编辑")
+        XCTAssertTrue(textView.undoManager?.canUndo ?? false, "折叠再展开不得清空撤销栈")
+    }
+
+    func test_editor_collapseAndExpand_preservesScrollOffset() {
+        let longText = (1...40).map { "第 \($0) 行便签正文内容" }.joined(separator: "\n")
+        var note = StickyNote(content: longText)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller),
+              let scrollView = textView.enclosingScrollView else {
+            return XCTFail("未找到便签正文或滚动容器")
+        }
+
+        textView.layoutManager?.ensureLayout(for: textView.textContainer!)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        let beforeScrollY = scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(beforeScrollY, 80, "前置滚动位置应已离开顶部")
+
+        note.collapsed = true
+        controller.apply(note: note)
+        drainMainRunLoop(0.25)
+
+        note.collapsed = false
+        controller.apply(note: note)
+        drainMainRunLoop(0.25)
+
+        let afterScrollY = scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(afterScrollY, beforeScrollY, accuracy: 2.0, "折叠再展开应保留正文滚动位置")
+    }
+
+    func test_editor_deleteAllAndRetype_retainsConfiguredLineHeight() {
+        let note = StickyNote(content: "旧内容\n第二行", fontSize: 13, lineHeight: 2.0)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+
+        // 模拟全选删除清空正文后再重新输入
+        textView.setSelectedRange(NSRange(location: 0, length: (textView.string as NSString).length))
+        textView.deleteBackward(nil)
+        XCTAssertEqual(textView.string, "")
+        XCTAssertTrue(textView.shouldDrawPlaceholder, "全选删空后占位提示必须恢复")
+
+        textView.insertText("新第一行\n新第二行", replacementRange: NSRange(location: NSNotFound, length: 0))
+        let storagePS = textView.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(storagePS?.lineSpacing ?? -1, 13, accuracy: 0.01, "全选删空再重新打字必须保持当前行高")
+    }
+
+    func test_editor_fontSizeChangeUpdatesLineSpacingProportionally() {
+        var note = StickyNote(content: "Line 1\nLine 2", fontSize: 13, lineHeight: 2.0)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+
+        note.fontSize = 20
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        let storagePS = textView.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        let typingPS = textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        XCTAssertEqual(storagePS?.lineSpacing ?? -1, 20, accuracy: 0.01, "字号增大时行间距必须按 (lineHeight - 1) * fontSize 联动更新")
+        XCTAssertEqual(typingPS?.lineSpacing ?? -1, 20, accuracy: 0.01)
+    }
+
+    func test_editor_markSavedDoesNotRewriteTextStorageAttributes() {
+        final class StorageEditCounter: NSObject, NSTextStorageDelegate {
+            var count = 0
+            func textStorage(
+                _ textStorage: NSTextStorage,
+                didProcessEditing editedMask: NSTextStorageEditActions,
+                range editedRange: NSRange,
+                changeInLength delta: Int
+            ) {
+                count += 1
+            }
+        }
+
+        let controller = makeController(note: StickyNote(content: "稳定内容"))
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+
+        let counter = StorageEditCounter()
+        textView.textStorage?.delegate = counter
+        counter.count = 0
+
+        // 模拟落库完成复位状态栏：样式与文本均未变，不得触碰 textStorage。
+        controller.markSaved()
+        drainMainRunLoop()
+
+        XCTAssertEqual(counter.count, 0, "样式未变化时的状态栏刷新不得重复覆写 textStorage 属性")
+    }
+
+    func test_editor_initiallyCollapsedNoteExpandsWithValidContainerWidth() {
+        var note = StickyNote(content: "重启恢复的折叠便签", collapsed: true)
+        let controller = makeController(note: note)
+        guard let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签正文 NSTextView")
+        }
+        XCTAssertFalse(textView.isEditable)
+
+        note.collapsed = false
+        controller.apply(note: note)
+        drainMainRunLoop()
+        panel(of: controller)?.contentView?.layoutSubtreeIfNeeded()
+        drainMainRunLoop()
+
+        XCTAssertTrue(textView.isEditable)
+        XCTAssertGreaterThan(textView.frame.width, 100, "初始折叠态便签展开后正文宽度不得塌缩为 0")
+        XCTAssertGreaterThan(textView.textContainer?.containerSize.width ?? 0, 100)
+    }
+
     // MARK: - Helpers
 
     private func makeController(note: StickyNote) -> StickyNoteWindowController {
@@ -156,6 +364,30 @@ final class StickyNoteWindowControllerTests: XCTestCase {
         )
         controllers.append(controller)
         return controller
+    }
+
+    private func renderedTextView(in controller: StickyNoteWindowController) -> StickyNoteActivatableTextView? {
+        guard let panel = panel(of: controller),
+              let contentView = panel.contentView else { return nil }
+        contentView.layoutSubtreeIfNeeded()
+        drainMainRunLoop()
+        return findTextView(in: contentView)
+    }
+
+    private func findTextView(in view: NSView) -> StickyNoteActivatableTextView? {
+        if let tv = view as? StickyNoteActivatableTextView {
+            return tv
+        }
+        for subview in view.subviews {
+            if let found = findTextView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func drainMainRunLoop(_ seconds: TimeInterval = 0.05) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
     /// `panel` 为 private 存储：Mirror 读取（与 TranslationWindowControllerTests 同一先例）。

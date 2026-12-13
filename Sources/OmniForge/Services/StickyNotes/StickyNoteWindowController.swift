@@ -40,11 +40,17 @@ final class StickyNoteViewModel: ObservableObject {
     }
 
     func markSaving() {
+        guard !isSaving else { return }
         isSaving = true
     }
 
-    /// 外部状态同步（Manager 动作 / 落库 flush 后）。
-    /// 文本仅在与当前值不同时更新，避免打断正在进行的输入。
+    /// 落库防抖完成后仅复位状态栏指示，不触发外部 note 全量回写。
+    func markSaved() {
+        guard isSaving else { return }
+        isSaving = false
+    }
+
+    /// 外部状态同步（Manager 动作 / 显式同步）。
     func apply(_ note: StickyNote) {
         self.note = note
         isSaving = false
@@ -160,6 +166,9 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         defer { trace("window.apply.end") }
         viewModel.apply(note)
         applyWindowLevel(pinned: note.pinned)
+        if note.collapsed, panel.firstResponder is NSTextView {
+            panel.makeFirstResponder(nil)
+        }
         let isInteracting = dragStartOrigin != nil || resizeStartFrame != nil
         guard !isInteracting else { return }
         let collapsedChanged = note.collapsed != lastCollapsed
@@ -270,6 +279,11 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         trace("window.bringToFront.after")
     }
 
+    /// 仅复位状态栏保存指示，不触碰窗口层级、frame 或 Z 序。
+    func markSaved() {
+        viewModel.markSaved()
+    }
+
     func close() {
         trace("window.close")
         diagnosticsTimer?.invalidate()
@@ -293,21 +307,39 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     // MARK: - 激活（正文点击）
 
     /// 点正文 / 新建进入编辑：激活应用并聚焦文本，保证中文输入法可用。
-    /// 新建路径由 Registry 的 showAndFocus 复用。
+    /// 幂等守卫：折叠态拒绝激活；应用、窗口与正文第一响应者均已就绪时直接返回，
+    /// 避免编辑中点击光标/拖选文字被重复激活与异步聚焦打断。
     func activateForTyping() {
+        guard !lastCollapsed else { return }
         trace("window.activateForTyping.before")
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        makeTextViewFirstResponder()
+        if !panel.isKeyWindow {
+            panel.makeKeyAndOrderFront(nil)
+        }
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if !isTextViewFirstResponder() {
+            makeTextViewFirstResponder()
+        }
         trace("window.activateForTyping.after")
     }
 
+    private func isTextViewFirstResponder() -> Bool {
+        guard let host = panel.contentViewController as? NSHostingController<AnyView>,
+              let textView = Self.firstTextView(in: host.view) else {
+            return false
+        }
+        return panel.firstResponder === textView
+    }
+
     private func makeTextViewFirstResponder() {
-        // makeKey 当拍内 firstResponder 可能尚未就绪，延后一拍设置。
+        // makeKey 当拍内 firstResponder 可能尚未就绪，延后一拍设置；
+        // 若期间用户已点击落好焦点或窗口已折叠，则不再覆盖。
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            guard let host = self.panel.contentViewController as? NSHostingController<AnyView> else { return }
-            let textView = Self.firstTextView(in: host.view)
+            guard let self, !self.lastCollapsed else { return }
+            guard let host = self.panel.contentViewController as? NSHostingController<AnyView>,
+                  let textView = Self.firstTextView(in: host.view),
+                  self.panel.firstResponder !== textView else { return }
             self.panel.makeFirstResponder(textView)
             self.trace("window.firstResponder.applied")
         }

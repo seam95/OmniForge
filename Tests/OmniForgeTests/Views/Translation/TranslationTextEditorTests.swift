@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import SwiftUI
 import XCTest
 @testable import OmniForge
 
@@ -146,5 +147,45 @@ final class TranslationTextEditorTests: XCTestCase {
         textView.unmarkText()
 
         XCTAssertEqual(counter.markedText.last, false, "组合结束后必须上报 false")
+    }
+
+    func test_translationTextEditor_disablesAutomaticTextSubstitutions() {
+        var text = ""
+        let editor = TranslationTextEditor(
+            text: Binding(get: { text }, set: { text = $0 }),
+            focusRequest: 0,
+            onSubmit: {},
+            onEscape: {},
+            onMarkedTextChange: { _ in },
+            onFocusChange: { _ in }
+        )
+        let host = NSHostingView(rootView: editor)
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        guard let textView = findTranslationTextView(in: host) else {
+            return XCTFail("未找到翻译原文 NSTextView")
+        }
+
+        XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled, "翻译原文框不得把英文引号自动变成弯引号")
+        XCTAssertFalse(textView.isAutomaticDashSubstitutionEnabled, "翻译原文框不得把 -- 自动变成破折号")
+        XCTAssertFalse(textView.isAutomaticTextReplacementEnabled)
+        XCTAssertEqual(textView.enabledTextCheckingTypes, 0)
+
+        let raw = "\"quote\" 'single' -- flag"
+        textView.insertText(raw, replacementRange: NSRange(location: NSNotFound, length: 0))
+        textView.checkTextInDocument(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(textView.string, raw)
+    }
+
+    private func findTranslationTextView(in view: NSView) -> TranslationInputTextView? {
+        if let tv = view as? TranslationInputTextView { return tv }
+        for subview in view.subviews {
+            if let found = findTranslationTextView(in: subview) { return found }
+        }
+        return nil
     }
 }

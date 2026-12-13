@@ -17,6 +17,8 @@ protocol StickyNoteWindowPresenting: AnyObject {
     /// 关闭并释放全部窗口（功能卸载 / 退出）。
     func dismissAll()
     func bringToFront(id: UUID)
+    /// 防抖落库完成：仅复位该窗口状态栏「保存中…」指示，不触发全量同步或窗口置前。
+    func markSaved(id: UUID)
 }
 
 extension StickyNoteWindowPresenting {
@@ -26,4 +28,6 @@ extension StickyNoteWindowPresenting {
     func showAndFocus(note: StickyNote) {
         show(note: note)
     }
+
+    func markSaved(id: UUID) {}
 }

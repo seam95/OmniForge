@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// 正文 NSTextView 与占位符共用的内边距：两者必须严格同行同列，
-/// 光标与「写下就好…」错位即因两处内边距各自为政。
+/// 正文 NSTextView 的内边距（占位文字已下沉到 NSTextView 内部按
+/// `textContainerOrigin` 同源绘制，与首行文本及光标天然同位）。
 private enum StickyNoteTextInset {
     static let horizontal: CGFloat = 6
     static let top: CGFloat = 8
@@ -23,9 +23,6 @@ struct StickyNoteContentView: View {
     @State private var toolbarWidth: CGFloat = 0
     @State private var showsReminderPanel = false
     @State private var showsFontPanel = false
-    /// 正文处于输入法组合态（marked text，拼音未确认）：组合期间隐藏占位提示，
-    /// 否则组合拼音与「写下就好…」视觉重叠。
-    @State private var editorHasMarkedText = false
 
     /// `debugShowsFontPanel` 仅供离屏渲染 / 预览直出档位面板打开态。
     init(
@@ -56,14 +53,20 @@ struct StickyNoteContentView: View {
                 .padding(.horizontal, 8)
                 .padding(.top, 6)
                 .padding(.bottom, 4)
-            if !note.collapsed {
+            // 折叠时收起高度并隐藏交互而非销毁正文控件，保留撤销栈（⌘Z）与滚动位置。
+            VStack(spacing: 0) {
                 editor
                 statusBar
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
             }
+            .frame(maxHeight: note.collapsed ? 0 : .infinity, alignment: .top)
+            .clipped()
+            .opacity(note.collapsed ? 0 : 1)
+            .allowsHitTesting(!note.collapsed)
+            .accessibilityHidden(note.collapsed)
         }
-        // 顶对齐：折叠后正文移除、VStack 只剩工具栏，默认居中会让按钮
+        // 顶对齐：折叠后正文高度收为 0、只剩工具栏，默认居中会让按钮
         // 在窗口收缩动画期间先下沉再回弹；钉顶边与窗口层顶边对齐收缩一致。
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.background(colorScheme: colorScheme))
@@ -75,7 +78,13 @@ struct StickyNoteContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: StickyNoteChrome.cornerRadius, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: StickyNoteChrome.cornerRadius, style: .continuous))
         .omniNoFocusRing()
-        // 正文显隐与窗口收缩动画（AppKit setFrame animate）时长衔接。
+        .onChange(of: note.collapsed) { _, collapsed in
+            if collapsed {
+                showsReminderPanel = false
+                showsFontPanel = false
+            }
+        }
+        // 正文显隐与窗口收缩动画（AppKit 逐步 setFrame）时长衔接。
         .animation(.easeInOut(duration: 0.18), value: note.collapsed)
     }
 
@@ -216,32 +225,22 @@ struct StickyNoteContentView: View {
     // MARK: - 正文
 
     private var editor: some View {
-        ZStack(alignment: .topLeading) {
-            StickyNoteTextEditor(
-                text: note.content,
-                fontSize: note.fontSize,
-                lineHeight: note.lineHeight,
-                palette: palette,
-                colorScheme: colorScheme,
-                onActivate: onActivateForTyping,
-                onMarkedTextChange: { editorHasMarkedText = $0 },
-                onTextChange: { content in
-                    viewModel.markSaving()
-                    viewModel.updateContentLocally(content)
-                    actions().onContentChanged(note.id, content)
-                }
-            )
-            // 组合态（拼音未确认）期间占位符必须让位：marked text 由输入法
-            // 绘制在文字层上，占位符照常渲染会与其重叠成「乱码」观感。
-            if note.content.isEmpty && !editorHasMarkedText {
-                Text(strings.stickyNotePlaceholder)
-                    .font(.system(size: note.fontSize))
-                    .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.45))
-                    .padding(.horizontal, StickyNoteTextInset.horizontal)
-                    .padding(.top, StickyNoteTextInset.top)
-                    .allowsHitTesting(false)
+        StickyNoteTextEditor(
+            text: note.content,
+            placeholder: strings.stickyNotePlaceholder,
+            noteColor: note.color,
+            fontSize: note.fontSize,
+            lineHeight: note.lineHeight,
+            palette: palette,
+            colorScheme: colorScheme,
+            isCollapsed: note.collapsed,
+            onActivate: onActivateForTyping,
+            onTextChange: { content in
+                viewModel.markSaving()
+                viewModel.updateContentLocally(content)
+                actions().onContentChanged(note.id, content)
             }
-        }
+        )
         .padding(.horizontal, 6)
     }
 
@@ -475,116 +474,316 @@ struct StickyNoteInteractionRegion: NSViewRepresentable {
     }
 }
 
-// MARK: - 正文 NSTextView（激活 + 系统右键菜单）
+// MARK: - 正文 NSTextView（纯文本基座 + 内建占位符 + 幂等激活）
 
-/// 点正文先激活应用（IME），再交给系统处理选择 / 光标。
+/// 便签正文滚动容器：在布局变化（首次挂载、窗口缩放、折叠展开）时同步
+/// 文档视图宽度与最小高度，杜绝初始折叠或 `.zero` 创建导致容器宽度塌缩为 0。
+@MainActor
+final class StickyNoteTextScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        syncDocumentViewGeometry()
+    }
+
+    func syncDocumentViewGeometry() {
+        guard !isHidden,
+              let textView = documentView as? NSTextView else { return }
+        let targetWidth = contentSize.width
+        let targetHeight = contentSize.height
+        guard targetWidth > 0 else { return }
+        if abs(textView.frame.width - targetWidth) > 0.5 {
+            textView.frame.size.width = targetWidth
+        }
+        if abs(textView.minSize.height - targetHeight) > 0.5 {
+            textView.minSize = NSSize(width: 0, height: targetHeight)
+        }
+        if textView.frame.height < targetHeight {
+            textView.frame.size.height = targetHeight
+        }
+    }
+}
+
+/// 便签正文样式指纹：用于 `updateNSView` 脏检查，避免打字/保存状态切换时无条件覆写全文属性。
+private struct StickyNoteEditorStyleKey: Equatable {
+    let fontSize: CGFloat
+    let lineHeight: Double
+    let noteColor: StickyNoteColor
+    let colorScheme: ColorScheme
+    let placeholderText: String
+}
+
+/// 便签正文 `NSTextView`：
+/// - 占位提示直接按 `textContainerOrigin` 自绘，天然与首行文字及光标同位、且随 `hasMarkedText()` 自动让位；
+/// - 接受非激活窗口首次点击（`acceptsFirstMouse`），并仅在应用/窗口/第一响应者未就绪时触发激活；
+/// - 排版样式一次性同步 `defaultParagraphStyle`、`typingAttributes` 与已有 `textStorage`。
 @MainActor
 final class StickyNoteActivatableTextView: NSTextView {
     var onActivate: (() -> Void)?
-    /// 输入法组合态变化回调：占位符显隐与外部文本回写守卫的共同依据。
-    var onMarkedStateChanged: ((Bool) -> Void)?
+    /// 测试钩子：生产为 nil，回落 `NSApp.isActive`。
+    var isAppActiveProvider: (() -> Bool)?
+
+    var placeholderText: String = "" {
+        didSet {
+            if oldValue != placeholderText {
+                needsDisplay = true
+            }
+        }
+    }
+
+    var placeholderColor: NSColor = .placeholderTextColor {
+        didSet {
+            if oldValue != placeholderColor {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private var currentParagraphStyle: NSParagraphStyle?
+
+    /// 当前是否应绘制占位提示：仅在内容为空且非输入法组合态时显示。
+    var shouldDrawPlaceholder: Bool {
+        string.isEmpty && !hasMarkedText() && !placeholderText.isEmpty
+    }
+
+    /// 是否需要激活应用 / 便签窗口 / 聚焦本编辑框：已在编辑态时无需重复干扰。
+    var needsActivationForTyping: Bool {
+        let appActive = isAppActiveProvider?() ?? NSApp.isActive
+        guard appActive, let window else { return true }
+        return !window.isKeyWindow || window.firstResponder !== self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
 
     override func mouseDown(with event: NSEvent) {
-        onActivate?()
+        activateForTypingIfNeeded()
         super.mouseDown(with: event)
     }
 
-    // 组合态的进入与退出都收口在这三个入口：setMarkedText 进入/更新组合拼音，
-    // unmarkText 与 insertText（确认上屏）结束组合。super 处理完读 hasMarkedText
-    // 上报，组合态期间 textDidChange 不回调，SwiftUI 侧无从自行感知。
+    override func rightMouseDown(with event: NSEvent) {
+        activateForTypingIfNeeded()
+        super.rightMouseDown(with: event)
+    }
+
+    private func activateForTypingIfNeeded() {
+        guard isEditable, needsActivationForTyping else { return }
+        onActivate?()
+    }
+
+    // 组合态进入/更新/退出与正文变化均请求重绘，确保内建占位符与输入法组合串永不重叠。
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-        onMarkedStateChanged?(hasMarkedText())
+        needsDisplay = true
     }
 
     override func unmarkText() {
         super.unmarkText()
-        onMarkedStateChanged?(hasMarkedText())
+        needsDisplay = true
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         super.insertText(string, replacementRange: replacementRange)
-        onMarkedStateChanged?(hasMarkedText())
+        needsDisplay = true
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        if string.isEmpty,
+           let paragraphStyle = currentParagraphStyle,
+           typingAttributes[.paragraphStyle] == nil {
+            typingAttributes[.paragraphStyle] = paragraphStyle
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard shouldDrawPlaceholder else { return }
+        let drawFont = font ?? .systemFont(ofSize: NSFont.systemFontSize)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: drawFont,
+            .foregroundColor: placeholderColor,
+        ]
+        let rect = placeholderDrawRect()
+        guard rect.width > 0, rect.height > 0 else { return }
+        NSAttributedString(string: placeholderText, attributes: attributes).draw(
+            with: rect,
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+        )
+    }
+
+    /// 占位文字绘制区域：与文本容器原点（`textContainerOrigin` + `lineFragmentPadding`）完全一致。
+    func placeholderDrawRect() -> NSRect {
+        let origin = textContainerOrigin
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        return NSRect(
+            x: origin.x + padding,
+            y: origin.y,
+            width: max(bounds.width - (origin.x + padding) * 2, 0),
+            height: max(bounds.height - origin.y * 2, 0)
+        )
+    }
+
+    /// 统一应用字号、行高倍数、文字颜色与占位样式：
+    /// 同时更新 `defaultParagraphStyle`、`typingAttributes` 和已有 `textStorage`，
+    /// 确保空便签现打、已有内容切换行高和字号/行高联动均即时生效。
+    func applyTypography(
+        fontSize: CGFloat,
+        lineHeight: Double,
+        textColor: NSColor,
+        placeholderText: String,
+        placeholderColor: NSColor
+    ) {
+        let targetFont = NSFont.systemFont(ofSize: fontSize)
+        let paragraphStyle = NSMutableParagraphStyle()
+        // lineSpacing 只加在行与行之间，首行基线不动，单行占位与光标自然同位。
+        paragraphStyle.lineSpacing = CGFloat((lineHeight - 1) * fontSize)
+        currentParagraphStyle = paragraphStyle
+
+        self.font = targetFont
+        self.textColor = textColor
+        self.insertionPointColor = textColor
+        self.defaultParagraphStyle = paragraphStyle
+        self.placeholderText = placeholderText
+        self.placeholderColor = placeholderColor
+
+        var updatedTyping = typingAttributes
+        updatedTyping[.font] = targetFont
+        updatedTyping[.foregroundColor] = textColor
+        updatedTyping[.paragraphStyle] = paragraphStyle
+        typingAttributes = updatedTyping
+
+        reapplyParagraphStyleToStorage()
+        needsDisplay = true
+    }
+
+    /// 将当前段落样式写回已有正文（不经过 `shouldChangeText`，不污染撤销栈）。
+    func reapplyParagraphStyleToStorage() {
+        guard let paragraphStyle = currentParagraphStyle,
+              let storage = textStorage,
+              storage.length > 0 else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: fullRange)
+        storage.endEditing()
     }
 }
 
 struct StickyNoteTextEditor: NSViewRepresentable {
     let text: String
+    let placeholder: String
+    let noteColor: StickyNoteColor
     let fontSize: CGFloat
     let lineHeight: Double
     let palette: StickyNotePalette
     let colorScheme: ColorScheme
+    let isCollapsed: Bool
     let onActivate: () -> Void
-    let onMarkedTextChange: (Bool) -> Void
     let onTextChange: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onTextChange: onTextChange)
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
+    func makeNSView(context: Context) -> StickyNoteTextScrollView {
         let textView = StickyNoteActivatableTextView(frame: .zero)
+        textView.configureForPlainTextEditing()
         textView.onActivate = onActivate
-        textView.onMarkedStateChanged = onMarkedTextChange
         textView.delegate = context.coordinator
-        textView.isRichText = false
-        textView.allowsUndo = true
         textView.drawsBackground = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        // 显式内边距并去掉默认 5pt 行片段内衬，使文字原点与占位符共用
-        // StickyNoteTextInset（否则光标与占位符上下错一行）
         textView.textContainerInset = NSSize(
             width: StickyNoteTextInset.horizontal,
             height: StickyNoteTextInset.top
         )
         textView.textContainer?.lineFragmentPadding = 0
         textView.autoresizingMask = [.width]
-        applyStyle(to: textView)
 
-        let scrollView = NSScrollView()
+        let scrollView = StickyNoteTextScrollView()
         scrollView.documentView = textView
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.autoresizingMask = [.width, .height]
         StickyNoteScroller.install(on: scrollView).knobColor = scrollerKnobColor
+
+        // 首次挂载直接应用样式并写入初始正文，避免依赖二次 updateNSView 补写。
+        applyStyle(to: textView, scrollView: scrollView)
+        context.coordinator.lastAppliedStyleKey = currentStyleKey
+        if !text.isEmpty {
+            textView.string = text
+            textView.reapplyParagraphStyleToStorage()
+        }
+        applyCollapsedState(to: textView, scrollView: scrollView)
         return scrollView
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    func updateNSView(_ scrollView: StickyNoteTextScrollView, context: Context) {
         guard let textView = scrollView.documentView as? StickyNoteActivatableTextView else { return }
         textView.onActivate = onActivate
-        textView.onMarkedStateChanged = onMarkedTextChange
         context.coordinator.onTextChange = onTextChange
-        applyStyle(to: textView)
-        (scrollView.verticalScroller as? StickyNoteScroller)?.knobColor = scrollerKnobColor
-        // 仅外部状态与当前文本不同才回写，避免打断输入；
-        // 组合态期间绝不回写：textView.string 此刻含未确认拼音，回写等于
-        // 清空组合文字、打断输入法会话（差异会在组合结束后的下一拍补齐）。
-        if !textView.hasMarkedText(), textView.string != text {
-            let selectedRanges = textView.selectedRanges
-            textView.string = text
-            textView.selectedRanges = selectedRanges
+
+        let styleKey = currentStyleKey
+        if context.coordinator.lastAppliedStyleKey != styleKey {
+            applyStyle(to: textView, scrollView: scrollView)
+            context.coordinator.lastAppliedStyleKey = styleKey
+        }
+
+        applyCollapsedState(to: textView, scrollView: scrollView)
+
+        if textView.replaceTextPreservingClampedSelection(text) {
+            textView.reapplyParagraphStyleToStorage()
+            textView.needsDisplay = true
         }
     }
 
-    private func applyStyle(to textView: NSTextView) {
-        let nsText = textNSColor
-        textView.font = .systemFont(ofSize: fontSize)
-        textView.textColor = nsText
-        textView.insertionPointColor = nsText
-        applyLineHeight(to: textView)
+    private var currentStyleKey: StickyNoteEditorStyleKey {
+        StickyNoteEditorStyleKey(
+            fontSize: fontSize,
+            lineHeight: lineHeight,
+            noteColor: noteColor,
+            colorScheme: colorScheme,
+            placeholderText: placeholder
+        )
     }
 
-    /// 行高倍数 → 行间距：lineSpacing 只加在行与行之间、首行基线不动，
-    /// 占位符（单行 Text）与光标对齐不受影响；lineHeightMultiple 会推低
-    /// 首行基线，SwiftUI 占位符无法等价复现，故不采用。
-    private func applyLineHeight(to textView: NSTextView) {
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = CGFloat((lineHeight - 1) * fontSize)
-        textView.defaultParagraphStyle = paragraphStyle
+    private func applyStyle(
+        to textView: StickyNoteActivatableTextView,
+        scrollView: StickyNoteTextScrollView
+    ) {
+        let nsText = textNSColor
+        textView.applyTypography(
+            fontSize: fontSize,
+            lineHeight: lineHeight,
+            textColor: nsText,
+            placeholderText: placeholder,
+            placeholderColor: nsText.withAlphaComponent(0.45)
+        )
+        (scrollView.verticalScroller as? StickyNoteScroller)?.knobColor = scrollerKnobColor
+    }
+
+    private func applyCollapsedState(
+        to textView: StickyNoteActivatableTextView,
+        scrollView: StickyNoteTextScrollView
+    ) {
+        let editable = !isCollapsed
+        if textView.isEditable != editable {
+            textView.isEditable = editable
+        }
+        if scrollView.isHidden != isCollapsed {
+            scrollView.isHidden = isCollapsed
+        }
+        if !isCollapsed {
+            scrollView.syncDocumentViewGeometry()
+        }
     }
 
     private var textNSColor: NSColor {
@@ -600,6 +799,7 @@ struct StickyNoteTextEditor: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onTextChange: (String) -> Void
+        fileprivate var lastAppliedStyleKey: StickyNoteEditorStyleKey?
 
         init(onTextChange: @escaping (String) -> Void) {
             self.onTextChange = onTextChange

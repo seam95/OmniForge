@@ -35,12 +35,16 @@ struct TranslationTextEditor: NSViewRepresentable {
         textView.onMarkedStateChanged = onMarkedTextChange
         textView.onFocusStateChanged = onFocusChange
 
-        textView.isRichText = false
-        textView.allowsUndo = true
+        textView.configureForPlainTextEditing()
         textView.drawsBackground = false
         textView.font = .systemFont(ofSize: 13.5)
         textView.textColor = .labelColor
         textView.insertionPointColor = .labelColor
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -70,13 +74,8 @@ struct TranslationTextEditor: NSViewRepresentable {
         textView.onMarkedStateChanged = onMarkedTextChange
         textView.onFocusStateChanged = onFocusChange
 
-        // 外部文本回写：组合态期间绝不回写——此时 textView.string 含未确认拼音，
-        // 回写等于清空组合文字并打断输入法会话；差异在组合结束后的下一拍补齐。
-        if !textView.hasMarkedText(), textView.string != text {
-            let selectedRanges = textView.selectedRanges
-            textView.string = text
-            textView.selectedRanges = selectedRanges
-        }
+        // 外部文本回写：组合态期间绝不回写，且恢复选区前按新长度钳制防止越界。
+        textView.replaceTextPreservingClampedSelection(text)
 
         // 聚焦请求只在序号递增时执行：首次挂载不抢焦点（打开历史时不需要编辑原文），
         // 视觉首帧后再 makeFirstResponder，避免窗口尚未成为 key window 时设置失效。

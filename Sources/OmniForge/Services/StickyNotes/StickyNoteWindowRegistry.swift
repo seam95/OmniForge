@@ -94,6 +94,10 @@ final class StickyNoteWindowRegistry: StickyNoteWindowPresenting {
         controllers[id]?.bringToFront()
     }
 
+    func markSaved(id: UUID) {
+        controllers[id]?.markSaved()
+    }
+
     /// 窗口侧动作集合：从 Manager 绑定；Manager 未就绪时安全降级为 no-op。
     private func makeActions() -> StickyNoteViewActions {
         guard let manager else { return .noop }

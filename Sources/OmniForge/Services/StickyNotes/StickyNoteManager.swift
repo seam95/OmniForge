@@ -588,8 +588,8 @@ final class StickyNoteManager: ObservableObject {
             dirtyNoteIDs.insert(id)
             lastPersistError = error.localizedDescription
         }
-        // 落库后同步窗口，驱动状态栏「保存中…」复位。
-        syncWindow(id: id)
+        // 落库后仅复位状态栏「保存中…」指示，避免借道 syncWindow 触发整窗重刷与置前重排。
+        windowPresenter.markSaved(id: id)
         updateSavingIndicator()
     }
 
