@@ -35,13 +35,16 @@ final class PermissionsPortalStateTests: XCTestCase {
     func test_usageEntries_keepAwakeNotificationsAlwaysOptional() {
         let entries = PermissionsPortalState.usageEntries(
             for: .notifications,
-            isAvailable: { $0 == .keepAwake || $0 == .systemMonitor },
+            isAvailable: { $0 == .keepAwake || $0 == .tokenUsage || $0 == .systemMonitor },
             mouseJiggleEnabled: false
         )
         let keepAwake = entries.first { $0.feature == .keepAwake }
+        let tokenUsage = entries.first { $0.feature == .tokenUsage }
         let monitor = entries.first { $0.feature == .systemMonitor }
         XCTAssertEqual(keepAwake?.usage, .optional)
-        XCTAssertEqual(monitor?.usage, .optional)
+        XCTAssertEqual(tokenUsage?.usage, .optional)
+        // 4.2.0 下线系统监控阈值告警后，系统监控不再使用通知权限。
+        XCTAssertNil(monitor)
     }
 
     func test_usageEntries_requiredFeaturesStayRequired() {

@@ -16,9 +16,10 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         }
         view.cacheDisplay(in: view.bounds, to: rep)
 
-        // NSBitmapImageRep：(0,0) 在左上。取靠近顶/底中心像素（避开 1pt 边框）。
-        let topY = 3
-        let bottomY = Int(rep.pixelsHigh) - 4
+        // NSBitmapImageRep：(0,0) 在左上。按位图高度比例采样（避开 1pt 边框），
+        // 无论 1x（CI 虚拟屏）还是 2x Retina 都能稳定命中上半/下半色带。
+        let topY = Int(rep.pixelsHigh) / 4
+        let bottomY = Int(rep.pixelsHigh) * 3 / 4
         let midX = Int(rep.pixelsWide) / 2
 
         let top = sample(rep, x: midX, y: topY)
@@ -37,19 +38,17 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         return (pixel[0], pixel[1], pixel[2], pixel[3])
     }
 
-    /// 直接写 bitmap 行 0 = 顶边：顶红底蓝。
+    /// 直接写 bitmap：上半红、下半蓝（y = 0 在顶边），避免单行在 1x 缩放下被边框覆盖。
     private func makeTopRedBottomBlueImage(width: Int, height: Int) throws -> CGImage {
         let bytesPerRow = width * 4
         var data = [UInt8](repeating: 0, count: bytesPerRow * height)
         for y in 0..<height {
             for x in 0..<width {
                 let i = y * bytesPerRow + x * 4
-                if y == 0 {
+                if y < height / 2 {
                     data[i] = 255; data[i + 1] = 0; data[i + 2] = 0; data[i + 3] = 255
-                } else if y == height - 1 {
-                    data[i] = 0; data[i + 1] = 0; data[i + 2] = 255; data[i + 3] = 255
                 } else {
-                    data[i] = 0; data[i + 1] = 255; data[i + 2] = 0; data[i + 3] = 255
+                    data[i] = 0; data[i + 1] = 0; data[i + 2] = 255; data[i + 3] = 255
                 }
             }
         }

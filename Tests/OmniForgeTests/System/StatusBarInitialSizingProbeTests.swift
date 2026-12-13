@@ -9,6 +9,19 @@ import XCTest
 @MainActor
 final class StatusBarInitialSizingProbeTests: XCTestCase {
     func test_offscreenPump_initialMeasurementReadyAndAdaptive() {
+        let wasMonitorAvailable = FeatureRuntime.shared.isAvailable(.systemMonitor)
+        let previousPanel = UserDefaults.standard.object(forKey: UserDefaultsKeys.lastControlCenterPanel)
+        FeatureRuntime.shared.setAvailable(.systemMonitor, true)
+        UserDefaults.standard.set(MenuPanel.systemMonitor.rawValue, forKey: UserDefaultsKeys.lastControlCenterPanel)
+        defer {
+            FeatureRuntime.shared.setAvailable(.systemMonitor, wasMonitorAvailable)
+            if let previousPanel {
+                UserDefaults.standard.set(previousPanel, forKey: UserDefaultsKeys.lastControlCenterPanel)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.lastControlCenterPanel)
+            }
+        }
+
         let state = makeStateForObservation()
         let context = ControlCenterSizingContext(backingScaleProvider: { 2 })
         context.availableTotalHeightProvider = { 1055 }

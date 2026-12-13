@@ -5,7 +5,7 @@ import XCTest
 /// DeepSeek 余额卡：状态派生优先级（错误 > 低阈值 > 不可用 > 正常）、
 /// 状态文案与金额/脚注格式化。
 final class DeepSeekBalanceCardStateTests: XCTestCase {
-    private let strings = L10n().s
+    private let strings = Strings.zhHans
 
     // MARK: - 状态派生
 

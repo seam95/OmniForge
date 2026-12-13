@@ -12,8 +12,15 @@ final class KeepAwakeUninstallScriptSafetyTests: XCTestCase {
         return root.appendingPathComponent("tools/uninstall-keep-awake.sh")
     }
 
+    private func requireLocalScript() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: scriptURL.path),
+            "tools/ 未纳入 Git，仅在存在本地 uninstall-keep-awake.sh 时运行安全校验"
+        )
+    }
+
     func test_scriptExistsAndIsValidZsh() throws {
-        XCTAssertTrue(FileManager.default.fileExists(atPath: scriptURL.path))
+        try requireLocalScript()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-n", scriptURL.path]
@@ -23,6 +30,7 @@ final class KeepAwakeUninstallScriptSafetyTests: XCTestCase {
     }
 
     func test_decisionTable_matchesClamshellSupport() throws {
+        try requireLocalScript()
         // prepared/enabled/restoring × 0/1
         XCTAssertEqual(try decision(phase: "prepared", actual: "0", valid: "1"), "delete_record")
         XCTAssertEqual(try decision(phase: "prepared", actual: "1", valid: "1"), "restore_zero")
@@ -35,6 +43,7 @@ final class KeepAwakeUninstallScriptSafetyTests: XCTestCase {
     }
 
     func test_scriptStaticSafety_noWildcardSudoersDelete() throws {
+        try requireLocalScript()
         let text = try String(contentsOf: scriptURL, encoding: .utf8)
         XCTAssertFalse(text.contains("rm -rf /etc/sudoers.d"))
         XCTAssertFalse(text.contains("sudoers.d/*"))

@@ -95,10 +95,28 @@ final class StatusBarControllerTests: XCTestCase {
         }
     }
 
+    private func waitUntil(timeout: TimeInterval = 1.0, condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
     func test_menuBarIconVisible_overridesHideMainIconWithMetricsAfterMetricRefresh() {
         // 回归锁：总开关开启后，指标刷新（monitor sink）不得把图钉藏回。
         // 旧代码 hideMain 仍叠加 hideMainIconWithMetrics，导致开关打开后
         // 图标短暂出现（keep-awake 路径）又随 2s 指标刷新消失。
+        let previousVisible = UserDefaults.standard.object(forKey: UserDefaultsKeys.menuBarIconVisible)
+        let wasMonitorAvailable = FeatureRuntime.shared.isAvailable(.systemMonitor)
+        defer {
+            FeatureRuntime.shared.setAvailable(.systemMonitor, wasMonitorAvailable)
+            if let previousVisible {
+                UserDefaults.standard.set(previousVisible, forKey: UserDefaultsKeys.menuBarIconVisible)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible)
+            }
+        }
+
         let state = makeStatusBarState()
         state.monitorPreferences?.update {
             $0.isEnabled = true
@@ -106,39 +124,47 @@ final class StatusBarControllerTests: XCTestCase {
             $0.enabledMenuBarMetrics = [.cpu]
         }
         FeatureRuntime.shared.setAvailable(.systemMonitor, true)
-        defer { FeatureRuntime.shared.setAvailable(.systemMonitor, false) }
 
         let windowController = ClipboardWindowController(state: state)
         let controller = StatusBarController(state: state, clipboardWindowController: windowController)
 
         // 模拟用户在通用设置打开「显示菜单栏图标」。
         UserDefaults.standard.set(true, forKey: UserDefaultsKeys.menuBarIconVisible)
-        defer { UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible) }
 
-        // 泵 runloop：让 metrics sink（combineLatest 初推 + defaults 变化链）执行。
+        // 泵 runloop：确保 metrics sink（combineLatest 初推 + defaults 变化链）执行完毕后，图标仍不被藏回。
         state.monitorPreferences?.update { $0.hideMainIconWithMetrics = true }
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        waitUntil { controller.mainButtonImageForTesting != nil }
 
         XCTAssertNotNil(controller.mainButtonImageForTesting)
     }
 
     func test_menuBarIconDisabled_hidesIconAfterMetricRefresh() {
         // 关闭方向：总开关关闭时，指标刷新后图钉必须为 nil（即便性能页未开隐藏）。
+        let previousVisible = UserDefaults.standard.object(forKey: UserDefaultsKeys.menuBarIconVisible)
+        let wasMonitorAvailable = FeatureRuntime.shared.isAvailable(.systemMonitor)
+        defer {
+            FeatureRuntime.shared.setAvailable(.systemMonitor, wasMonitorAvailable)
+            if let previousVisible {
+                UserDefaults.standard.set(previousVisible, forKey: UserDefaultsKeys.menuBarIconVisible)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible)
+            }
+        }
+
         let state = makeStatusBarState()
         state.monitorPreferences?.update {
             $0.isEnabled = true
             $0.enabledMenuBarMetrics = [.cpu]
         }
         FeatureRuntime.shared.setAvailable(.systemMonitor, true)
-        defer { FeatureRuntime.shared.setAvailable(.systemMonitor, false) }
 
         let windowController = ClipboardWindowController(state: state)
         let controller = StatusBarController(state: state, clipboardWindowController: windowController)
 
         UserDefaults.standard.set(false, forKey: UserDefaultsKeys.menuBarIconVisible)
-        defer { UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible) }
 
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        waitUntil { controller.mainButtonImageForTesting == nil }
         XCTAssertNil(controller.mainButtonImageForTesting)
     }
 
@@ -146,22 +172,31 @@ final class StatusBarControllerTests: XCTestCase {
         // 启动期回归锁：图标总开关关闭 + 菜单栏指标已配置时，主 item 必须立即可见。
         // renderer 对每个指标恒产出占位块（"--"），composed 非空；若它在首批读数
         // 到达前把整个 item 收起，用户就会看到"启动后菜单栏好几秒不出现"。
+        let previousVisible = UserDefaults.standard.object(forKey: UserDefaultsKeys.menuBarIconVisible)
+        let wasMonitorAvailable = FeatureRuntime.shared.isAvailable(.systemMonitor)
+        defer {
+            FeatureRuntime.shared.setAvailable(.systemMonitor, wasMonitorAvailable)
+            if let previousVisible {
+                UserDefaults.standard.set(previousVisible, forKey: UserDefaultsKeys.menuBarIconVisible)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible)
+            }
+        }
+
         let state = makeStatusBarState()
         state.monitorPreferences?.update {
             $0.isEnabled = true
             $0.enabledMenuBarMetrics = [.cpu, .cpuTemperature]
         }
         FeatureRuntime.shared.setAvailable(.systemMonitor, true)
-        defer { FeatureRuntime.shared.setAvailable(.systemMonitor, false) }
 
         let windowController = ClipboardWindowController(state: state)
         let controller = StatusBarController(state: state, clipboardWindowController: windowController)
 
         UserDefaults.standard.set(false, forKey: UserDefaultsKeys.menuBarIconVisible)
-        defer { UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.menuBarIconVisible) }
 
         // 首个 snapshot 尚未产生任何读数（甚至 monitor 快照还是初始空快照）时就要可见
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        waitUntil { controller.mainButtonImageForTesting == nil && controller.mainItemIsVisibleForTesting }
         XCTAssertNil(controller.mainButtonImageForTesting)
         XCTAssertTrue(
             controller.mainItemIsVisibleForTesting,

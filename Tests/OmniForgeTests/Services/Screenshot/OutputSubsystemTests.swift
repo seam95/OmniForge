@@ -285,24 +285,34 @@ final class OutputSubsystemTests: XCTestCase {
         }
     }
 
-    /// confirm 成功：pipeline 编码 + 剪贴板各一次，回调 image。
+    /// confirm 成功（默认开启晾衣绳确认缓存）：编码 + 写剪贴板 + 缓存落盘各一次，回调 image。
     @MainActor
     func test_editor_confirm_success_encodesAndWritesClipboard() throws {
+        let suiteName = "OutputSubsystemTests.confirm.default.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
         let encoder = FakeImageOutputEncoder()
         let writer = FakeClipboardImageWriter()
         let saver = FakeScreenshotSaver()
         let pin = FakePinService()
         let image = makeImage(width: 2, height: 2)
+        let pipeline = ScreenshotResultPipeline(
+            userDefaults: defaults,
+            encoder: encoder,
+            clipboardWriter: writer,
+            saver: saver
+        )
+        pipeline.pinService = pin
 
         var completed: NSImage?
         let editor = AnnotationEditorController(
             baseImage: image,
             document: AnnotationDocument(),
+            resultRunner: pipeline,
             encoder: encoder,
             clipboardWriter: writer,
-            saver: saver,
-            pinService: pin,
-            pinResultBuilder: makeResultBuilder(),
+            makeResult: makeResultBuilder(),
             onComplete: { completed = $0 }
         )
 
@@ -311,7 +321,50 @@ final class OutputSubsystemTests: XCTestCase {
         XCTAssertEqual(encoder.syncCalls.count, 1)
         XCTAssertEqual(encoder.syncCalls[0].quality, .original)
         XCTAssertEqual(writer.writes.count, 1)
-        XCTAssertEqual(saver.calls.count, 0)
+        XCTAssertEqual(saver.calls.count, 1, "默认开启确认缓存开关时应落盘晾衣绳临时缓存")
+        XCTAssertEqual(pin.pinnedResults.count, 0)
+        XCTAssertNotNil(completed)
+        XCTAssertNil(editor.lastError)
+    }
+
+    /// confirm 关闭确认缓存开关：降级为纯复制，不落盘临时缓存。
+    @MainActor
+    func test_editor_confirm_hangDisabled_skipsCacheSave() throws {
+        let suiteName = "OutputSubsystemTests.confirm.hangOff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: UserDefaultsKeys.screenshotClotheslineEditorConfirmHang)
+
+        let encoder = FakeImageOutputEncoder()
+        let writer = FakeClipboardImageWriter()
+        let saver = FakeScreenshotSaver()
+        let pin = FakePinService()
+        let image = makeImage(width: 2, height: 2)
+        let pipeline = ScreenshotResultPipeline(
+            userDefaults: defaults,
+            encoder: encoder,
+            clipboardWriter: writer,
+            saver: saver
+        )
+        pipeline.pinService = pin
+
+        var completed: NSImage?
+        let editor = AnnotationEditorController(
+            baseImage: image,
+            document: AnnotationDocument(),
+            resultRunner: pipeline,
+            encoder: encoder,
+            clipboardWriter: writer,
+            makeResult: makeResultBuilder(),
+            onComplete: { completed = $0 }
+        )
+
+        editor.confirm()
+
+        XCTAssertEqual(encoder.syncCalls.count, 1)
+        XCTAssertEqual(encoder.syncCalls[0].quality, .original)
+        XCTAssertEqual(writer.writes.count, 1)
+        XCTAssertEqual(saver.calls.count, 0, "关闭确认缓存开关后应降级为纯复制")
         XCTAssertEqual(pin.pinnedResults.count, 0)
         XCTAssertNotNil(completed)
         XCTAssertNil(editor.lastError)

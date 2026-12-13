@@ -4,6 +4,8 @@ import IOKit
 final class DiskSampler: DiskSampling {
     /// diskutil 执行器签名（与 BoundedProcessRunner.runBlocking 一致），可注入供测试
     typealias DiskutilRunner = (URL, [String], BoundedProcessRunner.Options) -> BoundedProcessOutput?
+    /// 挂载卷提供器签名，默认读系统真实挂载卷，可注入供单测隔离宿主机卷数量
+    typealias MountedVolumesProvider = () -> [DiskSupport.MountedVolume]
 
     private var previous: [String: (counters: DiskIOCounters, time: TimeInterval)] = [:]
     private var sessionTotals: [String: DiskIOCounters] = [:]
@@ -17,6 +19,7 @@ final class DiskSampler: DiskSampling {
     /// previous/sessionTotals/lastRates 仍只在采样队列串行访问，不入锁。
     private let metadataLock = NSLock()
     private let diskutilRunner: DiskutilRunner
+    private let mountedVolumesProvider: MountedVolumesProvider
     /// diskID → 上次有效速率：短间隔样本作废时沿用，避免面板速率闪空
     private var lastRates: [String: (read: Double?, write: Double?)] = [:]
     private static let maxGap: TimeInterval = 15
@@ -28,8 +31,12 @@ final class DiskSampler: DiskSampling {
     /// 同轮 CPU/网络等指标的回写。
     private static let metadataRefreshQueue = DispatchQueue(label: "app.omniforge.monitor.disk.metadata", qos: .utility)
 
-    init(diskutilRunner: @escaping DiskutilRunner = BoundedProcessRunner.runBlocking) {
+    init(
+        diskutilRunner: @escaping DiskutilRunner = BoundedProcessRunner.runBlocking,
+        mountedVolumesProvider: @escaping MountedVolumesProvider = DiskSupport.mountedVolumes
+    ) {
         self.diskutilRunner = diskutilRunner
+        self.mountedVolumesProvider = mountedVolumesProvider
     }
 
     /// Pure helper: compute rates and updated session totals for one disk.
@@ -71,7 +78,7 @@ final class DiskSampler: DiskSampling {
     }
 
     func sample(now: TimeInterval, refreshMetadata: Bool) throws -> DiskReading {
-        let volumes = DiskSupport.mountedVolumes()
+        let volumes = mountedVolumesProvider()
         let counters = Self.readDiskCounters()
         // Per unique whole-disk / service key: rates + session
         var uniqueRates: [String: (read: Double?, write: Double?)] = [:]

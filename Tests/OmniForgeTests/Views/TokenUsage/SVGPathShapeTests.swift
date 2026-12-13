@@ -158,9 +158,19 @@ final class SVGPathShapeTests: XCTestCase {
 
     // MARK: - 真实品牌 logo 数据
 
+    /// 暂无矢量 logo、按设计以品牌色底板呈现的供应商（与 TokenUsageProviderLogoAssets 对齐）。
+    /// 后续补齐矢量图后此处断言会提醒同步移出白名单。
+    private static let providersWithoutVectorLogo: Set<TokenUsageProvider> = [
+        .workbuddy, .pi, .omp, .copilot,
+    ]
+
     func test_allProvidersHaveParseableBrandLogo() {
         for provider in TokenUsageProvider.allCases {
             let layers = provider.brandLogo
+            if Self.providersWithoutVectorLogo.contains(provider) {
+                XCTAssertNil(layers, "\(provider) 已补齐矢量 logo，请从 providersWithoutVectorLogo 移除")
+                continue
+            }
             guard let layers, !layers.isEmpty else {
                 return XCTFail("\(provider) 缺少品牌 logo")
             }
@@ -238,6 +248,11 @@ extension SVGPathShapeTests {
             XCTAssertFalse(pixels.isEmpty, "\(provider) 无像素")
             let opaque = pixels.filter { $0.a > 200 }.count
             XCTAssertGreaterThan(opaque, pixels.count / 2, "\(provider) 底板未填满")
+
+            // 暂缺矢量 logo 的供应商按设计仅渲染品牌色底板，上方已验证底板填满。
+            if Self.providersWithoutVectorLogo.contains(provider) {
+                continue
+            }
 
             // 真实 logo：白/彩色字形应与品牌色底板显著不同。
             let bg = pixels.first { $0.a > 200 }?.rgb ?? (0, 0, 0)

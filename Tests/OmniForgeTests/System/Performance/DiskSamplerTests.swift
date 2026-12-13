@@ -239,12 +239,27 @@ final class DiskSamplerTests: XCTestCase {
     </plist>
     """
 
+    private static let singleRootVolume = DiskSupport.MountedVolume(
+        name: "Macintosh HD",
+        mountPath: "/",
+        totalBytes: 500_000_000_000,
+        freeBytes: 250_000_000_000,
+        usedBytes: 250_000_000_000,
+        isInternal: true,
+        isRemovable: false,
+        isEjectable: false,
+        bsdName: "disk3s1s1"
+    )
+
     func test_metadataFirstSampleDoesNotBlockAndCachesAsync() throws {
         let counter = DiskutilCallCounter()
-        let sampler = DiskSampler(diskutilRunner: { _, _, _ in
-            counter.record(["info"])
-            return BoundedProcessOutput(exitCode: 0, stdout: Self.metadataPlistXML, stderr: "", truncated: false)
-        })
+        let sampler = DiskSampler(
+            diskutilRunner: { _, _, _ in
+                counter.record(["info"])
+                return BoundedProcessOutput(exitCode: 0, stdout: Self.metadataPlistXML, stderr: "", truncated: false)
+            },
+            mountedVolumesProvider: { [Self.singleRootVolume] }
+        )
         // 首次采样：无缓存，sample 立即返回回退元数据，diskutil 异步执行
         let start = Date()
         let reading = try sampler.sample(now: 10, refreshMetadata: true)
@@ -271,11 +286,14 @@ final class DiskSamplerTests: XCTestCase {
 
     func test_metadataRefreshDedupesInFlightRequests() throws {
         let counter = DiskutilCallCounter()
-        let sampler = DiskSampler(diskutilRunner: { _, _, _ in
-            counter.record(["info"])
-            Thread.sleep(forTimeInterval: 0.3) // 拉长在途窗口
-            return BoundedProcessOutput(exitCode: 0, stdout: Self.metadataPlistXML, stderr: "", truncated: false)
-        })
+        let sampler = DiskSampler(
+            diskutilRunner: { _, _, _ in
+                counter.record(["info"])
+                Thread.sleep(forTimeInterval: 0.3) // 拉长在途窗口
+                return BoundedProcessOutput(exitCode: 0, stdout: Self.metadataPlistXML, stderr: "", truncated: false)
+            },
+            mountedVolumesProvider: { [Self.singleRootVolume] }
+        )
         // 第一次触发刷新（在途）；紧接着的过期采样必须被在途去重挡下
         _ = try sampler.sample(now: 10, refreshMetadata: true)
         _ = try sampler.sample(now: 100, refreshMetadata: true)

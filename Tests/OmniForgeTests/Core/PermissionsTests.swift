@@ -61,8 +61,11 @@ final class PermissionsTests: XCTestCase {
         let notificationFeatures = AppFeature.allCases.filter {
             $0.permissions.contains(.notifications)
         }
-        XCTAssertTrue(notificationFeatures.contains(.systemMonitor))
+        // 4.2.0 下线系统监控阈值告警后，通知权限由 keepAwake / tokenUsage / stickyNotes 使用。
         XCTAssertTrue(notificationFeatures.contains(.keepAwake))
+        XCTAssertTrue(notificationFeatures.contains(.tokenUsage))
+        XCTAssertTrue(notificationFeatures.contains(.stickyNotes))
+        XCTAssertFalse(notificationFeatures.contains(.systemMonitor))
     }
 
     func test_featuresByPermission_accessibility_includesKeepAwakeAsPossible() {
