@@ -112,17 +112,23 @@ enum TokenUsageFormat {
         exactTimeFormatter.string(from: date)
     }
 
-    private static let sameDayTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
+    /// 按传入日历的时区格式化当天时刻（HH:mm，24 小时制），避免共享可变 DateFormatter。
+    private static func formatSameDayTime(_ date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
+    }
 
-    private static let differentDayTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M/d HH:mm"
-        return formatter
-    }()
+    /// 按传入日历的时区格式化跨日时刻（M/d HH:mm，24 小时制）。
+    private static func formatDifferentDayTime(_ date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        return String(
+            format: "%d/%d %02d:%02d",
+            components.month ?? 0,
+            components.day ?? 0,
+            components.hour ?? 0,
+            components.minute ?? 0
+        )
+    }
 
     /// 窗口重置时间紧凑显示（用于窗口行右侧）：同天显示 "HH:mm"（如 13:42），跨天显示 "Xd"（如 6d）。
     static func windowResetTime(
@@ -132,7 +138,7 @@ enum TokenUsageFormat {
     ) -> String? {
         guard let resetAt, resetAt > now else { return nil }
         if calendar.isDate(resetAt, inSameDayAs: now) {
-            return sameDayTimeFormatter.string(from: resetAt)
+            return formatSameDayTime(resetAt, calendar: calendar)
         }
         let seconds = resetAt.timeIntervalSince(now)
         let days = max(1, Int(seconds / 86400))
@@ -157,7 +163,7 @@ enum TokenUsageFormat {
             let hours = Int(seconds / 3600)
             return "\(hours)h"
         } else {
-            return sameDayTimeFormatter.string(from: resetAt)
+            return formatSameDayTime(resetAt, calendar: calendar)
         }
     }
 
@@ -247,8 +253,8 @@ enum TokenUsageFormat {
     }
 
     /// 回退数据的采集时间（跨天也只到分钟，如「12/5 10:19」）。
-    private static func cacheStamp(_ date: Date) -> String {
-        differentDayTimeFormatter.string(from: date)
+    private static func cacheStamp(_ date: Date, calendar: Calendar = .current) -> String {
+        formatDifferentDayTime(date, calendar: calendar)
     }
 
     // MARK: - 限额行纯函数（#11 视觉口径对齐）
@@ -273,8 +279,8 @@ enum TokenUsageFormat {
         return percent(shown)
     }
 
-    static func differentDayTime(_ date: Date) -> String {
-        differentDayTimeFormatter.string(from: date)
+    static func differentDayTime(_ date: Date, calendar: Calendar = .current) -> String {
+        formatDifferentDayTime(date, calendar: calendar)
     }
 
     // MARK: - 重置权益行
@@ -289,10 +295,15 @@ enum TokenUsageFormat {
     }
 
     /// 组装重置权益行视图数据：标签「重置 N」、过期时间、悬停详情与剩余寿命比例。
-    static func resetBankRowSpecs(resetBank: UsageResetBank, now: Date, strings: Strings) -> [ResetBankRowSpec] {
+    static func resetBankRowSpecs(
+        resetBank: UsageResetBank,
+        now: Date,
+        strings: Strings,
+        calendar: Calendar = .current
+    ) -> [ResetBankRowSpec] {
         resetBank.credits.enumerated().map { index, credit in
             let label = String(format: strings.tokenResetBankEntryTitleFormat, index + 1)
-            let expiry = differentDayTime(credit.expiresAt)
+            let expiry = differentDayTime(credit.expiresAt, calendar: calendar)
             return ResetBankRowSpec(
                 label: label,
                 expiryText: expiry,

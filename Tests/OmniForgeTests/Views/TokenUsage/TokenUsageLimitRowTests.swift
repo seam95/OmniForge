@@ -246,7 +246,7 @@ final class TokenUsageLimitRowTests: XCTestCase {
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
         let components = DateComponents(year: 2026, month: 9, day: 21, hour: 7, minute: 12, second: 0)
         let date = calendar.date(from: components)!
-        XCTAssertEqual(TokenUsageFormat.differentDayTime(date), "9/21 07:12")
+        XCTAssertEqual(TokenUsageFormat.differentDayTime(date, calendar: calendar), "9/21 07:12")
     }
 
     func test_limitBarStatusColor() {
@@ -335,7 +335,7 @@ final class TokenUsageLimitRowTests: XCTestCase {
             ]
         )
 
-        let specs = TokenUsageFormat.resetBankRowSpecs(resetBank: bank, now: now, strings: strings)
+        let specs = TokenUsageFormat.resetBankRowSpecs(resetBank: bank, now: now, strings: strings, calendar: calendar)
         XCTAssertEqual(specs.count, 2)
         XCTAssertEqual(specs[0].label, "重置 1")
         XCTAssertEqual(specs[1].label, "重置 2")
@@ -344,7 +344,7 @@ final class TokenUsageLimitRowTests: XCTestCase {
         XCTAssertGreaterThan(specs[0].lifetimeRemaining, 0.9)
         XCTAssertEqual(specs[1].lifetimeRemaining, 1.0, accuracy: 0.0001, "grantedAt 缺失的权益按满寿命展示")
 
-        let enSpecs = TokenUsageFormat.resetBankRowSpecs(resetBank: bank, now: now, strings: Strings.en)
+        let enSpecs = TokenUsageFormat.resetBankRowSpecs(resetBank: bank, now: now, strings: Strings.en, calendar: calendar)
         XCTAssertEqual(enSpecs[0].label, "Reset 1")
     }
 }
