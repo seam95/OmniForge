@@ -1246,6 +1246,12 @@ extension Strings {
         stickyNoteNotificationPermission: "系统通知权限",
         stickyNoteNotificationGranted: "已授权",
         stickyNoteNotificationDenied: "未授权",
+        stickyNoteTimeTodayFormat: "今天 %@",
+        stickyNoteTimeYesterdayFormat: "昨天 %@",
+        stickyNoteTimeMonthDayFormat: "%@%d日",
+        stickyNoteTimeYearMonthDayFormat: "%04d/%02d/%02d",
+        stickyNoteTimeCreatedTooltipFormat: "创建于 %@",
+        stickyNoteShortMonthNames: ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
 
         // MARK: - Cleaning Mode（清洁模式）
         utilityCleaningModeSubtitle: "擦拭键盘和屏幕时锁定全部输入",

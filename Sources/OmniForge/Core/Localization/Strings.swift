@@ -1359,6 +1359,18 @@ struct Strings: Equatable {
     let stickyNoteNotificationPermission: String
     let stickyNoteNotificationGranted: String
     let stickyNoteNotificationDenied: String
+    /// 列表行时间标签：当天格式（%@ = HH:mm，如「今天 14:30」）。
+    let stickyNoteTimeTodayFormat: String
+    /// 列表行时间标签：昨天格式（%@ = HH:mm，如「昨天 18:20」）。
+    let stickyNoteTimeYesterdayFormat: String
+    /// 列表行时间标签：同年月格式（%1$@ = 月份短名，%2$d = 日，如「4月10日」/「Apr 10」）。
+    let stickyNoteTimeMonthDayFormat: String
+    /// 列表行时间标签：跨年格式（%1$04d/%2$02d/%3$02d）。
+    let stickyNoteTimeYearMonthDayFormat: String
+    /// 列表行时间标签悬停完整时间格式（%@ = YYYY-MM-DD HH:mm）。
+    let stickyNoteTimeCreatedTooltipFormat: String
+    /// 12 个月份短名（1 月到 12 月，供列表行时间标签按应用语言渲染）。
+    let stickyNoteShortMonthNames: [String]
 
     // MARK: - Cleaning Mode（清洁模式）
     let utilityCleaningModeSubtitle: String

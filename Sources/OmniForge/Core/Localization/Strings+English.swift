@@ -1246,6 +1246,12 @@ extension Strings {
         stickyNoteNotificationPermission: "Notification Permission",
         stickyNoteNotificationGranted: "Granted",
         stickyNoteNotificationDenied: "Not Granted",
+        stickyNoteTimeTodayFormat: "Today %@",
+        stickyNoteTimeYesterdayFormat: "Yesterday %@",
+        stickyNoteTimeMonthDayFormat: "%@ %d",
+        stickyNoteTimeYearMonthDayFormat: "%04d/%02d/%02d",
+        stickyNoteTimeCreatedTooltipFormat: "Created %@",
+        stickyNoteShortMonthNames: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
 
         // MARK: - Cleaning Mode（清洁模式）
         utilityCleaningModeSubtitle: "Lock all input while wiping your keyboard & screen",

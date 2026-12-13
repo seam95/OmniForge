@@ -57,6 +57,7 @@ private struct StickyNotesContent: View {
     }
 
     var body: some View {
+        let now = Date()
         // 外层控制中心已提供 ScrollView；此处平面拼装，滚动由宿主承载。
         VStack(spacing: 0) {
             header
@@ -69,7 +70,7 @@ private struct StickyNotesContent: View {
                 noteSection(title: strings.stickyNoteSectionActive) {
                     ForEach(Array(activeNotes.enumerated()), id: \.element.id) { index, note in
                         if index > 0 { rowSeparator }
-                        activeRow(note: note)
+                        activeRow(note: note, now: now)
                     }
                 }
 
@@ -82,7 +83,7 @@ private struct StickyNotesContent: View {
                     ) {
                         ForEach(Array(completedNotes.enumerated()), id: \.element.id) { index, note in
                             if index > 0 { rowSeparator }
-                            completedRow(note: note)
+                            completedRow(note: note, now: now)
                         }
                     }
                 }
@@ -202,8 +203,8 @@ private struct StickyNotesContent: View {
     }
 
     /// 进行中行：整行可点选 = 定位显示（恢复显示并前置，可压过最大化前台 app）；
-    /// 右侧操作按钮为嵌套按钮，各自拦截点击。
-    private func activeRow(note: StickyNote) -> some View {
+    /// 右侧操作按钮为嵌套按钮，各自拦截点击；时间标签靠右紧贴操作区，保持单行紧凑。
+    private func activeRow(note: StickyNote, now: Date) -> some View {
         Button {
             manager.restoreVisible(id: note.id)
         } label: {
@@ -233,7 +234,9 @@ private struct StickyNotesContent: View {
                         .foregroundStyle(Theme.Stats.ram)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
+
+                timeTag(for: note.createdAt, now: now, faded: false)
 
                 rowButton(icon: "rectangle.and.arrow.up.2", label: strings.stickyNoteLocate) {
                     manager.restoreVisible(id: note.id)
@@ -253,7 +256,7 @@ private struct StickyNotesContent: View {
         .help(strings.stickyNoteLocate)
     }
 
-    private func completedRow(note: StickyNote) -> some View {
+    private func completedRow(note: StickyNote, now: Date) -> some View {
         HStack(spacing: 8) {
             colorBar(for: note.color, faded: true)
 
@@ -262,8 +265,11 @@ private struct StickyNotesContent: View {
                 .foregroundStyle(MonitorOverviewPalette.secondary(colorScheme))
                 .strikethrough()
                 .lineLimit(1)
+                .truncationMode(.tail)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
+
+            timeTag(for: note.createdAt, now: now, faded: true)
 
             rowButton(icon: "arrow.uturn.backward", label: strings.stickyNoteRestore) {
                 manager.uncomplete(id: note.id)
@@ -285,10 +291,36 @@ private struct StickyNotesContent: View {
     private func statusBadge(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 9))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(Capsule().fill(Color.primary.opacity(0.08)))
             .foregroundStyle(Color.secondary)
+    }
+
+    /// 列表行创建时间胶囊：等宽数字 + 微时钟图标，防截断且右对齐贴近操作按钮区，悬停提示完整时间戳。
+    private func timeTag(for date: Date, now: Date, faded: Bool) -> some View {
+        let label = StickyNoteTimeTagText.displayString(for: date, now: now, strings: strings)
+        let tooltip = StickyNoteTimeTagText.tooltipString(for: date, strings: strings)
+        return HStack(spacing: 3) {
+            Image(systemName: "clock")
+                .font(.system(size: 8.5, weight: .medium))
+            Text(label)
+                .font(.system(size: 9.5, weight: .regular))
+                .monospacedDigit()
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.primary.opacity(faded ? 0.05 : 0.07)))
+        .foregroundStyle(
+            MonitorOverviewPalette.secondary(colorScheme).opacity(faded ? 0.85 : 1)
+        )
+        .help(tooltip)
     }
 
     private func rowButton(
