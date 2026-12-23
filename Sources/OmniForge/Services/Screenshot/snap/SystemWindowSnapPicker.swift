@@ -29,7 +29,11 @@ enum SystemWindowSnapPicker {
     ///   - windows: 已排除遮罩面板与穿透窗（窗口 ID 粒度）的窗口列表；
     ///     含本 app 的状态项窗口，悬停自家图标会细化到图标本身。
     /// - Returns: 命中的系统窗口；无则 nil（交回 AX/元素级路径）。
-    static func pick(at cgPoint: CGPoint, in windows: [SnapWindowInfo]) -> SnapWindowInfo? {
+    static func pick(
+        at cgPoint: CGPoint,
+        in windows: [SnapWindowInfo],
+        screenCGRect: CGRect? = nil
+    ) -> SnapWindowInfo? {
         let menuBars = windows.filter { $0.layer == menuBarLayer }
 
         // 状态项优先：取面积最小的合法菜单栏状态项（细化到单图标）。
@@ -39,9 +43,13 @@ enum SystemWindowSnapPicker {
                   window.bounds.height <= maxStatusItemHeight else {
                 return false
             }
-            // 列表中存在菜单栏时，要求状态项与某条菜单栏相交，过滤屏幕中部的 statusBar 浮条。
+            // 列表中存在菜单栏时，要求状态项与某条菜单栏相交，过滤屏幕中部的 statusBar 浮条；
+            // 自动隐藏菜单栏（menuBars 为空）且提供 screenCGRect 时，要求位于屏顶菜单栏条带内。
             if !menuBars.isEmpty {
                 return menuBars.contains { $0.bounds.intersects(window.bounds) }
+            }
+            if let screenCGRect {
+                return window.bounds.minY <= screenCGRect.minY + maxStatusItemHeight
             }
             return true
         }

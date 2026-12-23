@@ -351,6 +351,9 @@ private struct OverflowBadge: View {
             .onChange(of: showList) { _, open in
                 manager.isOverflowListPresented = open
             }
+            .onChange(of: manager.revealed) { _, revealed in
+                if !revealed { showList = false }
+            }
             .onDisappear {
                 manager.isOverflowListPresented = false
             }

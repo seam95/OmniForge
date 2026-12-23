@@ -32,7 +32,7 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
 
     private let minSnapSize: CGFloat
     private let windowListProvider: @Sendable () -> [SnapWindowInfo]
-    private let axHitTester: AXHitTester
+    private let customAXHitTester: AXHitTester?
 
     /// - Parameters:
     ///   - minSnapSize: 候选元素最小边长阈值，默认 20pt。
@@ -52,14 +52,7 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
         self.windowListProvider = windowListProvider ?? {
             AXWindowSnapProvider.defaultWindows(excludingWindowIDs: excludedIDs)
         }
-        let snapMinSize = minSnapSize
-        self.axHitTester = axHitTester ?? { pid, cgPoint in
-            AXWindowSnapProvider.defaultAXHitTest(
-                pid: pid,
-                cgPoint: cgPoint,
-                minSnapSize: snapMinSize
-            )
-        }
+        self.customAXHitTester = axHitTester
     }
 
     func candidate(
@@ -124,7 +117,11 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
 
         // 系统 UI 窗口（菜单栏/状态项）直选：仅限真实菜单栏条带内，
         // 避免误吞屏幕中部的 statusBar 层业务浮窗。
-        if let systemPick = SystemWindowSnapPicker.pick(at: cgPoint, in: windows) {
+        if let systemPick = SystemWindowSnapPicker.pick(
+            at: cgPoint,
+            in: windows,
+            screenCGRect: screenCGRect
+        ) {
             let viewRect = SnapCoordinate.viewRect(
                 cgRect: systemPick.bounds,
                 screenFrame: screenFrame,
@@ -134,7 +131,7 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
             if !clippedViewRect.isNull,
                clippedViewRect.width > 0,
                clippedViewRect.height > 0,
-               clippedViewRect.contains(point) {
+               Self.rectContainsPointInclusive(clippedViewRect, point) {
                 return SnapCandidate(rect: clippedViewRect, windowID: systemPick.windowID)
             }
         }
@@ -149,6 +146,8 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
         // 同一轮内按 PID 缓存 AX hit 结果，既避免重复跨进程 IPC，
         // 又允许同 PID 多层窗口按各自 windowID 与 z-order 准确归属。
         var hitCache: [pid_t: AXSnapHitResult?] = [:]
+        // 记录已被判定穿透放行的高层辅助浮窗，避免后续计算下层主窗遮挡时被自己放行的浮窗裁空成黑洞。
+        var bypassedWindowIDs = Set<CGWindowID>()
 
         for top in orderedHits {
             guard !isCancelled() else { return nil }
@@ -165,7 +164,16 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
                 if let cached = hitCache[top.ownerPID] {
                     hitResult = cached
                 } else {
-                    let fetched = axHitTester(top.ownerPID, cgPoint)
+                    let fetched = if let customAXHitTester {
+                        customAXHitTester(top.ownerPID, cgPoint)
+                    } else {
+                        Self.defaultAXHitTest(
+                            pid: top.ownerPID,
+                            cgPoint: cgPoint,
+                            minSnapSize: minSnapSize,
+                            isCancelled: isCancelled
+                        )
+                    }
                     hitCache[top.ownerPID] = fetched
                     hitResult = fetched
                 }
@@ -176,6 +184,7 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
                         // 若 top 是同进程的高层辅助小浮窗（如悬浮标签 layer > 0），放行给下层主窗；
                         // 若 top 本身是标准实体窗口（layer == 0），绝不穿透，安全降级为 top 整窗。
                         if top.layer > 0 {
+                            bypassedWindowIDs.insert(top.windowID)
                             continue
                         }
                         candidateBounds = top.bounds
@@ -208,8 +217,11 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
 
             let frontBounds = UnderlyingWindowResolver.occluders(
                 inFrontOf: top,
-                in: windows
-            ).map(\.bounds)
+                in: windows,
+                screenCGRect: screenCGRect
+            )
+            .filter { !bypassedWindowIDs.contains($0.windowID) }
+            .map(\.bounds)
 
             guard let visibleCG = SnapOcclusionClipper.clip(
                 candidate: candidateBounds,
@@ -228,7 +240,7 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
             guard !clippedViewRect.isNull,
                   clippedViewRect.width >= minSnapSize,
                   clippedViewRect.height >= minSnapSize,
-                  clippedViewRect.contains(point) else {
+                  Self.rectContainsPointInclusive(clippedViewRect, point) else {
                 continue
             }
             return SnapCandidate(rect: clippedViewRect, windowID: windowID)
@@ -236,13 +248,20 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
         return nil
     }
 
+    private static func rectContainsPointInclusive(_ rect: CGRect, _ point: CGPoint) -> Bool {
+        point.x >= rect.minX && point.x <= rect.maxX
+            && point.y >= rect.minY && point.y <= rect.maxY
+    }
+
     // MARK: - AX hit-test
 
     private static func defaultAXHitTest(
         pid: pid_t,
         cgPoint: CGPoint,
-        minSnapSize: CGFloat
+        minSnapSize: CGFloat,
+        isCancelled: () -> Bool
     ) -> AXSnapHitResult? {
+        guard !isCancelled() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
         var element: AXUIElement?
@@ -251,13 +270,27 @@ final class AXWindowSnapProvider: WindowSnapProvider, @unchecked Sendable {
         ) == .success, let element else {
             return nil
         }
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        guard !isCancelled() else { return nil }
         guard let result = AXSnapAncestor.smallestSnapAncestor(
             of: element,
             minSize: minSnapSize,
             containing: cgPoint,
-            frameReader: AXFrameReader.frame,
-            roleReader: AXFrameReader.role,
-            parentReader: AXFrameReader.parent
+            isCancelled: isCancelled,
+            frameReader: { node in
+                AXUIElementSetMessagingTimeout(node, 0.2)
+                return AXFrameReader.frame(node)
+            },
+            roleReader: { node in
+                AXUIElementSetMessagingTimeout(node, 0.2)
+                return AXFrameReader.role(node)
+            },
+            parentReader: { node in
+                AXUIElementSetMessagingTimeout(node, 0.2)
+                let parent = AXFrameReader.parent(node)
+                if let parent { AXUIElementSetMessagingTimeout(parent, 0.2) }
+                return parent
+            }
         ) else {
             return nil
         }

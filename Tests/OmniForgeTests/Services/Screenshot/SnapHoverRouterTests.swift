@@ -43,4 +43,17 @@ final class SnapHoverRouterTests: XCTestCase {
         )
         XCTAssertNil(hit)
     }
+
+    func test_route_includesTopAndRightEdges() {
+        let primary = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screens = [SnapHoverScreen(id: "p", frame: primary)]
+
+        let topEdge = SnapHoverRouter.target(mouseAppKitGlobal: CGPoint(x: 720, y: 900), screens: screens)
+        XCTAssertEqual(topEdge?.id, "p")
+        XCTAssertEqual(topEdge?.localPoint, CGPoint(x: 720, y: 900))
+
+        let topRight = SnapHoverRouter.target(mouseAppKitGlobal: CGPoint(x: 1440, y: 900), screens: screens)
+        XCTAssertEqual(topRight?.id, "p")
+        XCTAssertEqual(topRight?.localPoint, CGPoint(x: 1440, y: 900))
+    }
 }

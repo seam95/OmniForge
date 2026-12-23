@@ -136,6 +136,21 @@ final class SelectionViewSnapTests: XCTestCase {
 
         XCTAssertEqual(provider.callCount, 1)
         XCTAssertEqual(selectionView.hoverRectForTesting, NSRect(x: 100, y: 100, width: 200, height: 150))
+        selectionView.updateTrackingAreas()
+        XCTAssertTrue(selectionView.trackingAreas.isEmpty, "外部路由接管时不应安装自身跟踪区")
+    }
+
+    func test_候选顶边闭区间仍被采用() async {
+        let provider = FakeSnapProvider()
+        provider.stubbedCandidate = SnapCandidate(
+            rect: NSRect(x: 100, y: 100, width: 200, height: 700),
+            windowID: nil
+        )
+        selectionView.snapProvider = provider
+
+        fireMouseMoved(at: NSPoint(x: 150, y: 800))
+        await flushAsync()
+        XCTAssertEqual(selectionView.hoverRectForTesting, NSRect(x: 100, y: 100, width: 200, height: 700))
     }
 
     func test_编辑器模式禁用吸附() async {

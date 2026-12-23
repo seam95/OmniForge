@@ -219,6 +219,40 @@ final class AXSnapAncestorTests: XCTestCase {
         XCTAssertEqual(result?.isWindowFallback, true)
     }
 
+    func test_AXPopover子元素按浮层裁切且不被外层AXWindow截断() {
+        // popover 超出宿主 AXWindow 边界，子内容应只裁切到 AXPopover 自身
+        let chain: [String: StubNode] = [
+            "item": StubNode(frame: CGRect(x: 750, y: 120, width: 200, height: 100), role: "AXGroup", parent: "popover"),
+            "popover": StubNode(frame: CGRect(x: 760, y: 100, width: 180, height: 160), role: "AXPopover", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 100, y: 100, width: 700, height: 500), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "item",
+            minSize: 20,
+            containing: CGPoint(x: 850, y: 150),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 760, y: 120, width: 180, height: 100))
+        XCTAssertEqual(result?.isWindowFallback, false)
+    }
+
+    func test_isCancelled为true时立即返回nil() {
+        let chain: [String: StubNode] = [
+            "leaf": StubNode(frame: CGRect(x: 0, y: 0, width: 100, height: 60), role: "AXButton", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "leaf",
+            minSize: 20,
+            isCancelled: { true },
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertNil(result)
+    }
+
     private struct StubNode {
         let frame: CGRect?
         let role: String?

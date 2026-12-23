@@ -152,20 +152,47 @@ enum UnderlyingWindowResolver {
 
     /// 返回列表中位于 `target` 之前（更前层）的窗口，保持前→后顺序。
     ///
-    /// 系统 UI 窗口（Dock/菜单栏/状态项，layer ≥ dockWindow）不计为遮挡：
-    /// 它们是事件层或仅占顶部条带，把 Dock 的全屏事件 bounds 当作 app 候选的
-    /// 遮挡会错误地裁空候选。仅保留 layer < 20 的真实可见应用/浮窗遮挡关系。
+    /// 仅排除全屏 Dock 事件窗、整条菜单栏以及位于顶部菜单栏条带内的短状态项；
+    /// 屏幕中部的 `.statusBar` 层业务浮窗（如剪贴板/控制中心面板）保留作为真实遮挡。
     static func occluders(
         inFrontOf target: SnapWindowInfo,
-        in windows: [SnapWindowInfo]
+        in windows: [SnapWindowInfo],
+        screenCGRect: CGRect? = nil
     ) -> [SnapWindowInfo] {
-        let systemLayerFloor = Int(CGWindowLevelForKey(.dockWindow))  // 20
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))         // 20
+        let menuBarLayer = Int(CGWindowLevelForKey(.mainMenuWindow))  // 24
+        let statusItemLayer = Int(CGWindowLevelForKey(.statusWindow)) // 25
+        let maxStatusItemHeight: CGFloat = 64
+        let menuBars = windows.filter { $0.layer == menuBarLayer }
+
         var result: [SnapWindowInfo] = []
         for window in windows {
             if window.windowID == target.windowID, window.ownerPID == target.ownerPID {
                 break
             }
-            if window.layer >= systemLayerFloor { continue }
+            if window.layer == dockLayer {
+                if let screenCGRect {
+                    if isFullscreenDockEventWindow(window, in: screenCGRect) { continue }
+                } else {
+                    continue
+                }
+            } else if window.layer == menuBarLayer {
+                continue
+            } else if window.layer == statusItemLayer {
+                if window.bounds.height <= maxStatusItemHeight {
+                    let inMenuBarBand: Bool
+                    if !menuBars.isEmpty {
+                        inMenuBarBand = menuBars.contains { $0.bounds.intersects(window.bounds) }
+                    } else if let screenCGRect {
+                        inMenuBarBand = window.bounds.minY <= screenCGRect.minY + maxStatusItemHeight
+                    } else {
+                        inMenuBarBand = true
+                    }
+                    if inMenuBarBand { continue }
+                }
+            } else if window.layer > statusItemLayer {
+                continue
+            }
             result.append(window)
         }
         return result
@@ -189,7 +216,9 @@ enum SnapHoverRouter {
         mouseAppKitGlobal: CGPoint,
         screens: [SnapHoverScreen]
     ) -> Target? {
-        for screen in screens where screen.frame.contains(mouseAppKitGlobal) {
+        // 先走标准半开区间匹配，未命中再用闭区间兜底（避免主屏最顶行/最右列丢失 hover）。
+        if let screen = screens.first(where: { $0.frame.contains(mouseAppKitGlobal) })
+            ?? screens.first(where: { rectContainsPointInclusive($0.frame, mouseAppKitGlobal) }) {
             return Target(
                 id: screen.id,
                 localPoint: CGPoint(
@@ -200,6 +229,11 @@ enum SnapHoverRouter {
             )
         }
         return nil
+    }
+
+    private static func rectContainsPointInclusive(_ rect: NSRect, _ point: CGPoint) -> Bool {
+        point.x >= rect.minX && point.x <= rect.maxX
+            && point.y >= rect.minY && point.y <= rect.maxY
     }
 }
 

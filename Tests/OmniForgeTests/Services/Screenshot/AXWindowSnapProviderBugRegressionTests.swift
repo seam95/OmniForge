@@ -247,6 +247,85 @@ final class AXWindowSnapProviderBugRegressionTests: XCTestCase {
             XCTAssertTrue(excluded.contains(CGWindowID(clothesline.windowNumber)))
         }
     }
+
+    /// layer > 0 的浮窗被判定穿透放行后，不得在下层主窗计算遮挡时把主窗裁成黑洞。
+    func test_放行的同PID高层浮窗不再作为下层主窗遮挡() async {
+        let overlay = SnapWindowInfo(
+            windowID: 500, ownerPID: 4200,
+            bounds: CGRect(x: 300, y: 300, width: 200, height: 120),
+            layer: 3
+        )
+        let mainWin = SnapWindowInfo(
+            windowID: 501, ownerPID: 4200,
+            bounds: CGRect(x: 100, y: 100, width: 800, height: 600),
+            layer: 0
+        )
+        let provider = AXWindowSnapProvider(
+            windowListProvider: { [overlay, mainWin] },
+            axHitTester: { _, _ in
+                AXSnapHitResult(rect: CGRect(x: 200, y: 200, width: 400, height: 300), windowID: 501)
+            }
+        )
+
+        // CG (350, 350) ↔ 视图 (350, 550)，同时落在 layer=3 浮窗与 mainWin 内
+        let result = await provider.candidate(
+            at: NSPoint(x: 350, y: 550),
+            in: screen,
+            screenFrame: screen,
+            visibleFrame: visible,
+            primaryDisplayHeight: 900
+        )
+        XCTAssertEqual(result?.windowID, 501)
+        XCTAssertEqual(result?.rect, NSRect(x: 200, y: 400, width: 400, height: 300))
+    }
+
+    /// 视图顶边闭区间（point.y == viewBounds.maxY）应正常命中菜单栏候选，不成为死线。
+    func test_屏幕顶边闭区间可正常命中菜单栏候选() async {
+        let menuBar = SnapWindowInfo(
+            windowID: 1, ownerPID: 168,
+            bounds: CGRect(x: 0, y: 0, width: 1440, height: 24),
+            layer: Int(CGWindowLevelForKey(.mainMenuWindow))
+        )
+        let provider = AXWindowSnapProvider(
+            windowListProvider: { [menuBar] },
+            axHitTester: { _, _ in nil }
+        )
+
+        // CG (200, 0) ↔ 视图 (200, 900) == screen.maxY
+        let result = await provider.candidate(
+            at: NSPoint(x: 200, y: 900),
+            in: screen,
+            screenFrame: screen,
+            visibleFrame: visible,
+            primaryDisplayHeight: 900
+        )
+        XCTAssertEqual(result?.windowID, 1)
+    }
+
+    /// 屏幕中部的 statusBar 级业务浮窗仍应作为真实遮挡，不被菜单栏排除规则吞掉。
+    func test_屏幕中部statusBar业务浮窗仍作为真实遮挡() {
+        let menuBar = SnapWindowInfo(
+            windowID: 1, ownerPID: 168,
+            bounds: CGRect(x: 0, y: 0, width: 1440, height: 24),
+            layer: Int(CGWindowLevelForKey(.mainMenuWindow))
+        )
+        let midFloating = SnapWindowInfo(
+            windowID: 99, ownerPID: 999,
+            bounds: CGRect(x: 400, y: 300, width: 500, height: 350),
+            layer: Int(CGWindowLevelForKey(.statusWindow))
+        )
+        let backApp = SnapWindowInfo(
+            windowID: 100, ownerPID: 1000,
+            bounds: CGRect(x: 0, y: 24, width: 1440, height: 876),
+            layer: 0
+        )
+        let occluders = UnderlyingWindowResolver.occluders(
+            inFrontOf: backApp,
+            in: [menuBar, midFloating, backApp],
+            screenCGRect: CGRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertEqual(occluders.map(\.windowID), [99])
+    }
 }
 
 private final class StubWindow: NSWindow {

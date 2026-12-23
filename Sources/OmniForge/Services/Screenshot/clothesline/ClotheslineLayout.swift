@@ -41,10 +41,12 @@ enum ClotheslineLayout {
         return center + centerGap / 2 + spacing * (CGFloat(n) + 0.5)
     }
 
-    /// 按屏宽算容量，扣除中央扫帚缺口、卡片半宽与左右边距，钳在 3…12。
+    /// 按屏宽算容量，扣除中央扫帚缺口、卡片半宽与左右边距。
+    /// 极窄屏（放不下 3 张而不越界）允许下限降至 2，其余钳在 3…12。
     static func capacity(width: CGFloat) -> Int {
         let perSide = Int(floor((width / 2 - centerGap / 2 - cardWidth / 2 - edgeMargin) / spacing + 0.5))
-        return max(3, min(12, max(1, perSide) * 2))
+        let minCapacity = width < (centerGap + 3 * spacing + cardWidth) ? 2 : 3
+        return max(minCapacity, min(12, max(1, perSide) * 2))
     }
 
     /// +N 徽章中心 x：紧贴最左展示卡左侧，并钳制在屏幕可见范围内。
@@ -58,9 +60,20 @@ enum ClotheslineLayout {
         return max(minX, min(maxX, ideal))
     }
 
-    /// 屏上可见张数 = min(总数, 屏宽可容纳数)：展示最新的一段（后缀）。
+    /// 屏上可见张数 = min(总数, 屏宽可容纳数)：若存在溢出项且最左卡与 +N 徽章重叠，
+    /// 递减可见张数直至零重叠（保底 1 张）。
     static func visibleCount(total: Int, width: CGFloat) -> Int {
-        min(total, capacity(width: width))
+        var count = min(total, capacity(width: width))
+        while total > count, count > 1 {
+            let leftCardEdge = photoX(displayIndex: 0, count: count, width: width) - cardWidth / 2
+            let badgeRight = overflowBadgeX(visibleCount: count, width: width) + overflowBadgeWidth / 2
+            if badgeRight > leftCardEdge {
+                count -= 1
+            } else {
+                break
+            }
+        }
+        return count
     }
 
     /// 隐藏数 = 总数 − 可见数；绳尾「+N」徽章的 N。

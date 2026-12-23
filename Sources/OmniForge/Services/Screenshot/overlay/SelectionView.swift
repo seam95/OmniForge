@@ -64,7 +64,12 @@ class SelectionView: NSView {
     var snapProvider: WindowSnapProvider?
     /// 外部已通过多屏路由器统一派发 hover（生产环境由 `CaptureOverlayController` 置 true），
     /// 视图自身 `mouseMoved` 直接跳过，避免同一次鼠标移动触发两次重复 AX 查询。
-    var usesExternalHoverRouting: Bool = false
+    var usesExternalHoverRouting: Bool = false {
+        didSet {
+            guard oldValue != usesExternalHoverRouting else { return }
+            updateTrackingAreas()
+        }
+    }
     /// 视图所在屏 frame 来源（用于视图↔CG 全局坐标转换）。
     /// 生产用 `window?.screen?.frame`；测试可注入固定值。
     var screenFrameProvider: (() -> NSRect?)?
@@ -138,6 +143,10 @@ class SelectionView: NSView {
         super.updateTrackingAreas()
         if let snapTrackingArea {
             removeTrackingArea(snapTrackingArea)
+            self.snapTrackingArea = nil
+        }
+        if usesExternalHoverRouting {
+            return
         }
         let area = NSTrackingArea(
             rect: bounds,
@@ -500,8 +509,10 @@ class SelectionView: NSView {
                 primaryDisplayHeight: primaryHeight
             )
             guard !Task.isCancelled else { return }
-            // 鼠标可能已移动，校验候选 rect 仍包含该查询对应的点，避免残留高亮。
-            if let candidate, candidate.rect.contains(point) {
+            // 鼠标可能已移动，校验候选 rect 仍包含该查询对应的点（闭区间以兼容屏幕顶/右边缘）。
+            if let candidate,
+               point.x >= candidate.rect.minX && point.x <= candidate.rect.maxX
+                && point.y >= candidate.rect.minY && point.y <= candidate.rect.maxY {
                 // 候选变化才重绘（参照 capcap L446）：同 rect 反复重绘会闪烁。
                 if self.hoverRect != candidate.rect {
                     self.hoverRect = candidate.rect

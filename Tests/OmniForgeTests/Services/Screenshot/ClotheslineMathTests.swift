@@ -49,11 +49,37 @@ final class ClotheslineMathTests: XCTestCase {
     }
 
     func testCapacityClamped() {
-        XCTAssertEqual(ClotheslineLayout.capacity(width: 300), 3)      // 最小下限
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 300), 2)      // 极窄屏下限降至 2
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 800), 2)      // 800pt 窄屏 2 张不超屏
         XCTAssertEqual(ClotheslineLayout.capacity(width: 3820), 12)    // 上限
         XCTAssertEqual(ClotheslineLayout.capacity(width: 1500), 6)     // 扣除中央缺口、卡片半宽与边距后每侧 3 张
         XCTAssertEqual(ClotheslineLayout.capacity(width: 1440), 6)
         XCTAssertEqual(ClotheslineLayout.capacity(width: 1920), 10)
+    }
+
+    func testNarrowScreenTwoCardsStayInsideScreen() {
+        let halfCard = ClotheslineLayout.cardWidth / 2
+        let width: CGFloat = 800
+        let count = ClotheslineLayout.capacity(width: width)
+        XCTAssertEqual(count, 2)
+        for i in 0..<count {
+            let x = ClotheslineLayout.photoX(displayIndex: i, count: count, width: width)
+            XCTAssertGreaterThanOrEqual(x - halfCard, 0)
+            XCTAssertLessThanOrEqual(x + halfCard, width)
+        }
+    }
+
+    func testOverflowBadgeDoesNotOverlapLeftCardForCommonWidths() {
+        let halfCard = ClotheslineLayout.cardWidth / 2
+        let halfBadge = ClotheslineLayout.overflowBadgeWidth / 2
+        for width in [1280, 1600, 1920] as [CGFloat] {
+            let total = ClotheslineLayout.capacity(width: width) + 3
+            let visible = ClotheslineLayout.visibleCount(total: total, width: width)
+            XCTAssertGreaterThanOrEqual(visible, 1)
+            let leftCardEdge = ClotheslineLayout.photoX(displayIndex: 0, count: visible, width: width) - halfCard
+            let badgeRight = ClotheslineLayout.overflowBadgeX(visibleCount: visible, width: width) + halfBadge
+            XCTAssertLessThanOrEqual(badgeRight, leftCardEdge, "width=\(width) 徽章与最左卡重叠")
+        }
     }
 
     func testVisibleAndHiddenCounts() {

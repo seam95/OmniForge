@@ -81,4 +81,14 @@ final class SystemWindowSnapPickerTests: XCTestCase {
         let pt = CGPoint(x: 450, y: 415)
         XCTAssertNil(SystemWindowSnapPicker.pick(at: pt, in: [menuBar, imeBar]))
     }
+
+    /// 自动隐藏菜单栏（无 mainMenu 窗口）时，屏幕中部的 statusBar 薄浮条也不得误吞。
+    func test_自动隐藏菜单栏时不误吞屏幕中部statusBar薄浮条() {
+        let screenCG = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let floatingBar = window(id: 30, pid: 602, layer: statusLayer, CGRect(x: 400, y: 400, width: 220, height: 30))
+        let topStatusItem = window(id: 31, pid: 603, layer: statusLayer, CGRect(x: 900, y: 0, width: 32, height: 24))
+
+        XCTAssertNil(SystemWindowSnapPicker.pick(at: CGPoint(x: 450, y: 415), in: [floatingBar], screenCGRect: screenCG))
+        XCTAssertEqual(SystemWindowSnapPicker.pick(at: CGPoint(x: 910, y: 12), in: [topStatusItem], screenCGRect: screenCG)?.windowID, 31)
+    }
 }

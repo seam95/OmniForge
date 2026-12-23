@@ -53,20 +53,6 @@ final class ClotheslineRevealStateMachineTests: XCTestCase {
             inside: false, busy: false, awaySince: nil, now: now))
     }
 
-    func testFullScreenCheckScreenPrefersPanelScreen() {
-        // 绳子所在屏优先（与参照实现一致）：绳在 A 屏时只看 A 屏的全屏状态，
-        // 指针在 B 屏（无论 B 是否全屏）都不影响——否则 B 屏全屏会误收 A 屏的绳。
-        let panelScreen = FakeScreen(frame: .zero, visibleFrame: .zero)
-        let pointerScreen = FakeScreen(frame: .zero, visibleFrame: .zero)
-        XCTAssertTrue(ClotheslineCoordinator.fullScreenCheckScreen(panelScreen: panelScreen,
-                                                                   pointerScreen: pointerScreen) === panelScreen)
-        // 面板无屏（未在场）才回退指针屏
-        XCTAssertTrue(ClotheslineCoordinator.fullScreenCheckScreen(panelScreen: nil,
-                                                                   pointerScreen: pointerScreen) === pointerScreen)
-        // 两者皆无 → 不压制
-        XCTAssertNil(ClotheslineCoordinator.fullScreenCheckScreen(panelScreen: nil, pointerScreen: nil))
-    }
-
     func testMenuBarHitIncludesTopAndRightScreenEdges() {
         let screen = FakeScreen(frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
                                 visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875))
@@ -235,6 +221,65 @@ final class ClotheslineRevealStateMachineTests: XCTestCase {
         XCTAssertFalse(emptyManager.revealed)
         XCTAssertFalse(emptyCoordinator.keepOpen)
         XCTAssertFalse(emptyCoordinator.wanted)
+    }
+
+    @MainActor
+    func testDisabledCoordinatorDoesNotReviveOnStartOrAppendAndTeardownResetsForRestart() throws {
+        let suite = "clothesline-coord-disabled-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: UserDefaultsKeys.screenshotClotheslineEnabled)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clothesline-disabled-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let shot1 = dir.appendingPathComponent("shot1.png")
+        let shot2 = dir.appendingPathComponent("shot2.png")
+        FileManager.default.createFile(atPath: shot1.path, contents: Data([0x89, 0x50]))
+        FileManager.default.createFile(atPath: shot2.path, contents: Data([0x89, 0x50]))
+
+        let inbox = ScreenshotInboxSettings(store: NoopScreenshotPrefsStore(), userDefaults: defaults)
+        inbox.wasOffered = true
+        let manager = ClotheslineManager.testable(userDefaults: defaults)
+        manager.hang(shot1, quietly: true)
+
+        let coordinator = ClotheslineCoordinator(
+            userDefaults: defaults,
+            manager: manager,
+            watcher: ScreenshotFolderWatcher(),
+            inbox: inbox,
+            outputConfiguration: ScreenshotOutputConfiguration(userDefaults: defaults),
+            animator: NoopFlightAnimator()
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        // 总开关关闭时：启动及新挂照片均不得复活面板
+        coordinator.hangFromPipeline(path: shot2.path, origin: nil)
+        manager.hang(shot2, quietly: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(coordinator.wanted)
+        XCTAssertFalse(manager.revealed)
+
+        // 开启后手动展开并标记溢出弹窗，收起时应统一复位 keepOpen 与 isOverflowListPresented
+        defaults.set(true, forKey: UserDefaultsKeys.screenshotClotheslineEnabled)
+        coordinator.syncWithPreferences()
+        coordinator.toggleReveal()
+        manager.isOverflowListPresented = true
+        coordinator.hideForControlCenter()
+        XCTAssertFalse(coordinator.keepOpen)
+        XCTAssertFalse(manager.isOverflowListPresented)
+
+        // teardown 后可安全再次 start，状态不残留
+        coordinator.teardown()
+        XCTAssertFalse(coordinator.wanted)
+        XCTAssertFalse(coordinator.keepOpen)
+        XCTAssertFalse(coordinator.isMouseTrackingForTesting)
+        coordinator.start()
+        XCTAssertTrue(coordinator.wanted)
     }
 }
 

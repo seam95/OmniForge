@@ -55,6 +55,15 @@ enum AXSnapAncestor {
         "AXScrollArea",
         "AXWebArea",
         "AXWindow",
+        "AXPopover",
+        "AXSheet",
+    ]
+
+    /// 独立浮层容器边界：向上裁切到自身后立即停止，不被外层宿主 AXWindow 截断。
+    private static let boundaryContainerRoles: Set<String> = [
+        "AXWindow",
+        "AXPopover",
+        "AXSheet",
     ]
 
     /// 向上回溯深度上限（覆盖浏览器/Electron 深层 DOM 树，同时防异常循环）。
@@ -75,6 +84,7 @@ enum AXSnapAncestor {
         of element: Element,
         minSize: CGFloat,
         containing point: CGPoint? = nil,
+        isCancelled: () -> Bool = { false },
         frameReader: (Element) -> CGRect?,
         roleReader: (Element) -> String?,
         parentReader: (Element) -> Element?
@@ -86,6 +96,7 @@ enum AXSnapAncestor {
         var stepsSinceChosen = 0
 
         for _ in 0..<maxDepth {
+            if isCancelled() { return nil }
             guard let node = current else { break }
             let role = roleReader(node)
 
@@ -107,11 +118,11 @@ enum AXSnapAncestor {
                     chosenIsPromotableLeaf = false
                 }
 
-                // 沿祖先视口容器（滚动区/网页区/窗口）裁切逻辑溢出的候选框。
+                // 沿祖先视口容器（滚动区/网页区/浮层/窗口）裁切逻辑溢出的候选框。
                 if let role, clippingContainerRoles.contains(role) {
                     if let containerFrame = frameReader(node),
                        isValidFrame(containerFrame, containing: point) {
-                        if role == "AXWindow", windowRootFrame == nil {
+                        if boundaryContainerRoles.contains(role), windowRootFrame == nil {
                             windowRootFrame = containerFrame
                         }
                         let clipped = selected.intersection(containerFrame)
@@ -120,11 +131,11 @@ enum AXSnapAncestor {
                             chosenRect = clipped
                         }
                     }
-                    if role == "AXWindow" { break }
+                    if boundaryContainerRoles.contains(role) { break }
                 }
             } else {
-                // 窗口根(role == AXWindow)只作为兜底，并在此终止上溯。
-                if role == "AXWindow" {
+                // 窗口根或独立浮层（AXPopover/AXSheet）作为兜底，并在此终止上溯。
+                if let role, boundaryContainerRoles.contains(role) {
                     if let frame = frameReader(node), isValidFrame(frame, containing: point) {
                         windowRootFrame = frame
                     }

@@ -78,6 +78,26 @@ final class SCWindowSnapProviderTests: XCTestCase {
         let occluders = SCWindowPicker.occluderBounds(inFrontOf: hit!, in: windows)
         XCTAssertTrue(occluders.isEmpty)
     }
+
+    func test_窄菜单栏状态项放宽最小边长阈值() {
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        let menuBarLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
+        XCTAssertEqual(SCWindowPicker.effectiveMinSize(forWindowLayer: statusLayer, defaultMinSize: 20), 1)
+        XCTAssertEqual(SCWindowPicker.effectiveMinSize(forWindowLayer: menuBarLayer, defaultMinSize: 20), 1)
+        XCTAssertEqual(SCWindowPicker.effectiveMinSize(forWindowLayer: 0, defaultMinSize: 20), 20)
+    }
+
+    func test_candidatesContaining按zorder返回全部非全屏Dock含点窗口() {
+        let screenCG = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        let windows = [
+            SCWindowLikeStub(frame: screenCG, windowID: 15, windowLayer: dockLayer),
+            SCWindowLikeStub(frame: CGRect(x: 100, y: 100, width: 300, height: 200), windowID: 21, windowLayer: 0),
+            SCWindowLikeStub(frame: CGRect(x: 50, y: 50, width: 600, height: 500), windowID: 22, windowLayer: 0),
+        ]
+        let hits = SCWindowPicker.candidatesContaining(CGPoint(x: 150, y: 150), in: windows, screenCGRect: screenCG)
+        XCTAssertEqual(hits.map(\.windowID), [21, 22])
+    }
 }
 
 /// 测试用 SCWindowLike 实现(因 SCWindow 无法在测试中构造)。
