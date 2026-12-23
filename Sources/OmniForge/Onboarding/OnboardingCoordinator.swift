@@ -8,8 +8,8 @@ import Foundation
 final class OnboardingCoordinator: ObservableObject {
     static let shared = OnboardingCoordinator()
 
-    /// Onboarding 总步骤数：场景预设 → 演练场 → 权限 → 菜单栏定锚
-    static let totalSteps = 4
+    /// Onboarding 总步骤数：场景预设 → 按需权限 → 启航定锚
+    static let totalSteps = 3
 
     @Published var currentStep: Int = 0
     @Published var isWindowVisible: Bool = false
@@ -17,13 +17,23 @@ final class OnboardingCoordinator: ObservableObject {
     @Published var selectedPersona: OnboardingPersona = .allInOne
     @Published var retainDockIcon: Bool = false
     @Published var launchAtLogin: Bool = true
+    /// 当前会话是否由「设置 → 通用 → 重新运行新手引导」触发。
+    @Published private(set) var isRelaunchSession: Bool = false
 
-    /// 向导完成时的菜单栏锚定回调（如打开控制中心面板）
+    /// 向导完成（或首次跳过）时的菜单栏锚定回调（如打开控制中心面板）。
     var onCompletionAnchoring: (() -> Void)?
-    /// 应用 Dock 偏好回调
+    /// 应用 Dock 偏好回调。
     var onApplyDockIconPreference: ((Bool) -> Void)?
-    /// 应用开机自启偏好回调（由 AppDelegate 转发 LaunchAtLoginManager）
+    /// 应用开机自启偏好回调（由 AppDelegate 转发 LaunchAtLoginManager）。
     var onApplyLaunchAtLogin: ((Bool) -> Void)?
+    /// 应用场景预设回调（未注入时默认写入 FeatureRuntime.shared）。
+    var onApplyPersona: ((OnboardingPersona) async -> Void)?
+    /// 重跑引导时读取现有偏好与场景，避免误覆盖老用户设置。
+    var readCurrentRetainDockIcon: (() -> Bool)?
+    var readCurrentLaunchAtLogin: (() -> Bool)?
+    var readCurrentPersona: (() -> OnboardingPersona)?
+    /// 菜单栏定锚延迟（纳秒）；生产默认 150ms，单测可置 0。
+    var anchoringDelayNanoseconds: UInt64 = 150_000_000
 
     private let userDefaults: UserDefaults
 
@@ -69,15 +79,20 @@ final class OnboardingCoordinator: ObservableObject {
     // MARK: - 步骤导航
 
     func advanceStep() {
-        guard currentStep < Self.totalSteps - 1 else { return }
-        currentStep += 1
-        userDefaults.set(currentStep, forKey: UserDefaultsKeys.onboardingCurrentStep)
+        selectStep(currentStep + 1)
     }
 
     func goBack() {
-        guard currentStep > 0 else { return }
-        currentStep -= 1
-        userDefaults.set(currentStep, forKey: UserDefaultsKeys.onboardingCurrentStep)
+        selectStep(currentStep - 1)
+    }
+
+    /// 直接跳转到指定步骤并钳制到有效范围；仅在首次引导时持久化步骤。
+    func selectStep(_ step: Int) {
+        let clamped = min(max(0, step), Self.totalSteps - 1)
+        currentStep = clamped
+        if !isRelaunchSession {
+            userDefaults.set(clamped, forKey: UserDefaultsKeys.onboardingCurrentStep)
+        }
     }
 
     /// 是否在最后一步（完成页）
@@ -85,39 +100,70 @@ final class OnboardingCoordinator: ObservableObject {
         currentStep >= Self.totalSteps - 1
     }
 
-    // MARK: - 完成
+    // MARK: - 跳过与完成
+
+    /// 跳过引导：
+    /// - 首次启动：记住已完成并展开控制中心定锚，但不改动任何功能或系统偏好。
+    /// - 重跑引导：仅关闭窗口并复位会话状态，不改持久化、不改偏好、不定锚。
+    func skip() {
+        if isRelaunchSession {
+            isWindowVisible = false
+            currentStep = 0
+            isRelaunchSession = false
+            return
+        }
+
+        userDefaults.set(true, forKey: UserDefaultsKeys.hasOnboarded)
+        userDefaults.set(currentAppVersion, forKey: UserDefaultsKeys.onboardingCompletedVersion)
+        userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingCurrentStep)
+
+        isWindowVisible = false
+        currentStep = 0
+        scheduleCompletionAnchoring()
+    }
 
     func complete() {
         userDefaults.set(true, forKey: UserDefaultsKeys.hasOnboarded)
         userDefaults.set(currentAppVersion, forKey: UserDefaultsKeys.onboardingCompletedVersion)
         userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingCurrentStep)
 
-        // 1. 立即标记不可见并重置步骤，窗口同步关闭
+        // 1. 立即标记不可见并重置状态，窗口同步关闭
         isWindowVisible = false
         currentStep = 0
+        isRelaunchSession = false
         onApplyDockIconPreference?(retainDockIcon)
         onApplyLaunchAtLogin?(launchAtLogin)
 
         let persona = selectedPersona
-        let anchorAction = onCompletionAnchoring
+        let applyPersona = onApplyPersona
+        let defaults = userDefaults
 
         // 2. 异步应用特性预设，不阻塞主线程 UI
         Task { @MainActor in
-            await persona.apply(to: FeatureRuntime.shared)
+            if let applyPersona {
+                await applyPersona(persona)
+            } else {
+                await persona.apply(to: FeatureRuntime.shared, userDefaults: defaults)
+            }
         }
 
         // 3. 呼出控制中心定锚
-        if let anchorAction {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                anchorAction()
-            }
-        }
+        scheduleCompletionAnchoring()
     }
 
-    /// 重新运行新手引导（供设置页调用）
+    /// 重新运行新手引导（供设置页调用），回显老用户当前偏好与场景。
     func relaunchOnboarding() {
+        isRelaunchSession = true
         currentStep = 0
-        userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingCurrentStep)
+        if let readCurrentRetainDockIcon {
+            retainDockIcon = readCurrentRetainDockIcon()
+        }
+        if let readCurrentLaunchAtLogin {
+            launchAtLogin = readCurrentLaunchAtLogin()
+        }
+        if let readCurrentPersona {
+            selectedPersona = readCurrentPersona()
+        }
         showOnboarding()
     }
 
@@ -138,7 +184,21 @@ final class OnboardingCoordinator: ObservableObject {
         isWhatsNewVisible = true
     }
 
-    // MARK: - 中断恢复
+    // MARK: - 内部辅助
+
+    private func scheduleCompletionAnchoring() {
+        guard let anchorAction = onCompletionAnchoring else { return }
+        if anchoringDelayNanoseconds == 0 {
+            DispatchQueue.main.async {
+                anchorAction()
+            }
+        } else {
+            let delaySeconds = Double(anchoringDelayNanoseconds) / 1_000_000_000.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) {
+                anchorAction()
+            }
+        }
+    }
 
     /// 从持久化恢复步骤——仅在未完成 onboarding 时生效
     private func restoreStepIfNeeded() {
@@ -159,8 +219,14 @@ final class OnboardingCoordinator: ObservableObject {
         selectedPersona = .allInOne
         retainDockIcon = false
         launchAtLogin = true
+        isRelaunchSession = false
+        anchoringDelayNanoseconds = 150_000_000
         onCompletionAnchoring = nil
         onApplyDockIconPreference = nil
         onApplyLaunchAtLogin = nil
+        onApplyPersona = nil
+        readCurrentRetainDockIcon = nil
+        readCurrentLaunchAtLogin = nil
+        readCurrentPersona = nil
     }
 }

@@ -12,6 +12,8 @@ final class OnboardingCoordinatorTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         Defaults.register(in: defaults)
         coordinator = OnboardingCoordinator(userDefaults: defaults)
+        coordinator.anchoringDelayNanoseconds = 0
+        coordinator.onApplyPersona = { _ in }
     }
 
     override func tearDown() {
@@ -22,6 +24,10 @@ final class OnboardingCoordinatorTests: XCTestCase {
     }
 
     // MARK: - 初始状态
+
+    func test_totalSteps_isThree() {
+        XCTAssertEqual(OnboardingCoordinator.totalSteps, 3)
+    }
 
     func test_needsOnboarding_trueWhenNotOnboarded() {
         XCTAssertTrue(coordinator.needsOnboarding)
@@ -52,17 +58,38 @@ final class OnboardingCoordinatorTests: XCTestCase {
     func test_advanceStep_clampsToLastStep() {
         for _ in 0..<10 { coordinator.advanceStep() }
         XCTAssertEqual(coordinator.currentStep, OnboardingCoordinator.totalSteps - 1)
+        XCTAssertEqual(coordinator.currentStep, 2)
     }
 
     func test_goBack_decrementsAndPersists() {
+        let defaults = UserDefaults(suiteName: suite)!
         coordinator.advanceStep()
         coordinator.goBack()
         XCTAssertEqual(coordinator.currentStep, 0)
+        XCTAssertEqual(defaults.integer(forKey: UserDefaultsKeys.onboardingCurrentStep), 0)
     }
 
     func test_goBack_clampsToZero() {
         coordinator.goBack()
         XCTAssertEqual(coordinator.currentStep, 0)
+    }
+
+    func test_selectStep_clampsAndPersistsOnlyWhenFirstRun() {
+        let defaults = UserDefaults(suiteName: suite)!
+        coordinator.selectStep(2)
+        XCTAssertEqual(coordinator.currentStep, 2)
+        XCTAssertEqual(defaults.integer(forKey: UserDefaultsKeys.onboardingCurrentStep), 2)
+
+        coordinator.selectStep(99)
+        XCTAssertEqual(coordinator.currentStep, 2)
+        coordinator.selectStep(-5)
+        XCTAssertEqual(coordinator.currentStep, 0)
+
+        coordinator.complete()
+        coordinator.relaunchOnboarding()
+        coordinator.selectStep(1)
+        XCTAssertEqual(coordinator.currentStep, 1)
+        XCTAssertEqual(defaults.integer(forKey: UserDefaultsKeys.onboardingCurrentStep), 0)
     }
 
     // MARK: - 完成
@@ -93,16 +120,113 @@ final class OnboardingCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.isWindowVisible)
     }
 
+    func test_complete_invokesCallbacksAndAnchoring() async {
+        var appliedDock: Bool?
+        var appliedLaunchAtLogin: Bool?
+        var appliedPersona: OnboardingPersona?
+        let anchorExpectation = expectation(description: "anchoring called")
+
+        coordinator.selectedPersona = .productivity
+        coordinator.retainDockIcon = true
+        coordinator.launchAtLogin = false
+        coordinator.onApplyDockIconPreference = { appliedDock = $0 }
+        coordinator.onApplyLaunchAtLogin = { appliedLaunchAtLogin = $0 }
+        coordinator.onApplyPersona = { appliedPersona = $0 }
+        coordinator.onCompletionAnchoring = { anchorExpectation.fulfill() }
+
+        coordinator.complete()
+        await fulfillment(of: [anchorExpectation], timeout: 1.0)
+        await Task.yield()
+
+        XCTAssertEqual(appliedDock, true)
+        XCTAssertEqual(appliedLaunchAtLogin, false)
+        XCTAssertEqual(appliedPersona, .productivity)
+        XCTAssertFalse(coordinator.isRelaunchSession)
+    }
+
+    // MARK: - 跳过引导
+
+    func test_skip_onFirstRun_marksCompleted_anchors_andDoesNotApplyPreferences() async {
+        let defaults = UserDefaults(suiteName: suite)!
+        var appliedDock = false
+        var appliedLaunch = false
+        var appliedPersona = false
+        let anchorExpectation = expectation(description: "first-run skip anchors")
+
+        coordinator.showOnboarding()
+        coordinator.advanceStep()
+        coordinator.onApplyDockIconPreference = { _ in appliedDock = true }
+        coordinator.onApplyLaunchAtLogin = { _ in appliedLaunch = true }
+        coordinator.onApplyPersona = { _ in appliedPersona = true }
+        coordinator.onCompletionAnchoring = { anchorExpectation.fulfill() }
+
+        coordinator.skip()
+        await fulfillment(of: [anchorExpectation], timeout: 1.0)
+
+        XCTAssertTrue(defaults.bool(forKey: UserDefaultsKeys.hasOnboarded))
+        XCTAssertEqual(
+            defaults.string(forKey: UserDefaultsKeys.onboardingCompletedVersion),
+            coordinator.currentAppVersion
+        )
+        XCTAssertEqual(defaults.integer(forKey: UserDefaultsKeys.onboardingCurrentStep), 0)
+        XCTAssertFalse(coordinator.isWindowVisible)
+        XCTAssertEqual(coordinator.currentStep, 0)
+        XCTAssertFalse(appliedDock)
+        XCTAssertFalse(appliedLaunch)
+        XCTAssertFalse(appliedPersona)
+    }
+
+    func test_skip_onRelaunch_closesWithoutChangingStateOrAnchoring() async {
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: UserDefaultsKeys.hasOnboarded)
+        defaults.set("1.0.0", forKey: UserDefaultsKeys.onboardingCompletedVersion)
+
+        var appliedDock = false
+        var appliedLaunch = false
+        var appliedPersona = false
+        var anchored = false
+
+        coordinator.onApplyDockIconPreference = { _ in appliedDock = true }
+        coordinator.onApplyLaunchAtLogin = { _ in appliedLaunch = true }
+        coordinator.onApplyPersona = { _ in appliedPersona = true }
+        coordinator.onCompletionAnchoring = { anchored = true }
+
+        coordinator.relaunchOnboarding()
+        XCTAssertTrue(coordinator.isRelaunchSession)
+        coordinator.advanceStep()
+
+        coordinator.skip()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertFalse(coordinator.isWindowVisible)
+        XCTAssertFalse(coordinator.isRelaunchSession)
+        XCTAssertEqual(coordinator.currentStep, 0)
+        XCTAssertEqual(defaults.string(forKey: UserDefaultsKeys.onboardingCompletedVersion), "1.0.0")
+        XCTAssertFalse(appliedDock)
+        XCTAssertFalse(appliedLaunch)
+        XCTAssertFalse(appliedPersona)
+        XCTAssertFalse(anchored)
+    }
+
     // MARK: - 中断恢复
 
     func test_resumeFromInterruption_restoresStepFromPersistence() {
         let defaults = UserDefaults(suiteName: suite)!
-        defaults.set(2, forKey: UserDefaultsKeys.onboardingCurrentStep)
+        defaults.set(1, forKey: UserDefaultsKeys.onboardingCurrentStep)
+        defaults.set(false, forKey: UserDefaultsKeys.hasOnboarded)
+
+        let resumed = OnboardingCoordinator(userDefaults: defaults)
+        XCTAssertEqual(resumed.currentStep, 1)
+        XCTAssertTrue(resumed.needsOnboarding)
+    }
+
+    func test_resumeFromInterruption_clampsLegacyStepThreeToLastStep() {
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(3, forKey: UserDefaultsKeys.onboardingCurrentStep)
         defaults.set(false, forKey: UserDefaultsKeys.hasOnboarded)
 
         let resumed = OnboardingCoordinator(userDefaults: defaults)
         XCTAssertEqual(resumed.currentStep, 2)
-        XCTAssertTrue(resumed.needsOnboarding)
     }
 
     func test_resumeFromInterruption_doesNotRestoreAfterComplete() {
@@ -122,7 +246,6 @@ final class OnboardingCoordinatorTests: XCTestCase {
         defaults.set("0.9.0", forKey: UserDefaultsKeys.onboardingCompletedVersion)
 
         let resumed = OnboardingCoordinator(userDefaults: defaults)
-        // currentAppVersion 来自 Bundle，测试环境中可能是 "1.0" 或其他
         XCTAssertTrue(resumed.needsWhatsNew)
     }
 
@@ -155,14 +278,22 @@ final class OnboardingCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.selectedPersona, .allInOne)
     }
 
-    func test_relaunchOnboarding_resetsStepAndShowsWindow() {
+    func test_relaunchOnboarding_syncsCurrentPreferencesAndShowsWindow() {
+        coordinator.readCurrentRetainDockIcon = { true }
+        coordinator.readCurrentLaunchAtLogin = { false }
+        coordinator.readCurrentPersona = { .macGeek }
+
         coordinator.advanceStep()
         coordinator.advanceStep()
         XCTAssertEqual(coordinator.currentStep, 2)
 
         coordinator.relaunchOnboarding()
+        XCTAssertTrue(coordinator.isRelaunchSession)
         XCTAssertEqual(coordinator.currentStep, 0)
         XCTAssertTrue(coordinator.isWindowVisible)
+        XCTAssertTrue(coordinator.retainDockIcon)
+        XCTAssertFalse(coordinator.launchAtLogin)
+        XCTAssertEqual(coordinator.selectedPersona, .macGeek)
     }
 
     func test_complete_invokesDockIconCallback() {

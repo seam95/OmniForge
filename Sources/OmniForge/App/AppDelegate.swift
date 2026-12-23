@@ -66,6 +66,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MainMenuSettingsTarget
             coordinator.onApplyLaunchAtLogin = { [weak root] enabled in
                 _ = root?.appState.launchAtLogin.setEnabled(enabled)
             }
+            coordinator.readCurrentRetainDockIcon = { [weak root] in
+                !(root?.appState.hideDockIcon ?? false)
+            }
+            coordinator.readCurrentLaunchAtLogin = { [weak root] in
+                root?.appState.launchAtLogin.isEnabled ?? false
+            }
+            coordinator.readCurrentPersona = {
+                OnboardingPersona.matching(isAvailable: { FeatureRuntime.shared.isAvailable($0) })
+            }
+            coordinator.onApplyPersona = { persona in
+                await persona.apply(to: FeatureRuntime.shared, userDefaults: .standard)
+            }
             OnboardingWindowController.shared.startObserving(coordinator, l10n: root.appState.l10n, appearance: root.appState.appearance)
             DispatchQueue.main.async {
                 coordinator.startIfNeeded()

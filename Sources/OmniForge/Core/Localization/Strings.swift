@@ -396,7 +396,6 @@ struct Strings: Equatable {
     let onboardingFeatureLaunchAtLoginDescription: String
     // MARK: - Onboarding Enhancements
     let onboardingStepPersona: String
-    let onboardingStepPlayground: String
     let onboardingStepPermissions: String
     let onboardingStepLaunch: String
     let onboardingPersonaTitle: String
@@ -409,23 +408,38 @@ struct Strings: Equatable {
     let onboardingPersonaMacGeekDesc: String
     let onboardingPersonaAllInOneTitle: String
     let onboardingPersonaAllInOneDesc: String
-    let onboardingPlaygroundTitle: String
-    let onboardingPlaygroundTestKeys: String
-    let onboardingPlaygroundSubtitle: String
-    let onboardingPlaygroundCardTitle: String
-    let onboardingPlaygroundCardPrompt: String
-    let onboardingPlaygroundSuccess: String
-    let onboardingPlaygroundWaiting: String
-    let onboardingPlaygroundTip: String
+    let onboardingSkipTour: String
+    let onboardingPersonaCountFormat: String
+    let onboardingPersonaAllCountFormat: String
+    let onboardingPersonaMoreFormat: String
+    let onboardingPersonaFooterHint: String
     let onboardingPrivacyBanner: String
     let onboardingZeroPermissionTitle: String
     let onboardingZeroPermissionDesc: String
+    let onboardingZeroPermissionDynamicFormat: String
+    let onboardingZeroPermissionListFormat: String
     let onboardingSystemPermissionTitle: String
+    let onboardingPermissionRequiredBadge: String
+    let onboardingPermissionOptionalBadge: String
+    let onboardingPermissionFullDiskAccess: String
+    let onboardingPermissionFullDiskAccessDescription: String
+    let onboardingPermissionSkipHint: String
+    let onboardingPermissionAllReadyTitle: String
     let onboardingPermissionScreenRecording: String
     let onboardingPermissionScreenRecordingDescription: String
     let onboardingMenubarTitle: String
     let onboardingMenubarCompletionHint: String
     let onboardingMenubarSubtitle: String
+    let onboardingMenubarFileMenu: String
+    let onboardingMenubarEditMenu: String
+    let onboardingMenubarIconCallout: String
+    let onboardingShortcutsSectionTitle: String
+    let onboardingShortcutsMenuBarHint: String
+    let onboardingShortcutClipboard: String
+    let onboardingShortcutPromptOptimizer: String
+    let onboardingShortcutTranslation: String
+    let onboardingShortcutScreenshot: String
+    let onboardingShortcutKeepAwake: String
     let onboardingOptionRetainDock: String
     let onboardingOptionRetainDockDesc: String
     let onboardingOptionLaunchAtLogin: String
