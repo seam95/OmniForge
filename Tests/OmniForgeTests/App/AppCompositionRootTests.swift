@@ -4,7 +4,19 @@ import XCTest
 @MainActor
 final class AppCompositionRootTests: XCTestCase {
 
+    override func setUp() async throws {
+        try await super.setUp()
+        for feature in AppFeature.allCases {
+            UserDefaults.standard.removeObject(forKey: feature.availabilityKey)
+        }
+        FeatureRuntime.shared.resetForTesting()
+        Permissions.shared.resetForTesting()
+    }
+
     override func tearDown() async throws {
+        for feature in AppFeature.allCases {
+            UserDefaults.standard.removeObject(forKey: feature.availabilityKey)
+        }
         FeatureRuntime.shared.resetForTesting()
         Permissions.shared.resetForTesting()
         try await super.tearDown()

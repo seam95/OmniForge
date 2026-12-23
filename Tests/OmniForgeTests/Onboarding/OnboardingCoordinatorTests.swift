@@ -311,6 +311,8 @@ final class OnboardingCoordinatorTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona), OnboardingPersona.macGeek.rawValue)
 
         let resumed = OnboardingCoordinator(userDefaults: defaults)
+        resumed.anchoringDelayNanoseconds = 0
+        resumed.onApplyPersona = { _ in }
         XCTAssertEqual(resumed.selectedPersona, .macGeek)
 
         resumed.complete()
@@ -319,6 +321,8 @@ final class OnboardingCoordinatorTests: XCTestCase {
         defaults.set(false, forKey: UserDefaultsKeys.hasOnboarded)
         defaults.set(OnboardingPersona.aiDeveloper.rawValue, forKey: UserDefaultsKeys.onboardingSelectedPersona)
         let skipped = OnboardingCoordinator(userDefaults: defaults)
+        skipped.anchoringDelayNanoseconds = 0
+        skipped.onApplyPersona = { _ in }
         XCTAssertEqual(skipped.selectedPersona, .aiDeveloper)
         skipped.skip()
         XCTAssertNil(defaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona))

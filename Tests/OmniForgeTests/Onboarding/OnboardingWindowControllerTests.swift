@@ -47,18 +47,25 @@ final class OnboardingWindowControllerTests: XCTestCase {
         XCTAssertNil(controller.onboardingWindowForTesting)
     }
 
-    func test_programmaticClose_doesNotInvokeSkipTwiceOrOverwriteVersion() {
+    func test_programmaticClose_doesNotInvokeSkipTwiceOrOverwriteVersion() async {
         let (controller, coordinator, defaults) = makeSubject()
         defer { controller.closeAllWindows() }
 
         var anchorCount = 0
-        coordinator.onCompletionAnchoring = { anchorCount += 1 }
+        let anchorExpectation = expectation(description: "first-run skip anchors once")
+        coordinator.onCompletionAnchoring = {
+            anchorCount += 1
+            if anchorCount == 1 {
+                anchorExpectation.fulfill()
+            }
+        }
         coordinator.showOnboarding()
         XCTAssertNotNil(controller.onboardingWindowForTesting)
 
         // 代码驱动完成/关闭，不应再触发 windowWillClose 的 skip 路径
         coordinator.skip()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        await fulfillment(of: [anchorExpectation], timeout: 1.0)
+        try? await Task.sleep(nanoseconds: 30_000_000)
 
         XCTAssertFalse(coordinator.isWindowVisible)
         XCTAssertNil(controller.onboardingWindowForTesting)

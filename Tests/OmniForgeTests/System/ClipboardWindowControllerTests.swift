@@ -236,6 +236,7 @@ final class ClipboardWindowControllerTests: XCTestCase {
         // 测试进程自身不可能是前台 GUI 应用：恢复目标应与呼出时的前台应用一致，
         // 防止面板 orderOut 后焦点滞留自家其他 keyable 窗口（便签）。
         guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               frontmost.bundleIdentifier != Bundle.main.bundleIdentifier else {
             return
         }
