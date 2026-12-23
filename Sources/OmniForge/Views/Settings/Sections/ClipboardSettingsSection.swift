@@ -106,7 +106,21 @@ private struct NumericStepperField: View {
                     if !isFocused { text = String(newValue) }
                 }
 
-            Stepper(value: $value, in: range, step: step) { EmptyView() }
+            Stepper(
+                value: Binding(
+                    get: { value },
+                    set: { newValue in
+                        let clamped = min(max(newValue, range.lowerBound), range.upperBound)
+                        // macOS 点击 NSStepper 不会令 TextField 失焦：
+                        // 主动收起焦点并同步草稿文本，避免离页 commit 用旧文本静默回滚。
+                        isFocused = false
+                        value = clamped
+                        text = String(clamped)
+                    }
+                ),
+                in: range,
+                step: step
+            ) { EmptyView() }
                 .labelsHidden()
         }
         .onAppear {

@@ -46,4 +46,17 @@ final class ClipboardHotkeyManagerTests: XCTestCase {
         manager.resumeListening()
         XCTAssertTrue(manager.isClipboardListening)
     }
+
+    func test_startListeningWithShouldRegisterFalse_doesNotRegisterGlobalHotkey() {
+        let suite = "ClipboardHotkeyManagerTests_shouldRegisterFalse"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+
+        let manager = ClipboardHotkeyManager(userDefaults: defaults)
+        manager.startListening(shouldRegister: false) {}
+        XCTAssertFalse(manager.isClipboardListening, "停用状态下接线不得重新注册全局热键")
+
+        manager.resumeListening()
+        XCTAssertTrue(manager.isClipboardListening)
+    }
 }

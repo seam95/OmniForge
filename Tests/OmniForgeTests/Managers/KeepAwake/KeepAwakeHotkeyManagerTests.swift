@@ -133,6 +133,18 @@ final class KeepAwakeHotkeyManagerTests: XCTestCase {
             Int(kVK_ANSI_B)
         )
     }
+
+    func test_recordingCoordinator_pausesAndRestoresRegistration() {
+        let manager = makeManager()
+        manager.startListening(onToggle: {})
+        XCTAssertTrue(manager.isRegistered)
+
+        HotkeyRecordingCoordinator.shared.beginRecording()
+        XCTAssertFalse(manager.isRegistered, "录制任意热键期间必须暂停保持唤醒全局热键")
+
+        HotkeyRecordingCoordinator.shared.endRecording()
+        XCTAssertTrue(manager.isRegistered, "结束录制后必须恢复保持唤醒全局热键注册")
+    }
 }
 
 // MARK: - Fake registrar

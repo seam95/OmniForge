@@ -171,6 +171,11 @@ private struct ScreenshotConfiguredSettingsSection: View {
                             prefixInitialized = true
                         }
                     }
+                    .onChange(of: fileNamePrefix) { _, next in
+                        if !prefixFieldFocused {
+                            fileNamePrefixDraft = next
+                        }
+                    }
                     .onDisappear {
                         if prefixInitialized {
                             commitFileNamePrefix()
@@ -308,6 +313,8 @@ private struct ScreenshotConfiguredSettingsSection: View {
         let validated = ScreenshotOutputConfiguration.validatedPrefix(fileNamePrefixDraft)
         if validated != trimmed {
             manager.recordMenuError(strings.screenshotFileNamePrefixInvalid)
+        } else {
+            manager.clearMenuError(matching: strings.screenshotFileNamePrefixInvalid)
         }
         fileNamePrefix = validated
         fileNamePrefixDraft = validated

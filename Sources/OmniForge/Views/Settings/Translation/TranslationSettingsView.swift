@@ -20,6 +20,7 @@ struct TranslationSettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var baseURLText = ""
+    @State private var baseURLInvalid = false
     @State private var modelText = ""
     @State private var apiKeyInput = ""
     @State private var hasStoredKey = false
@@ -68,6 +69,17 @@ struct TranslationSettingsView: View {
             reloadKeychainState()
             baseURLText = preferences.baseURL
             modelText = preferences.model
+        }
+        .onChange(of: preferences.baseURL) { _, next in
+            if !baseURLFocused {
+                baseURLText = next
+                baseURLInvalid = false
+            }
+        }
+        .onChange(of: preferences.model) { _, next in
+            if !modelFocused {
+                modelText = next
+            }
         }
         .onDisappear {
             commitBaseURL()
@@ -164,8 +176,16 @@ struct TranslationSettingsView: View {
             .textFieldStyle(.roundedBorder)
             .focused($baseURLFocused)
             .onSubmit { commitBaseURL() }
+            .onChange(of: baseURLText) { _, _ in
+                baseURLInvalid = false
+            }
             .onChange(of: baseURLFocused) { _, focused in
                 if !focused { commitBaseURL() }
+            }
+            if baseURLInvalid {
+                Text(strings.settingsInvalidBaseURL)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
 
@@ -415,6 +435,11 @@ struct TranslationSettingsView: View {
     private func commitBaseURL() {
         let trimmed = baseURLText.trimmingCharacters(in: .whitespacesAndNewlines)
         baseURLText = trimmed
+        guard trimmed.isEmpty || (try? AITranslationService.endpointURL(forBaseURL: trimmed)) != nil else {
+            baseURLInvalid = true
+            return
+        }
+        baseURLInvalid = false
         preferences.baseURL = trimmed
     }
 

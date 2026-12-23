@@ -37,9 +37,13 @@ final class ClipboardHotkeyManager: ObservableObject {
         stopListening()
     }
 
-    func startListening(handler: @escaping () -> Void) {
+    func startListening(shouldRegister: Bool = true, handler: @escaping () -> Void) {
         self.clipboardHandler = handler
-        resumeListening()
+        if shouldRegister {
+            resumeListening()
+        } else {
+            stopListening()
+        }
     }
 
     /// 恢复监听并向系统注册全局热键（需此前已通过 `startListening(handler:)` 接线）。

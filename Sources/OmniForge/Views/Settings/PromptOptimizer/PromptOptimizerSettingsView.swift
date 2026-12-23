@@ -13,6 +13,7 @@ struct PromptOptimizerSettingsView: View {
     @FocusState private var apiKeyFieldFocused: Bool
 
     @State private var baseURLText = ""
+    @State private var baseURLInvalid = false
     @State private var modelText = ""
     @FocusState private var baseURLFocused: Bool
     @FocusState private var modelFocused: Bool
@@ -60,9 +61,17 @@ struct PromptOptimizerSettingsView: View {
                     .textFieldStyle(.roundedBorder)
                     .focused($baseURLFocused)
                     .onSubmit { commitBaseURL() }
+                    .onChange(of: baseURLText) { _, _ in
+                        baseURLInvalid = false
+                    }
                     .onChange(of: baseURLFocused) { _, focused in
                         if !focused { commitBaseURL() }
                     }
+                if baseURLInvalid {
+                    Text(strings.settingsInvalidBaseURL)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(strings.promptOptimizerModel)
@@ -223,6 +232,11 @@ struct PromptOptimizerSettingsView: View {
     private func commitBaseURL() {
         let trimmed = baseURLText.trimmingCharacters(in: .whitespacesAndNewlines)
         baseURLText = trimmed
+        guard trimmed.isEmpty || PromptOptimizerService.endpointURL(forBaseURL: trimmed) != nil else {
+            baseURLInvalid = true
+            return
+        }
+        baseURLInvalid = false
         UserDefaults.standard.set(trimmed, forKey: UserDefaultsKeys.promptOptimizerBaseURL)
     }
 

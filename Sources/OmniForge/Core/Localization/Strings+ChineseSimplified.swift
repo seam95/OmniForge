@@ -1491,5 +1491,6 @@ extension Strings {
         translationSettingsAIOptionalDisclosure: "AI 接口配置（选填）",
         settingsFeatureUnavailableFallback: "当前功能尚未启用，请前往功能中心开启。",
         tokenSettingsSetupGuide: "配置说明",
+        settingsInvalidBaseURL: "地址无效：请使用 https:// 开头（仅本机回环地址支持 http://），且不含查询参数或锚点。",
     )
 }

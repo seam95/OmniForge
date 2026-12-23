@@ -59,25 +59,39 @@ struct TranslationHotkeyConflictChecker {
     private func appHotkeys() -> [HotkeyDefinition] {
         var hotkeys: [HotkeyDefinition] = []
 
-        func append(_ keyCodeKey: String, _ modifiersKey: String) {
-            guard let keyCode = userDefaults.object(forKey: keyCodeKey) as? Int,
-                  let modifiers = userDefaults.object(forKey: modifiersKey) as? Int else {
-                return
-            }
-            hotkeys.append(
-                HotkeyDefinition(
-                    keyCode: keyCode,
-                    modifiers: HotkeyModifiers(rawValue: modifiers)
+        func append(
+            _ keyCodeKey: String,
+            _ modifiersKey: String,
+            fallback: HotkeyDefinition? = nil
+        ) {
+            if let keyCode = userDefaults.object(forKey: keyCodeKey) as? Int,
+               let modifiers = userDefaults.object(forKey: modifiersKey) as? Int {
+                hotkeys.append(
+                    HotkeyDefinition(
+                        keyCode: keyCode,
+                        modifiers: HotkeyModifiers(rawValue: modifiers)
+                    )
                 )
-            )
+            } else if let fallback {
+                hotkeys.append(fallback)
+            }
         }
 
         // 占用清单必须覆盖全部功能键位（含翻译自身），
         // 调用方经 excluding 排除自己；遗漏任何一组都会造成撞键静默失效。
         append(UserDefaultsKeys.translationHotkeyKeyCode, UserDefaultsKeys.translationHotkeyModifiers)
-        append(UserDefaultsKeys.clipboardHotkeyKeyCode, UserDefaultsKeys.clipboardHotkeyModifiers)
+        // 剪贴板与便签默认值未写入 Defaults.swift 注册表，未自定义时须回落默认键位避免漏检。
+        append(
+            UserDefaultsKeys.clipboardHotkeyKeyCode,
+            UserDefaultsKeys.clipboardHotkeyModifiers,
+            fallback: .defaultClipboard
+        )
         append(UserDefaultsKeys.shelfHotkeyKeyCode, UserDefaultsKeys.shelfHotkeyModifiers)
-        append(UserDefaultsKeys.stickyNoteHotkeyKeyCode, UserDefaultsKeys.stickyNoteHotkeyModifiers)
+        append(
+            UserDefaultsKeys.stickyNoteHotkeyKeyCode,
+            UserDefaultsKeys.stickyNoteHotkeyModifiers,
+            fallback: .defaultStickyNoteNewNote
+        )
         append(
             UserDefaultsKeys.promptOptimizerHotkeyKeyCode,
             UserDefaultsKeys.promptOptimizerHotkeyModifiers

@@ -405,6 +405,15 @@ final class ScreenshotFeatureManager: ObservableObject {
         lastError = message
     }
 
+    func clearMenuError(matching message: String) {
+        if lastMenuError == message {
+            lastMenuError = nil
+        }
+        if lastError == message {
+            lastError = nil
+        }
+    }
+
     // MARK: - Internals
 
     private func setHotkey(_ definition: HotkeyDefinition, for entry: ScreenshotHotkeyEntry) {
@@ -505,6 +514,7 @@ final class ScreenshotFeatureManager: ObservableObject {
     }
 
     private func applyClotheslineHotkey(_ entry: ClotheslineHotkeyEntry) {
+        guard isListening else { return }
         keyboardShortcuts.setShortcut(clotheslineHotkey(for: entry)?.keyboardShortcut,
                                       for: entry.keyboardShortcutsName)
     }

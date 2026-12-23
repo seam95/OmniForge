@@ -34,6 +34,7 @@ final class SettingsNavigationModel: ObservableObject {
         isAvailable: (AppFeature) -> Bool
     ) {
         select(match.tab, isAvailable: isAvailable)
+        guard selectedTab == match.tab else { return }
         if let performanceSection = match.performanceSection {
             self.performanceSection = performanceSection
         }

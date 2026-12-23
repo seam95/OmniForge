@@ -25,12 +25,12 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
-                self.window?.title = self.appState.l10n.s.settingsTitle
+                self.window?.title = self.navigation.selectedTab.title(in: self.appState.l10n.s)
             }
             .store(in: &cancellables)
     }
 
-    /// 校验并解析已保存的窗口 frame；尺寸过小或与任意可见屏幕无足够交集时返回 nil。
+    /// 校验并解析已保存的窗口 frame；尺寸过小、离屏或标题栏顶带不可见时返回 nil。
     static func resolvedInitialFrame(
         savedFrameString: String?,
         minSize: NSSize = minimumWindowSize,
@@ -45,11 +45,22 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
             return rect
         }
         let minVisibleOverlap: CGFloat = 100
+        let titleBarHeight: CGFloat = 32
+        let titleBarRect = NSRect(
+            x: rect.minX,
+            y: rect.maxY - titleBarHeight,
+            width: rect.width,
+            height: titleBarHeight
+        )
         let isOnScreen = visibleScreenFrames.contains { screenFrame in
             let intersection = screenFrame.intersection(rect)
+            let titleIntersection = screenFrame.intersection(titleBarRect)
             return !intersection.isNull
                 && intersection.width >= minVisibleOverlap
                 && intersection.height >= minVisibleOverlap
+                && !titleIntersection.isNull
+                && titleIntersection.width >= minVisibleOverlap
+                && titleIntersection.height >= 12
         }
         return isOnScreen ? rect : nil
     }
@@ -95,6 +106,11 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// 主动结束编辑态以触发聚焦输入框失焦提交（窗口关闭或应用直接 Cmd+Q 退出前调用）。
+    func flushPendingEdits() {
+        window?.makeFirstResponder(nil)
+    }
+
     /// 关闭设置窗口并释放引用，避免设置页视图树长期驻留。
     func closeSettings() {
         window?.close()
@@ -111,6 +127,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let closingWindow = notification.object as? NSWindow,
               closingWindow === window else { return }
+        closingWindow.makeFirstResponder(nil)
         persistFrame(of: closingWindow)
         closingWindow.delegate = nil
         window = nil
@@ -123,6 +140,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     }
 
     private func persistFrame(of target: NSWindow) {
+        guard !target.styleMask.contains(.fullScreen) else { return }
         userDefaults.set(NSStringFromRect(target.frame), forKey: UserDefaultsKeys.settingsWindowFrame)
     }
 }

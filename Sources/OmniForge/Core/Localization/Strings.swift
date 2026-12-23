@@ -1618,4 +1618,5 @@ struct Strings: Equatable {
     let translationSettingsAIOptionalDisclosure: String
     let settingsFeatureUnavailableFallback: String
     let tokenSettingsSetupGuide: String
+    let settingsInvalidBaseURL: String
 }

@@ -128,14 +128,7 @@ struct HotkeyRecorderView: View {
             HotkeyLocalKeyMonitor(
                 isActive: state.phase == .recording,
                 onKey: { event in
-                    let consumed = state.consume(event)
-                    if consumed {
-                        // 业务方因冲突拒绝保存时外部 displayText 不会变化；
-                        // 下一拍强制回对齐外部真实值，消除“按钮挂着假键位”的 Bug。
-                        DispatchQueue.main.async {
-                            state.syncDisplayText(displayText)
-                        }
-                    }
+                    _ = state.consume(event)
                 },
                 onCancel: {
                     state.cancel()
@@ -145,10 +138,13 @@ struct HotkeyRecorderView: View {
         .onChange(of: displayText) { _, nextValue in
             state.syncDisplayText(nextValue)
         }
+        .onDisappear {
+            state.cancel()
+        }
     }
 
     private var buttonTitle: String {
-        state.phase == .recording ? l10n.s.settingsClipboardHotkeyRecording : state.displayText
+        state.phase == .recording ? l10n.s.settingsClipboardHotkeyRecording : displayText
     }
 
     private func toggleRecording() {
@@ -174,7 +170,7 @@ struct HotkeyRecorderView: View {
                 )
         } else {
             HStack(spacing: 3) {
-                let characters = Array(state.displayText)
+                let characters = Array(displayText)
                 if characters.isEmpty {
                     keycap("–")
                 } else {
@@ -218,6 +214,10 @@ private struct HotkeyLocalKeyMonitor: NSViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.hostView = nsView
         context.coordinator.setActive(isActive)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.setActive(false)
     }
 
     func makeCoordinator() -> Coordinator {

@@ -100,6 +100,17 @@ final class SettingsWindowManagerTests: XCTestCase {
         XCTAssertEqual(reopened.window?.frame.height ?? 0, targetFrame.height, accuracy: 2)
     }
 
+    func test_resolvedInitialFrame_rejectsTitleBarOffTopOfScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let titleOffTop = NSRect(x: 200, y: 360, width: 900, height: 640) // maxY = 1000 > 900
+        XCTAssertNil(
+            SettingsWindowManager.resolvedInitialFrame(
+                savedFrameString: NSStringFromRect(titleOffTop),
+                visibleScreenFrames: [screen]
+            )
+        )
+    }
+
     @MainActor
     private func makeAppState() -> AppState {
         AppCompositionRoot.compose().appState

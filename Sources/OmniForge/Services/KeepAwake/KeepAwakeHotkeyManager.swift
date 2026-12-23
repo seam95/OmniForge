@@ -35,8 +35,8 @@ final class KeepAwakeHotkeyManager: ObservableObject {
         self.hotkey = Self.loadHotkey(from: userDefaults)
         recordingCancellable = HotkeyRecordingCoordinator.shared.$isRecording
             .dropFirst()
-            .sink { [weak self] _ in
-                self?.syncRegistrationWithGates()
+            .sink { [weak self] isRecording in
+                self?.syncRegistrationWithGates(isRecording: isRecording)
             }
     }
 
@@ -79,21 +79,22 @@ final class KeepAwakeHotkeyManager: ObservableObject {
         }
     }
 
-    func syncRegistrationWithGates() {
+    func syncRegistrationWithGates(isRecording: Bool? = nil) {
         guard isListening, !isTearingDown else {
             uninstallRegistration()
             return
         }
-        reinstallRegistration()
+        reinstallRegistration(isRecording: isRecording)
     }
 
     // MARK: - private
 
-    private func reinstallRegistration() {
+    private func reinstallRegistration(isRecording: Bool? = nil) {
         uninstallRegistration()
         guard !isTearingDown else { return }
         guard isListening else { return }
-        guard !HotkeyRecordingCoordinator.shared.isRecording else { return }
+        let recording = isRecording ?? HotkeyRecordingCoordinator.shared.isRecording
+        guard !recording else { return }
         guard isFeatureAvailable() else {
             registrationError = .featureUnavailable
             isRegistered = false

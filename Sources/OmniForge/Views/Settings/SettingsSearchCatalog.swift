@@ -142,7 +142,7 @@ enum SettingsSearchCatalog {
         },
         Entry(tab: .performance) { s in
             [
-                Keyword(display: s.monitorSettingsRefreshInterval, terms: ["refresh", "interval", "cpu", "gpu", "memory", "ram", "刷新", "间隔", "采样", "内存"], performanceSection: .monitor),
+                Keyword(display: s.monitorSettingsRefreshInterval, terms: ["monitor", "monitoring", "performance", "refresh", "interval", "cpu", "gpu", "memory", "ram", "监控", "性能", "刷新", "间隔", "采样", "内存"], performanceSection: .monitor),
                 Keyword(display: s.monitorSettingsTemperatureUnit, terms: ["temperature", "celsius", "fahrenheit", "温度", "摄氏", "华氏"], performanceSection: .monitor),
                 Keyword(display: s.monitorPanelSectionsTitle, terms: ["disk", "network", "power", "battery", "磁盘", "网络", "电源", "电池"], performanceSection: .monitor),
                 Keyword(display: s.menubarSettingsTitle, terms: ["menubar", "menu bar", "metric", "spacing", "upload", "separate", "菜单栏", "指标", "间距", "预览", "合并温度", "隐藏主图标"], performanceSection: .menuBar),

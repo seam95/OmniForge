@@ -1491,5 +1491,6 @@ extension Strings {
         translationSettingsAIOptionalDisclosure: "AI Endpoint Configuration (Optional)",
         settingsFeatureUnavailableFallback: "This feature is currently unavailable. Enable it in Features.",
         tokenSettingsSetupGuide: "Setup Guide",
+        settingsInvalidBaseURL: "Invalid URL: use https:// (http:// only for localhost) without query or fragment.",
     )
 }

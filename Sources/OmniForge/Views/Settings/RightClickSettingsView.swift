@@ -278,12 +278,16 @@ struct RightClickSettingsView: View {
             process.arguments = ["-m", "-p", "com.apple.FinderSync", "-i", "app.omniforge.FinderSync"]
             let pipe = Pipe()
             process.standardOutput = pipe
-            try? process.run()
-            process.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            let isEnabled = RightClickExtensionStatusParser.isEnabled(pluginkitOutput: output)
+            let isEnabled: Bool
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let output = String(data: data, encoding: .utf8) ?? ""
+                isEnabled = RightClickExtensionStatusParser.isEnabled(pluginkitOutput: output)
+            } catch {
+                isEnabled = false
+            }
             DispatchQueue.main.async {
                 extensionStatus = isEnabled
             }

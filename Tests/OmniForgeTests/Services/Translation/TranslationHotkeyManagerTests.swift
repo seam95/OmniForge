@@ -198,4 +198,10 @@ final class TranslationHotkeyManagerTests: XCTestCase {
             "未排除自身时清单应能识别翻译键位被占用（供其他功能检测）"
         )
     }
+
+    func test_conflictChecker_includesDefaultClipboardAndStickyNoteWhenUnset() {
+        let checker = TranslationHotkeyConflictChecker(userDefaults: userDefaults, systemHotkeys: { [] })
+        XCTAssertEqual(checker.conflict(for: .defaultClipboard), .defaultClipboard)
+        XCTAssertEqual(checker.conflict(for: .defaultStickyNoteNewNote), .defaultStickyNoteNewNote)
+    }
 }

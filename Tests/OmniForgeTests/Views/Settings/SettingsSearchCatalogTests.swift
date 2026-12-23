@@ -61,4 +61,24 @@ final class SettingsSearchCatalogTests: XCTestCase {
         )
         XCTAssertTrue(matches.isEmpty)
     }
+
+    func test_monitorKeywords_matchPerformanceMonitorSection() {
+        let zhMatches = SettingsSearchCatalog.search(
+            query: "监控",
+            isAvailable: { _ in true },
+            strings: .zhHans
+        )
+        let zhPerf = zhMatches.first { $0.tab == .performance }
+        XCTAssertNotNil(zhPerf)
+        XCTAssertEqual(zhPerf?.performanceSection, .monitor)
+
+        let enMatches = SettingsSearchCatalog.search(
+            query: "monitor",
+            isAvailable: { _ in true },
+            strings: .en
+        )
+        let enPerf = enMatches.first { $0.tab == .performance }
+        XCTAssertNotNil(enPerf)
+        XCTAssertEqual(enPerf?.performanceSection, .monitor)
+    }
 }

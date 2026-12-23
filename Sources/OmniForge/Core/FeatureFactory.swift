@@ -79,13 +79,12 @@ struct FeatureFactory {
             }
             if runtime.manager(for: .tokenUsage, as: TokenUsageAlertManager.self) == nil {
                 let preferences = ensurePreferences()
-                let l10n = L10n(userDefaults: userDefaults)
                 runtime.register(
                     .tokenUsage,
                     manager: TokenUsageAlertManager(
                         notificationClient: UserNotificationMonitorClient(),
                         configuration: { preferences.configuration },
-                        stringsProvider: { l10n.s },
+                        stringsProvider: { L10n(userDefaults: userDefaults).s },
                         authorizationProvider: { Permissions.shared.notifications }
                     )
                 )
@@ -94,16 +93,15 @@ struct FeatureFactory {
                 let preferences = ensurePreferences()
                 let alerts = runtime.manager(for: .tokenUsage, as: TokenUsageAlertManager.self)
                 // 限额重置监控：窗口 rollover 后按用户开关触发全屏撒花 + toast。
-                let l10n = L10n(userDefaults: userDefaults)
                 let celebration = TokenResetCelebrationController()
                 let resetMonitor = TokenLimitResetMonitor(
                     configuration: { preferences.configuration },
-                    stringsProvider: { l10n.s }
+                    stringsProvider: { L10n(userDefaults: userDefaults).s }
                 )
                 resetMonitor.onCelebrate = { event, showsToast, showsConfetti in
                     celebration.play(
                         message: String(
-                            format: l10n.s.tokenResetCelebrationFormat,
+                            format: L10n(userDefaults: userDefaults).s.tokenResetCelebrationFormat,
                             "\(event.provider.displayName) \(event.windowLabel)"
                         ),
                         provider: event.provider,
@@ -111,9 +109,9 @@ struct FeatureFactory {
                         showsConfetti: showsConfetti
                     )
                 }
-                // 重置静默闹钟：与 monitor 共用同一 L10n 实例（窗口 label 口径一致）。
+                // 重置静默闹钟：每次动态读取 L10n 以响应运行期语言切换。
                 let resetAlarmScheduler = TokenResetAlarmScheduler(
-                    stringsProvider: { l10n.s }
+                    stringsProvider: { L10n(userDefaults: userDefaults).s }
                 )
                 runtime.register(
                     .tokenUsage,
@@ -127,14 +125,13 @@ struct FeatureFactory {
             }
             if runtime.manager(for: .tokenUsage, as: DeepSeekBalanceManager.self) == nil {
                 let preferences = ensurePreferences()
-                let l10n = L10n(userDefaults: userDefaults)
                 runtime.register(
                     .tokenUsage,
                     manager: DeepSeekBalanceManager(
                         preferences: preferences,
                         notificationClient: UserNotificationMonitorClient(),
                         authorizationProvider: { Permissions.shared.notifications },
-                        stringsProvider: { l10n.s }
+                        stringsProvider: { L10n(userDefaults: userDefaults).s }
                     )
                 )
             }

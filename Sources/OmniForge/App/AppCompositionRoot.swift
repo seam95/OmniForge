@@ -296,7 +296,9 @@ final class AppCompositionRoot {
 
     private func wireClipboardHotkey() {
         guard let hotkeyManager = appState.clipboardHotkey else { return }
-        hotkeyManager.startListening { [weak self] in
+        let shouldRegister = appState.isClipboardFeatureEnabled
+            && FeatureRuntime.shared.isAvailable(.clipboardHistory)
+        hotkeyManager.startListening(shouldRegister: shouldRegister) { [weak self] in
             guard let self else { return }
             guard self.appState.isClipboardFeatureEnabled,
                   FeatureRuntime.shared.isAvailable(.clipboardHistory) else { return }

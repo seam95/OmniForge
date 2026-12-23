@@ -576,6 +576,7 @@ struct DeepSeekBalanceSettingsCard: View {
 
     @State private var apiKeyInput = ""
     @State private var saveFailed = false
+    @State private var hasStoredKey = false
     @State private var thresholdText = ""
     @State private var thresholdError = false
     @FocusState private var thresholdFocused: Bool
@@ -589,7 +590,11 @@ struct DeepSeekBalanceSettingsCard: View {
             refreshRow
         }
         .onAppear {
+            hasStoredKey = DeepSeekKeychainAPIKeyStore().hasAPIKey()
             thresholdText = Self.formatThreshold(preferences.configuration.deepSeekBalanceSettings.lowBalanceThreshold)
+        }
+        .onDisappear {
+            commitThreshold()
         }
     }
 
@@ -600,7 +605,7 @@ struct DeepSeekBalanceSettingsCard: View {
             title: strings.tokenSettingsApiKeyTitle,
             placeholder: strings.deepSeekSettingsApiKeyPlaceholder,
             text: $apiKeyInput,
-            hasStoredValue: manager.apiKeyConfigured,
+            hasStoredValue: manager.apiKeyConfigured || hasStoredKey,
             caption: strings.deepSeekSettingsApiKeyCaption,
             canSave: !DeepSeekSettingsValidation.sanitizedAPIKey(apiKeyInput).isEmpty,
             feedback: saveFailed ? .error(strings.deepSeekSettingsApiKeyInvalid) : .none,
@@ -685,6 +690,7 @@ struct DeepSeekBalanceSettingsCard: View {
             try manager.saveAPIKey(DeepSeekSettingsValidation.sanitizedAPIKey(apiKeyInput))
             apiKeyInput = ""
             saveFailed = false
+            hasStoredKey = true
             onCredentialsChanged()
         } catch {
             saveFailed = true
@@ -695,6 +701,7 @@ struct DeepSeekBalanceSettingsCard: View {
         try? manager.deleteAPIKey()
         apiKeyInput = ""
         saveFailed = false
+        hasStoredKey = false
         onCredentialsChanged()
     }
 

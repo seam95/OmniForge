@@ -300,8 +300,8 @@ final class ShelfService: ObservableObject {
     /// Persist a recorder change and re-register when the shortcut is enabled.
     func handleRecorderChange(_ shortcut: KeyboardShortcuts.Shortcut?) {
         guard let definition = HotkeyDefinition(shortcut: shortcut) else {
-            // Invalid / cleared recording — restore the last persisted binding in the recorder UI.
-            KeyboardShortcuts.setShortcut(hotkey.keyboardShortcut, for: .shelfHotkey)
+            // Invalid / cleared recording — restore only if hotkey listening is active.
+            syncHotkey()
             return
         }
         userDefaults.set(definition.keyCode, forKey: UserDefaultsKeys.shelfHotkeyKeyCode)

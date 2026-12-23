@@ -117,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MainMenuSettingsTarget
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        settingsWindowManager?.flushPendingEdits()
         guard let root = compositionRoot else { return }
         // 不重复清理已由 shutdown 处理的资源；只停剪贴板等无关 keep-awake 的监听。
         root.appState.clipboardHistory?.stopMonitoring()
