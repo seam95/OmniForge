@@ -164,6 +164,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     /// 失焦关闭时间戳：按钮点击的 mouseDown 先触发 resignKey 关闭面板，
     /// mouseUp 的 action 若紧随其后应视为「关闭意图」而非「重开」。
     private var panelDismissedByFocusLossAt: Date?
+    /// 面板打开后异步激活 Token 刷新需求，避免阻塞首显测高与上屏绘制。
+    private var tokenUsageDemandTask: Task<Void, Never>?
 
     static func menuBarIcon() -> NSImage? {
         if let image = NSImage(named: "MenuBarIcon") {
@@ -235,6 +237,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        tokenUsageDemandTask?.cancel()
         if let escapeKeyMonitor {
             NSEvent.removeMonitor(escapeKeyMonitor)
         }
@@ -263,6 +266,13 @@ final class StatusBarController: NSObject, NSWindowDelegate {
 
         setupMonitorMetrics()
         setupKeepAwakeStatusBar()
+        if panel.isVisible {
+            if FeatureRuntime.shared.isAvailable(.tokenUsage) {
+                scheduleTokenUsagePanelDemand()
+            } else {
+                deactivateTokenUsagePanelDemand()
+            }
+        }
     }
 
     private func setupKeepAwakeStatusBar() {
@@ -818,11 +828,37 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         button.isHighlighted = true
         startEscapeKeyMonitor()
+        scheduleTokenUsagePanelDemand()
+    }
+
+    /// 异步激活控制中心面板级 Token 刷新需求：避免阻塞首显测高与窗口上屏，
+    /// 且规避功能可用性变更时 `AppState` 与 `StatusBarController` 重绑顺序竞态。
+    private func scheduleTokenUsagePanelDemand() {
+        tokenUsageDemandTask?.cancel()
+        tokenUsageDemandTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled, let self, self.panel.isVisible else { return }
+            self.activateTokenUsagePanelDemandIfAvailable()
+        }
+    }
+
+    func activateTokenUsagePanelDemandIfAvailable() {
+        guard FeatureRuntime.shared.isAvailable(.tokenUsage) else { return }
+        state.tokenUsageManager?.demandDidAppear()
+        state.deepSeekBalanceManager?.demandDidAppear()
+    }
+
+    func deactivateTokenUsagePanelDemand() {
+        tokenUsageDemandTask?.cancel()
+        tokenUsageDemandTask = nil
+        state.tokenUsageManager?.demandDidDisappear()
+        state.deepSeekBalanceManager?.demandDidDisappear()
     }
 
     /// 关闭面板并清空会话（幂等）：停监听、复位按钮态、释放内容视图。
     func closePanel() {
         guard panel.isVisible || panel.contentViewController != nil else { return }
+        deactivateTokenUsagePanelDemand()
         stopEscapeKeyMonitor()
         statusItem.button?.isHighlighted = false
         panel.makeFirstResponder(nil)

@@ -22,27 +22,17 @@ struct TokenUsagePanelView: View {
     @State private var selectedSection: TokenPanelSection = .balance
     /// 齿轮弹层（限额显示）展示状态。
     @State private var showsLimitsSettings = false
-    /// 凭证已配置但暂无有效限额窗口的 provider（OpenCode / 方舟 Coding Plan）。
-    @State private var credentialConfiguredProviders: Set<TokenUsageProvider> = []
+    /// 凭证已配置但暂无有效限额窗口的 provider（直接读 manager 缓存的 @Published 属性，
+    /// 不在渲染期触 Keychain；打开控制中心面板时已由 StatusBarController 统一触发刷新）。
+    private var credentialConfiguredProviders: Set<TokenUsageProvider> {
+        manager.credentialConfiguredProviders
+    }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlCenterSizing) private var sizingContext
 
     var body: some View {
         content
             .padding(.top, 2)
-            // 凭证状态由 manager 缓存（SPEC §9.2.4）：进入页面/切换分区只读缓存，
-            // 不再在 SwiftUI 生命周期中访问 Keychain。
-            // 启动与后台不读钥匙串：打开面板时才触发首次凭证探测与限额取数。
-            .task {
-                manager.demandDidAppear()
-                balanceManager?.refreshNow()
-                credentialConfiguredProviders = manager.credentialConfiguredProviders
-            }
-            .onChange(of: manager.credentialConfiguredProviders) { _, newValue in
-                credentialConfiguredProviders = newValue
-            }
-            // 面板关闭 → 停止后台定时刷新，避免无用户需求时访问钥匙串。
-            .onDisappear { manager.demandDidDisappear() }
     }
 
     private var summaryCardsBlock: some View {

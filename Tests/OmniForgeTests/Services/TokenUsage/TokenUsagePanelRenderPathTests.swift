@@ -165,6 +165,50 @@ final class TokenUsagePanelRenderPathTests: XCTestCase {
         )
     }
 
+    func test_tokenPanelView_disappearDoesNotCancelPanelDemand() async throws {
+        let scheduler = FakeRepeatingScheduler()
+        let fetcher = StubLimitsFetcher(
+            provider: .claude,
+            results: [.success(.notConfigured(.claude))]
+        )
+        let prefs = TokenUsagePreferences(userDefaults: makeDefaults())
+        let manager = TokenUsageManager(
+            preferences: prefs,
+            fetchers: [.claude: fetcher],
+            scheduler: scheduler
+        )
+        manager.start()
+        manager.demandDidAppear()
+        try await waitUntil { fetcher.callCount == 1 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 580),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.alphaValue = 0
+        window.contentView = NSHostingView(
+            rootView: TokenUsagePanelView(
+                manager: manager,
+                preferences: prefs,
+                balanceManager: nil,
+                strings: .en
+            )
+        )
+        window.orderFrontRegardless()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // 模拟面板仍打开时切离 Token 标签页（卸载视图）
+        window.contentView = NSView()
+        window.orderOut(nil)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        scheduler.fire()
+        try await waitUntil { fetcher.callCount == 2 }
+        XCTAssertEqual(fetcher.callCount, 2, "切离 Token 标签页不得关闭控制中心面板级刷新需求")
+    }
+
     // MARK: - 工具
 
     private func makeManager(store: FakeUsageStore) -> TokenUsageManager {

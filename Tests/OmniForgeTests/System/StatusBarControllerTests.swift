@@ -203,34 +203,206 @@ final class StatusBarControllerTests: XCTestCase {
             "指标已配置时主 item 不得在首批读数到达前收起"
         )
     }
+
+    private func waitUntilAsync(timeout: TimeInterval = 1.0, condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    func test_controlCenterPanelDemand_refreshesTokenAndDeepSeekOnNonTokenPanel_andDeactivatesOnClose() async {
+        let wasTokenAvailable = FeatureRuntime.shared.isAvailable(.tokenUsage)
+        let wasMonitorAvailable = FeatureRuntime.shared.isAvailable(.systemMonitor)
+        let previousPanel = UserDefaults.standard.object(forKey: UserDefaultsKeys.lastControlCenterPanel)
+        FeatureRuntime.shared.setAvailable(.tokenUsage, true)
+        FeatureRuntime.shared.setAvailable(.systemMonitor, true)
+        UserDefaults.standard.set(MenuPanel.systemMonitor.rawValue, forKey: UserDefaultsKeys.lastControlCenterPanel)
+        defer {
+            FeatureRuntime.shared.setAvailable(.tokenUsage, wasTokenAvailable)
+            FeatureRuntime.shared.setAvailable(.systemMonitor, wasMonitorAvailable)
+            if let previousPanel {
+                UserDefaults.standard.set(previousPanel, forKey: UserDefaultsKeys.lastControlCenterPanel)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.lastControlCenterPanel)
+            }
+        }
+
+        let suite = "StatusBarControllerTests.tokenDemand.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tokenPreferences = TokenUsagePreferences(userDefaults: defaults)
+        let limitsFetcher = StubLimitsFetcher(
+            provider: .claude,
+            results: [.success(.notConfigured(.claude))]
+        )
+        let tokenScheduler = FakeRepeatingScheduler()
+        let tokenManager = TokenUsageManager(
+            preferences: tokenPreferences,
+            fetchers: [.claude: limitsFetcher],
+            scheduler: tokenScheduler,
+            credentialStateReader: { [] }
+        )
+
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let deepSeekKeyStore = FakeDeepSeekKeyStore()
+        deepSeekKeyStore.storedKey = "sk-test"
+        let deepSeekFetcher = FakeDeepSeekBalanceFetcher()
+        deepSeekFetcher.results = [.success([
+            "is_available": true,
+            "balance_infos": [
+                ["currency": "CNY", "total_balance": "10.00", "granted_balance": "0.00", "topped_up_balance": "10.00"],
+            ],
+        ])]
+        let deepSeekScheduler = FakeRepeatingScheduler()
+        let deepSeekManager = DeepSeekBalanceManager(
+            preferences: tokenPreferences,
+            keyStore: deepSeekKeyStore,
+            fetcher: deepSeekFetcher,
+            scheduler: deepSeekScheduler,
+            notificationClient: FakeTokenUsageNotificationClient(),
+            authorizationProvider: { false },
+            now: { current }
+        )
+
+        tokenManager.start()
+        deepSeekManager.start()
+        defer {
+            tokenManager.stop()
+            deepSeekManager.stop()
+        }
+
+        let state = makeStatusBarState(
+            tokenUsageManager: tokenManager,
+            tokenUsagePreferences: tokenPreferences,
+            deepSeekBalanceManager: deepSeekManager
+        )
+        let controller = StatusBarController(
+            state: state,
+            clipboardWindowController: ClipboardWindowController(state: state)
+        )
+
+        // 首显测高期间不应触发 Token/DeepSeek 取数。
+        _ = controller.installPanelContentIfNeeded()
+        await Task.yield()
+        XCTAssertEqual(limitsFetcher.callCount, 0)
+        XCTAssertEqual(deepSeekFetcher.callCount, 0)
+
+        // 即使停留在系统监控页，打开面板时也应激活两者需求并立即刷新。
+        controller.activateTokenUsagePanelDemandIfAvailable()
+        await waitUntilAsync { limitsFetcher.callCount == 1 && deepSeekFetcher.callCount == 1 }
+        XCTAssertEqual(limitsFetcher.callCount, 1)
+        XCTAssertEqual(deepSeekFetcher.callCount, 1)
+
+        // 面板打开期间定时器正常触发刷新。
+        current = current.addingTimeInterval(300)
+        tokenScheduler.fire()
+        deepSeekScheduler.fire()
+        await waitUntilAsync { limitsFetcher.callCount == 2 && deepSeekFetcher.callCount == 2 }
+        XCTAssertEqual(limitsFetcher.callCount, 2)
+        XCTAssertEqual(deepSeekFetcher.callCount, 2)
+
+        // 关闭面板后需求释放，后续定时器触发不再请求。
+        controller.closePanel()
+        current = current.addingTimeInterval(300)
+        tokenScheduler.fire()
+        deepSeekScheduler.fire()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(limitsFetcher.callCount, 2)
+        XCTAssertEqual(deepSeekFetcher.callCount, 2)
+    }
+
+    func test_controlCenterPanelDemand_skippedWhenTokenFeatureUnavailable() async {
+        let wasTokenAvailable = FeatureRuntime.shared.isAvailable(.tokenUsage)
+        FeatureRuntime.shared.setAvailable(.tokenUsage, false)
+        defer { FeatureRuntime.shared.setAvailable(.tokenUsage, wasTokenAvailable) }
+
+        let suite = "StatusBarControllerTests.tokenUnavailable.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tokenPreferences = TokenUsagePreferences(userDefaults: defaults)
+        let limitsFetcher = StubLimitsFetcher(
+            provider: .claude,
+            results: [.success(.notConfigured(.claude))]
+        )
+        let tokenManager = TokenUsageManager(
+            preferences: tokenPreferences,
+            fetchers: [.claude: limitsFetcher],
+            scheduler: FakeRepeatingScheduler(),
+            credentialStateReader: { [] }
+        )
+
+        let deepSeekKeyStore = FakeDeepSeekKeyStore()
+        deepSeekKeyStore.storedKey = "sk-test"
+        let deepSeekFetcher = FakeDeepSeekBalanceFetcher()
+        deepSeekFetcher.results = [.success(["is_available": true, "balance_infos": []])]
+        let deepSeekManager = DeepSeekBalanceManager(
+            preferences: tokenPreferences,
+            keyStore: deepSeekKeyStore,
+            fetcher: deepSeekFetcher,
+            scheduler: FakeRepeatingScheduler(),
+            notificationClient: FakeTokenUsageNotificationClient(),
+            authorizationProvider: { false }
+        )
+
+        tokenManager.start()
+        deepSeekManager.start()
+        defer {
+            tokenManager.stop()
+            deepSeekManager.stop()
+        }
+
+        let state = makeStatusBarState(
+            tokenUsageManager: tokenManager,
+            tokenUsagePreferences: tokenPreferences,
+            deepSeekBalanceManager: deepSeekManager
+        )
+        let controller = StatusBarController(
+            state: state,
+            clipboardWindowController: ClipboardWindowController(state: state)
+        )
+
+        controller.activateTokenUsagePanelDemandIfAvailable()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(limitsFetcher.callCount, 0)
+        XCTAssertEqual(deepSeekFetcher.callCount, 0)
+    }
 }
 
 @MainActor
-private func makeStatusBarState() -> AppState {
+private func makeStatusBarState(
+    tokenUsageManager: TokenUsageManager? = nil,
+    tokenUsagePreferences: TokenUsagePreferences? = nil,
+    deepSeekBalanceManager: DeepSeekBalanceManager? = nil
+) -> AppState {
     let defaults = UserDefaults(suiteName: "StatusBarControllerTests")!
     defaults.removePersistentDomain(forName: "StatusBarControllerTests")
     return AppState(
-        inputMethods: InputMethodManager(
-            tis: FakeTISClient(inputSources: [], currentID: "a"),
-            scheduler: ImmediateScheduler(),
-            notifications: FakeNotificationCenterClient()
-        ),
-        lockState: LockStateManager(userDefaults: defaults),
         l10n: L10n(userDefaults: defaults),
         appearance: AppearanceSettings(userDefaults: defaults),
         launchAtLogin: LaunchAtLoginManager(
             client: FakeLaunchAtLoginClient(),
             userDefaults: defaults
         ),
+        inputMethods: InputMethodManager(
+            tis: FakeTISClient(inputSources: [], currentID: "a"),
+            scheduler: ImmediateScheduler(),
+            notifications: FakeNotificationCenterClient()
+        ),
+        lockState: LockStateManager(userDefaults: defaults),
         clipboardHistory: ClipboardHistoryManager(
             store: StatusBarClipboardStore(),
             userDefaults: defaults
         ),
         clipboardHotkey: ClipboardHotkeyManager(userDefaults: defaults),
         quickPhrases: QuickPhraseManager(store: StatusBarQuickPhraseStore()),
-
-            monitor: makeFakeMonitor(),
-            monitorPreferences: MonitorPreferences(userDefaults: defaults),
+        monitor: makeFakeMonitor(),
+        monitorPreferences: MonitorPreferences(userDefaults: defaults),
+        tokenUsageManager: tokenUsageManager,
+        tokenUsagePreferences: tokenUsagePreferences,
+        deepSeekBalanceManager: deepSeekBalanceManager,
         userDefaults: defaults
     )
 }

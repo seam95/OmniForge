@@ -77,6 +77,9 @@ final class AppState: ObservableObject {
         quickPhrases: QuickPhraseManager?,
         monitor: SystemMonitorManager?,
         monitorPreferences: MonitorPreferences?,
+        tokenUsageManager: TokenUsageManager? = nil,
+        tokenUsagePreferences: TokenUsagePreferences? = nil,
+        deepSeekBalanceManager: DeepSeekBalanceManager? = nil,
         userDefaults: UserDefaults = .standard,
         startClipboardMonitoring: (() -> Void)? = nil,
         stopClipboardMonitoring: (() -> Void)? = nil,
@@ -92,6 +95,9 @@ final class AppState: ObservableObject {
         self.quickPhrases = quickPhrases
         self.monitor = monitor
         self.monitorPreferences = monitorPreferences
+        self.tokenUsageManager = tokenUsageManager
+        self.tokenUsagePreferences = tokenUsagePreferences
+        self.deepSeekBalanceManager = deepSeekBalanceManager
         self.userDefaults = userDefaults
         self.bindToRuntime = bindToRuntime
         self.startClipboardMonitoring = startClipboardMonitoring

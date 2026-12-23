@@ -337,6 +337,179 @@ final class DeepSeekBalanceManagerTests: XCTestCase {
         XCTAssertEqual(harness.fetcher.lastURL, DeepSeekBalanceManager.endpoint)
     }
 
+    // MARK: - 需求门控与新鲜缓存
+
+    func test_demandDidAppear_fetchesAndRespectsFreshTTL() async throws {
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = makeHarness(
+            fetcher: fetcher(responding: balanceResponse(cny: "18.22")),
+            now: { current }
+        )
+        harness.manager.start()
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1)
+        XCTAssertEqual(harness.keyStore.readCount, 1)
+
+        current = current.addingTimeInterval(119)
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1, "2 分钟新鲜缓存内不重复请求")
+        XCTAssertEqual(harness.keyStore.readCount, 1, "命中新鲜缓存时不读钥匙串")
+
+        current = current.addingTimeInterval(1)
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "达到 120s 过期后重新拉取")
+        XCTAssertEqual(harness.keyStore.readCount, 2)
+    }
+
+    func test_demandDidAppear_doesNotCacheFailureOrStaleSnapshot() async throws {
+        // 场景一：首拉失败（纯错误快照）
+        let firstFailFetcher = FakeDeepSeekBalanceFetcher()
+        firstFailFetcher.results = [
+            .failure(LimitError.network("offline")),
+            .success(balanceResponse(cny: "12.00")),
+        ]
+        let firstFailHarness = makeHarness(fetcher: firstFailFetcher)
+        firstFailHarness.manager.start()
+        firstFailHarness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(firstFailHarness.fetcher.callCount, 1)
+        XCTAssertEqual(firstFailHarness.manager.snapshot?.issue, .network("offline"))
+
+        firstFailHarness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(firstFailFetcher.callCount, 2, "纯错误快照不命中新鲜缓存")
+        XCTAssertNil(firstFailHarness.manager.snapshot?.issue)
+
+        // 场景二：已有旧值后失败（stale 快照）
+        let staleFetcher = FakeDeepSeekBalanceFetcher()
+        staleFetcher.results = [
+            .success(balanceResponse(cny: "18.22")),
+            .failure(LimitError.network("timeout")),
+            .success(balanceResponse(cny: "19.00")),
+        ]
+        let staleHarness = makeHarness(fetcher: staleFetcher)
+        staleHarness.manager.start()
+        staleHarness.manager.demandDidAppear()
+        await drain()
+        staleHarness.manager.refreshNow(force: true)
+        await drain()
+        XCTAssertEqual(staleHarness.manager.snapshot?.stale, true)
+
+        staleHarness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(staleFetcher.callCount, 3, "stale 快照不命中新鲜缓存")
+        XCTAssertEqual(staleHarness.manager.snapshot?.stale, false)
+    }
+
+    func test_refreshNow_bypassesFreshTTL() async throws {
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = makeHarness(
+            fetcher: fetcher(responding: balanceResponse(cny: "18.22")),
+            now: { current }
+        )
+        harness.manager.start()
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1)
+
+        current = current.addingTimeInterval(30)
+        harness.manager.refreshNow(force: true)
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "refreshNow(force: true) 穿透新鲜缓存")
+
+        current = current.addingTimeInterval(10)
+        harness.manager.refreshNow()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 3, "默认 refreshNow() 同样穿透新鲜缓存")
+    }
+
+    func test_saveAPIKey_bypassesFreshTTLAndDoesNotArmBackgroundTimer() async throws {
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = makeHarness(
+            fetcher: fetcher(responding: balanceResponse(cny: "18.22")),
+            now: { current }
+        )
+        harness.manager.start()
+        try harness.manager.saveAPIKey("sk-initial")
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1)
+
+        current = current.addingTimeInterval(30)
+        try harness.manager.saveAPIKey("sk-new")
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "保存密钥穿透 2 分钟新鲜缓存")
+
+        current = current.addingTimeInterval(300)
+        harness.scheduler.fire()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "未打开面板时保存密钥不启动后台定时刷新")
+        XCTAssertEqual(harness.keyStore.readCount, 2)
+    }
+
+    func test_demandDidDisappear_pausesScheduledRefreshAndAppearResumes() async throws {
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let harness = makeHarness(
+            fetcher: fetcher(responding: balanceResponse(cny: "18.22")),
+            now: { current }
+        )
+        harness.manager.start()
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1)
+        XCTAssertEqual(harness.keyStore.readCount, 1)
+
+        current = current.addingTimeInterval(300)
+        harness.scheduler.fire()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "面板打开期间定时器正常拉取")
+        XCTAssertEqual(harness.keyStore.readCount, 2)
+
+        harness.manager.demandDidDisappear()
+        current = current.addingTimeInterval(300)
+        harness.scheduler.fire()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "面板关闭后暂停后台定时拉取")
+        XCTAssertEqual(harness.keyStore.readCount, 2, "面板关闭后不再读取钥匙串")
+
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 3, "重新打开面板且缓存已过期时恢复拉取")
+        XCTAssertEqual(harness.keyStore.readCount, 3)
+    }
+
+    func test_demandDidAppear_ignoredWhenInactive() async throws {
+        let harness = makeHarness(fetcher: fetcher(responding: balanceResponse(cny: "18.22")))
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 0, "未 start 时忽略")
+
+        harness.manager.start()
+        harness.manager.stop()
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 0, "stop 后忽略")
+    }
+
+    func test_freshCache_clockRollback_refetches() async throws {
+        var current = Date(timeIntervalSince1970: 1_800_000_100)
+        let harness = makeHarness(
+            fetcher: fetcher(responding: balanceResponse(cny: "18.22")),
+            now: { current }
+        )
+        harness.manager.start()
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 1)
+
+        current = current.addingTimeInterval(-30)
+        harness.manager.demandDidAppear()
+        await drain()
+        XCTAssertEqual(harness.fetcher.callCount, 2, "时钟回拨时不命中新鲜缓存")
+    }
+
     // MARK: - 工具
 
     private func makeHarness(
@@ -344,7 +517,8 @@ final class DeepSeekBalanceManagerTests: XCTestCase {
         fetcher: FakeDeepSeekBalanceFetcher = FakeDeepSeekBalanceFetcher(),
         alertEnabled: Bool = true,
         threshold: Double = 1.0,
-        authorized: Bool = true
+        authorized: Bool = true,
+        now: (() -> Date)? = nil
     ) -> Harness {
         let suite = "DeepSeekBalanceManagerTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -371,7 +545,7 @@ final class DeepSeekBalanceManagerTests: XCTestCase {
             scheduler: scheduler,
             notificationClient: notification,
             authorizationProvider: { authorization.allowed },
-            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+            now: now ?? { Date(timeIntervalSince1970: 1_800_000_000) }
         )
         return Harness(
             manager: manager,

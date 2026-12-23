@@ -24,6 +24,8 @@ enum DeepSeekBalanceError: Error, Equatable {
 @MainActor
 final class DeepSeekBalanceManager: ObservableObject {
     static let endpoint = URL(string: "https://api.deepseek.com/user/balance")!
+    /// 新鲜缓存时长（与常规限额缓存 TTL 对齐：2 分钟）。
+    static let freshTTL: TimeInterval = LimitsCachePolicy.defaultTTL
 
     @Published private(set) var snapshot: DeepSeekBalanceSnapshot?
     @Published private(set) var apiKeyConfigured = false
@@ -45,8 +47,8 @@ final class DeepSeekBalanceManager: ObservableObject {
     private var scheduledMinutes = -1
     private var isActive = false
     private var isFetching = false
-    /// 用户需求门控：面板打开（或保存密钥/手动刷新）后才读取钥匙串；
-    /// 启动与面板关闭期间不读取，避免后台触发钥匙串授权弹窗。
+    /// 用户需求门控：控制中心面板打开后才允许后台定时刷新读取钥匙串；
+    /// 启动、保存密钥及面板关闭期间保持 false，避免后台触发钥匙串授权弹窗。
     private var hasDemand = false
     /// 低余额上报标志：跨阈值单次；恢复、save/delete 密钥或告警设置变化后复位。
     /// 内存维护不持久化——重启后若仍低于阈值会补发一次（见 SPEC 边界）。
@@ -77,7 +79,7 @@ final class DeepSeekBalanceManager: ObservableObject {
     // MARK: - 生命周期
 
     /// 启动：只注册偏好观察与定时器，**不读取钥匙串**。
-    /// 首次取数由用户打开 Token 面板（`refreshNow()`）或保存密钥触发。
+    /// 首次取数由控制中心面板打开（`demandDidAppear()`）或保存密钥触发。
     func start() {
         guard !isActive else { return }
         isActive = true
@@ -96,23 +98,36 @@ final class DeepSeekBalanceManager: ObservableObject {
         lowBalanceReported = false
     }
 
-    /// 手动刷新入口（面板/设置调用；单飞合并并发刷新）。
-    func refreshNow() {
+    /// 手动刷新入口（底栏「刷新」/设置调用；默认穿透 2 分钟新鲜缓存，单飞合并并发刷新）。
+    /// 不改变 `hasDemand`——后台定时刷新严格由控制中心面板开合门控。
+    func refreshNow(force: Bool = true) {
+        guard isActive else { return }
+        refresh(force: force)
+    }
+
+    /// 用户打开控制中心面板：此时允许后台定时刷新读取钥匙串，并按 2 分钟新鲜缓存决定是否拉取。
+    func demandDidAppear() {
+        guard isActive else { return }
         hasDemand = true
-        refresh()
+        refresh(force: false)
+    }
+
+    /// 用户关闭控制中心面板：后台定时刷新不再读取钥匙串。
+    func demandDidDisappear() {
+        hasDemand = false
     }
 
     // MARK: - 设置入口
 
-    /// 保存 API Key：写钥匙串 + 复位告警标志 + 立即刷新（空串拒绝）。
+    /// 保存 API Key：写钥匙串 + 复位告警标志 + 立即穿透缓存拉取验证（空串拒绝）。
+    /// 不开启 `hasDemand`——面板未打开时不启动后台定时读取钥匙串。
     func saveAPIKey(_ apiKey: String) throws {
         let sanitized = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sanitized.isEmpty else { throw DeepSeekBalanceError.emptyAPIKey }
         try keyStore.writeAPIKey(sanitized)
         lowBalanceReported = false
         apiKeyConfigured = true
-        hasDemand = true
-        refresh()
+        refresh(force: true)
     }
 
     /// 删除 API Key（幂等）：清空快照与标志，卡隐藏。
@@ -125,7 +140,19 @@ final class DeepSeekBalanceManager: ObservableObject {
 
     // MARK: - 拉取
 
-    private func refresh() {
+    /// 当前快照是否在 2 分钟新鲜缓存窗口内（纯错误/stale/时钟回拨均视为过期）。
+    private var hasFreshSnapshot: Bool {
+        guard apiKeyConfigured,
+              let snapshot,
+              snapshot.configured,
+              snapshot.issue == nil,
+              !snapshot.stale else { return false }
+        let age = now().timeIntervalSince(snapshot.capturedAt)
+        return age >= 0 && age < Self.freshTTL
+    }
+
+    private func refresh(force: Bool) {
+        if !force, hasFreshSnapshot { return }
         guard !isFetching else { return }
         isFetching = true
         Task { [weak self] in
@@ -286,7 +313,7 @@ final class DeepSeekBalanceManager: ObservableObject {
         timer = scheduler.schedule(every: TimeInterval(minutes * 60)) { [weak self] in
             // 面板未打开（无用户需求）时不读取钥匙串，避免后台弹授权窗。
             guard let self, self.hasDemand else { return }
-            self.refresh()
+            self.refresh(force: false)
         }
     }
 }

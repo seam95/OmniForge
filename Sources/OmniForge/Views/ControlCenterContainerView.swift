@@ -368,7 +368,7 @@ struct ControlCenterContainerView: View {
                 if displayedPanel == .tokenUsage {
                     FooterButton(label: state.l10n.s.tokenRefresh, systemImage: "arrow.clockwise", tint: tint) {
                         state.tokenUsageManager?.refreshNow(force: true)
-                        state.deepSeekBalanceManager?.refreshNow()
+                        state.deepSeekBalanceManager?.refreshNow(force: true)
                     }
                 } else {
                     FooterButton(

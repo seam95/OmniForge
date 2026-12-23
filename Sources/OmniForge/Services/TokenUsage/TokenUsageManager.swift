@@ -62,7 +62,7 @@ final class TokenUsageManager: ObservableObject {
         resetMonitor?.addCelebrateObserver(observer)
     }
     private var refreshTimer: AnyCancellable?
-    /// 用户需求门控：面板打开（或手动刷新）后才允许后台定时刷新访问钥匙串。
+    /// 用户需求门控：控制中心面板打开（或手动刷新）后才允许后台定时刷新访问钥匙串。
     /// 启动与面板关闭期间保持 false，保证后台不触发钥匙串授权弹窗。
     private var hasDemand = false
     /// 单飞合并：并发未命中共享同一次上游拉取，避免打爆 Claude OAuth 端点。
@@ -142,9 +142,9 @@ final class TokenUsageManager: ObservableObject {
 
     /// 启用：开始用量采集（由 FeatureRuntime binding 驱动）。
     ///
-    /// 启动**不读取钥匙串**：Token 面板未打开前不刷新限额、不读凭证。这样每次启动
+    /// 启动**不读取钥匙串**：控制中心面板未打开前不刷新限额、不读凭证。这样每次启动
     /// 不会触发系统钥匙串授权弹窗（密钥只在真正取数时读取）。首次读取由
-    /// `demandDidAppear()`（用户打开面板）或 `refreshNow()`（手动刷新）触发。
+    /// `demandDidAppear()`（用户打开控制中心面板）或 `refreshNow()`（手动刷新）触发。
     func start() {
         guard !isActive else { return }
         isActive = true
@@ -183,7 +183,7 @@ final class TokenUsageManager: ObservableObject {
         refreshLimits(force: force)
     }
 
-    /// 用户打开 Token 面板：此时才允许访问钥匙串并刷新限额。
+    /// 用户打开控制中心面板：此时才允许访问钥匙串并刷新限额。
     /// 面板关闭后调用 `demandDidDisappear()`，后台定时器不再读取钥匙串。
     func demandDidAppear() {
         guard isActive else { return }
@@ -192,7 +192,7 @@ final class TokenUsageManager: ObservableObject {
         refreshLimits(force: false)
     }
 
-    /// 用户离开 Token 面板：后台定时刷新不再读取钥匙串（面板打开期间才读）。
+    /// 用户关闭控制中心面板：后台定时刷新不再读取钥匙串（控制中心面板打开期间才读）。
     func demandDidDisappear() {
         hasDemand = false
     }
@@ -418,7 +418,7 @@ final class TokenUsageManager: ObservableObject {
         guard isActive else { return }
         let interval = TimeInterval(preferences.configuration.limitRefreshMinutes * 60)
         refreshTimer = scheduler.schedule(every: interval) { [weak self] in
-            // 面板未打开（无用户需求）时不读取钥匙串，避免后台弹授权窗。
+            // 控制中心面板未打开（无用户需求）时不读取钥匙串，避免后台弹授权窗。
             guard let self, self.hasDemand else { return }
             self.refreshLimits(force: false)
         }
