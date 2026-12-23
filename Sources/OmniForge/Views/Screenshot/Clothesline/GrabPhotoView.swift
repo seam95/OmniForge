@@ -43,6 +43,7 @@ struct GrabArea: NSViewRepresentable {
         view.onTrash = { [weak manager] in manager?.trash(id) }
         view.onDiscard = { [weak manager] in manager?.discard(id) }
         view.onPressChange = { [weak manager] pressed in manager?.pressedID = pressed ? id : nil }
+        view.onContextMenuChange = { [weak manager] open in manager?.isContextMenuOpen = open }
         view.menuProvider = {
             // 有注入用注入菜单；无注入给空菜单（Task 12 装配时注入带 l10n 的真身）。
             menuProvider?(item) ?? GrabPhotoView.defaultMenu()
@@ -68,6 +69,7 @@ final class GrabPhotoView: NSView, NSDraggingSource {
     var onTrash: () -> Void = {}
     var onDiscard: () -> Void = {}
     var onPressChange: (Bool) -> Void = { _ in }
+    var onContextMenuChange: (Bool) -> Void = { _ in }
     var menuProvider: () -> NSMenu = { NSMenu() }
 
     private var downPoint: NSPoint?
@@ -156,6 +158,8 @@ final class GrabPhotoView: NSView, NSDraggingSource {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        onContextMenuChange(true)
+        defer { onContextMenuChange(false) }
         NSMenu.popUpContextMenu(menuProvider(), with: event, for: self)
     }
 

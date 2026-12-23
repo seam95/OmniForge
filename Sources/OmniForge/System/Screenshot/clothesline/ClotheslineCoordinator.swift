@@ -18,7 +18,9 @@ protocol CaptureFlightAnimating: AnyObject {
 @MainActor
 final class ClotheslineCoordinator: NSObject, ObservableObject {
     // 节奏常量被 nonisolated 判定内核读取，自身也须 nonisolated（纯数值，无状态）。
-    nonisolated static let revealDelay: TimeInterval = 0.25
+    nonisolated static let revealDelay: TimeInterval = 0.14
+    nonisolated static let fullScreenRevealDelay: TimeInterval = 0.35
+    nonisolated static let menuBarSuppressionReleaseDistance: CGFloat = 48
     nonisolated static let retractDelay: TimeInterval = 0.5
     static let peekSeconds: TimeInterval = 1.0
 
@@ -36,8 +38,11 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     private var panel: ClotheslinePanel?
     private var cancellables = Set<AnyCancellable>()
     private var mouseMonitors: [Any] = []
+    private var revealedMoveMonitors: [Any] = []
     private var mouseTimer: Timer?
     private var keyObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var signalSources: [DispatchSourceSignal] = []
     private var isStarted = false
     private var isPresent = false
@@ -45,11 +50,16 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     private var peekUntil = Date.distantPast
     private var hotZoneSince: Date?
     private var menuBarSuppressed = false
+    private var menuBarSuppressedAt: NSPoint?
     private var awaySince: Date?
-    private var wanted = false
-    private var keepOpen = false
+    private(set) var wanted = false
+    private(set) var keepOpen = false
     private var lastLiveCount = 0
     private var pendingScreen: NSScreen?
+    private var fullScreenCache: (timestamp: Date, values: [ObjectIdentifier: Bool]) = (.distantPast, [:])
+
+    /// 鼠标轮询定时器是否正在运行（测试用）。
+    var isMouseTrackingForTesting: Bool { mouseTimer != nil }
 
     init(userDefaults: UserDefaults = .standard,
          manager: ClotheslineManager,
@@ -95,6 +105,7 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
             .store(in: &cancellables)
         installMouseMonitors()
         installKeyObserver()          // 其他窗口（含控制中心）成为 key → 收绳
+        installSpaceAndScreenObservers()
         installSignalRestore()        // SIGTERM/SIGINT/SIGHUP 兜底还原 Inbox
         syncWithPreferences()
         // 首次启用后 1.2s 一次性询问 Inbox 接管；改系统设置永远是用户的决定。
@@ -121,30 +132,43 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
         panel = nil
         cancellables.removeAll()
         wanted = false
+        keepOpen = false
         isPresent = false
         isStarted = false   // 复位幂等守卫，允许 teardown 后重新 start
         manager.revealed = false
+        manager.isOverflowListPresented = false
+        manager.isContextMenuOpen = false
+        menuBarSuppressed = false
+        menuBarSuppressedAt = nil
+        invalidateFullScreenCache()
         // MarkupEditingService 是单例，装配时 onSaved 闭包强持 ClotheslineManager；
         // 不清理会跨装配存活到下次覆盖。恢复默认空闭包，让 manager 随协调器一同释放。
         MarkupEditingService.shared.onSaved = { _ in }
         MarkupEditingService.shared.onCopied = { _ in }
     }
 
-    /// 总开关 / 保存目录 / Inbox 变化后的统一重挂点。
-    func syncWithPreferences() {
-        let enabled = userDefaults.object(forKey: UserDefaultsKeys.screenshotClotheslineEnabled) == nil
+    private var isClotheslineEnabled: Bool {
+        userDefaults.object(forKey: UserDefaultsKeys.screenshotClotheslineEnabled) == nil
             ? true   // 默认开（拍板 1a）
             : userDefaults.bool(forKey: UserDefaultsKeys.screenshotClotheslineEnabled)
-        guard enabled else {
+    }
+
+    /// 总开关 / 保存目录 / Inbox 变化后的统一重挂点。
+    func syncWithPreferences() {
+        guard isClotheslineEnabled else {
             if inbox.isEnabled { inbox.restore() }
             watcher.stop()
             safetyWatcher.stop()
             wanted = false
+            keepOpen = false
             refresh()
             return
         }
         startWatchers()
         if inbox.isEnabled { reapplyInboxIfNeeded() }
+        if manager.liveCount > 0 || keepOpen {
+            wanted = true
+        }
         refresh()
     }
 
@@ -280,10 +304,42 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
                       width: screen.frame.width, height: h)
     }
 
+    nonisolated static func rectContainsPointInclusive(_ rect: NSRect, _ point: NSPoint) -> Bool {
+        point.x >= rect.minX && point.x <= rect.maxX
+            && point.y >= rect.minY && point.y <= rect.maxY
+    }
+
+    nonisolated static func screenContaining(_ point: NSPoint, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
+        screens.first { NSMouseInRect(point, $0.frame, false) }
+            ?? screens.first { rectContainsPointInclusive($0.frame, point) }
+    }
+
+    nonisolated static func isPointInMenuBar(_ point: NSPoint, on screen: NSScreen) -> Bool {
+        rectContainsPointInclusive(menuBarBand(of: screen), point)
+    }
+
     nonisolated static func shouldRevealFromMenuBar(inMenuBar: Bool, suppressed: Bool,
-                                                    hotZoneSince: Date?, now: Date) -> Bool {
+                                                    hotZoneSince: Date?, now: Date,
+                                                    inFullScreen: Bool = false) -> Bool {
         guard inMenuBar, !suppressed, let since = hotZoneSince else { return false }
-        return now.timeIntervalSince(since) >= revealDelay
+        let delay = inFullScreen ? fullScreenRevealDelay : revealDelay
+        return now.timeIntervalSince(since) >= delay
+    }
+
+    nonisolated static func shouldReleaseMenuBarSuppression(inMenuBar: Bool, mouse: NSPoint,
+                                                            clickedAt: NSPoint?) -> Bool {
+        guard inMenuBar else { return true }
+        guard let clickedAt else { return false }
+        return abs(mouse.x - clickedAt.x) >= menuBarSuppressionReleaseDistance
+    }
+
+    nonisolated static func shouldHideForKeyWindow(className: String,
+                                                   isChildOfPanel: Bool,
+                                                   isOverflowListPresented: Bool,
+                                                   isContextMenuOpen: Bool) -> Bool {
+        if isChildOfPanel || isContextMenuOpen { return false }
+        if isOverflowListPresented && className.contains("Popover") { return false }
+        return true
     }
 
     nonisolated static func shouldRetract(inside: Bool, busy: Bool, awaySince: Date?, now: Date) -> Bool {
@@ -293,6 +349,7 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     }
 
     func toggleReveal() {
+        guard isClotheslineEnabled else { return }
         if manager.revealed {
             setRevealed(false)
             if manager.liveCount == 0 {
@@ -319,11 +376,15 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     private func itemsChanged() {
         let live = manager.liveCount
         if live > lastLiveCount {
-            panel?.placeOnScreen(pendingScreen)
+            let targetScreen = pendingScreen ?? ClotheslinePanel.screenUnderPointer()
+            panel?.placeOnScreen(targetScreen)
             pendingScreen = nil
             wanted = true
             refresh()
-            reveal(peekFor: Self.peekSeconds)
+            let inFullScreen = targetScreen.map { isFullScreenActive(on: $0) } ?? false
+            if !inFullScreen {
+                reveal(peekFor: Self.peekSeconds)
+            }
         } else if live == 0, !keepOpen {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 700_000_000)
@@ -343,12 +404,29 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
         panelScreen ?? pointerScreen
     }
 
-    /// 面板是否该在场：有内容且该屏不在全屏 Space。
+    private func invalidateFullScreenCache() {
+        fullScreenCache = (.distantPast, [:])
+    }
+
+    private func isFullScreenActive(on screen: NSScreen) -> Bool {
+        let now = Date()
+        let key = ObjectIdentifier(screen)
+        if now.timeIntervalSince(fullScreenCache.timestamp) < 0.5,
+           let cached = fullScreenCache.values[key] {
+            return cached
+        }
+        let active = FullScreenSpaceDetector.isActive(on: screen)
+        if now.timeIntervalSince(fullScreenCache.timestamp) >= 0.5 {
+            fullScreenCache = (now, [key: active])
+        } else {
+            fullScreenCache.values[key] = active
+        }
+        return active
+    }
+
+    /// 面板是否在场：只要有内容或被手动保持打开，即保持面板可用（含全屏 Space）。
     private func refresh() {
-        let checkScreen = Self.fullScreenCheckScreen(panelScreen: panel?.screen,
-                                                     pointerScreen: ClotheslinePanel.screenUnderPointer())
-        let blocked = checkScreen.map(FullScreenSpaceDetector.isActive(on:)) ?? false
-        if wanted, !blocked { present() } else { dismiss() }
+        if wanted { present() } else { dismiss() }
         // 绳子在场才轮询鼠标（含藏起状态——还要等顶边推挤唤出）。
         if wanted { startMouseTracking() } else { stopMouseTracking() }
     }
@@ -382,10 +460,19 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     private func setRevealed(_ on: Bool) {
         guard on != manager.revealed else { return }
         manager.revealed = on
-        if !on {
+        if on {
+            updateMousePassThrough(NSEvent.mouseLocation)
+            installRevealedMoveMonitors()
+        } else {
+            removeRevealedMoveMonitors()
             pinned = false
             peekUntil = .distantPast
             panel?.ignoresMouseEvents = true
+            if manager.liveCount == 0, keepOpen {
+                keepOpen = false
+                wanted = false
+                refresh()
+            }
         }
     }
 
@@ -421,10 +508,29 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
         ].compactMap { $0 })
     }
 
+    private func installRevealedMoveMonitors() {
+        guard revealedMoveMonitors.isEmpty else { return }
+        revealedMoveMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateMousePassThrough(NSEvent.mouseLocation) }
+            }),
+            NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] event in
+                MainActor.assumeIsolated { self?.updateMousePassThrough(NSEvent.mouseLocation) }
+                return event
+            }),
+        ].compactMap { $0 }
+    }
+
+    private func removeRevealedMoveMonitors() {
+        revealedMoveMonitors.forEach { NSEvent.removeMonitor($0) }
+        revealedMoveMonitors.removeAll()
+    }
+
     private func menuBarClicked() {
         let p = NSEvent.mouseLocation
-        guard NSScreen.screens.contains(where: { Self.menuBarBand(of: $0).contains(p) }) else { return }
+        guard NSScreen.screens.contains(where: { Self.isPointInMenuBar(p, on: $0) }) else { return }
         menuBarSuppressed = true
+        menuBarSuppressedAt = p
         hotZoneSince = nil
         if manager.revealed {
             pinned = false
@@ -438,25 +544,28 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     /// 以面板自身所在屏为基准，避免鼠标在别屏时误跳屏。
     private func clampPanelFrame() {
         guard let panel else { return }
-        guard let visible = (panel.screen ?? ClotheslinePanel.screenUnderPointer())?.visibleFrame else { return }
-        let target = NSRect(x: visible.minX, y: visible.maxY - ClotheslineLayout.panelHeight,
-                            width: visible.width, height: ClotheslineLayout.panelHeight)
-        if panel.frame != target { panel.placeOnScreen(panel.screen) }
+        guard let targetScreen = panel.screen ?? ClotheslinePanel.screenUnderPointer() else { return }
+        let target = ClotheslinePanel.panelFrame(for: targetScreen)
+        if panel.frame != target { panel.placeOnScreen(targetScreen) }
     }
 
     private func tick(mouse: NSPoint) {
         let now = Date()
         clampPanelFrame()
-        let screenUnderPointer = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
-        let inMenuBar = screenUnderPointer.map { Self.menuBarBand(of: $0).contains(mouse) } ?? false
-        if !inMenuBar { menuBarSuppressed = false }
+        let screenUnderPointer = Self.screenContaining(mouse)
+        let inMenuBar = screenUnderPointer.map { Self.isPointInMenuBar(mouse, on: $0) } ?? false
+        if Self.shouldReleaseMenuBarSuppression(inMenuBar: inMenuBar, mouse: mouse, clickedAt: menuBarSuppressedAt) {
+            menuBarSuppressed = false
+            menuBarSuppressedAt = nil
+        }
 
         guard manager.revealed else {
-            if let screen = screenUnderPointer, inMenuBar, !menuBarSuppressed,
-               !FullScreenSpaceDetector.isActive(on: screen) {
+            if let screen = screenUnderPointer, inMenuBar, !menuBarSuppressed {
                 hotZoneSince = hotZoneSince ?? now
+                let inFullScreen = isFullScreenActive(on: screen)
                 if Self.shouldRevealFromMenuBar(inMenuBar: true, suppressed: false,
-                                                hotZoneSince: hotZoneSince, now: now) {
+                                                hotZoneSince: hotZoneSince, now: now,
+                                                inFullScreen: inFullScreen) {
                     hotZoneSince = nil
                     if panel?.screen !== screen {
                         panel?.placeOnScreen(screen)
@@ -474,10 +583,15 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
 
         var zone = panel?.frame ?? .zero
         if let screen = panel?.screen { zone.size.height = screen.frame.maxY - zone.minY }
-        let inside = NSMouseInRect(mouse, zone, false)
+        let inside = Self.rectContainsPointInclusive(zone, mouse)
         if inside, pinned { pinned = false }
 
-        let busy = pinned || GrabPhotoView.isDragging || manager.pressedID != nil || now < peekUntil
+        let busy = pinned
+            || GrabPhotoView.isDragging
+            || manager.pressedID != nil
+            || manager.isOverflowListPresented
+            || manager.isContextMenuOpen
+            || now < peekUntil
         if inside || busy {
             awaySince = nil
         } else {
@@ -503,8 +617,49 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     private func installKeyObserver() {
         keyObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let window = notification.object as? NSWindow else {
+                    self.hideForControlCenter()
+                    return
+                }
+                let className = NSStringFromClass(type(of: window))
+                let isChildOfPanel = self.panel.map { window.parent === $0 } ?? false
+                guard Self.shouldHideForKeyWindow(
+                    className: className,
+                    isChildOfPanel: isChildOfPanel,
+                    isOverflowListPresented: self.manager.isOverflowListPresented,
+                    isContextMenuOpen: self.manager.isContextMenuOpen
+                ) else { return }
+                self.hideForControlCenter()
+            }
+        }
+    }
+
+    private func installSpaceAndScreenObservers() {
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hideForControlCenter() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.invalidateFullScreenCache()
+                if self.manager.revealed, !self.pinned,
+                   let screen = self.panel?.screen,
+                   self.isFullScreenActive(on: screen) {
+                    self.setRevealed(false)
+                }
+                self.clampPanelFrame()
+            }
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.invalidateFullScreenCache()
+                self.clampPanelFrame()
+            }
         }
     }
 
@@ -518,7 +673,7 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
         }
         if let from {
             let center = CGPoint(x: from.midX, y: from.midY)
-            pendingScreen = NSScreen.screens.first { NSMouseInRect(center, $0.frame, false) }
+            pendingScreen = Self.screenContaining(center)
         }
         guard let id = manager.hang(url, flying: from != nil) else { return }
         guard let from else { return }
@@ -532,11 +687,12 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
     /// 管线 hang 意图入口（自家截图）：直接挂 + 已知起点。
     func hangFromPipeline(path: String, origin: NSPoint?) {
         let url = URL(fileURLWithPath: path)
+        let targetScreen = origin.flatMap { Self.screenContaining($0) } ?? ClotheslinePanel.screenUnderPointer()
+        pendingScreen = targetScreen
         manager.noteOwnWrite(path)
         guard let id = manager.hang(url, flying: origin != nil) else { return }
         guard let origin, let thumb = manager.items.first(where: { $0.id == id })?.thumb,
-              let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let screen = panel?.screen
+              thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil
         else { manager.land(id); return }
         // 起点矩形：origin 为选区左下角，尺寸按缩略图纵横比近似。
         let pointSize = CGSize(width: thumb.size.width / 4, height: thumb.size.height / 4)
@@ -547,13 +703,18 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
             // 若经 self?.manager.land 的可选链调用，self 已释放时 land 会被静默跳过，
             // item 将永久停留在 flying 状态（卡在半空、无法掉落）。
             // 故闭包直接捕获 manager，保证任何失败路径都执行落地。
-            guard let self, let to = self.cardFrame(for: id) else {
+            guard let self else {
                 manager.land(id)
                 return
             }
-            self.animator.fly(image: cg, from: from, to: to,
-                              tilt: CGFloat(manager.items.first { $0.id == id }?.tilt ?? 0),
-                              on: screen) { [manager] in manager.land(id) }
+            self.fly(id: id, from: from)
+        }
+    }
+
+    private func finishFlight(id: UUID) {
+        manager.land(id)
+        if manager.revealed {
+            peekUntil = max(peekUntil, Date().addingTimeInterval(Self.peekSeconds))
         }
     }
 
@@ -567,8 +728,12 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
             return
         }
         // 完成回调捕获 manager 而非 self：协调者先释放也要保证落地（land 必达）。
-        animator.fly(image: cg, from: from, to: to, tilt: CGFloat(item.tilt), on: screen) { [manager] in
-            manager.land(id)
+        animator.fly(image: cg, from: from, to: to, tilt: CGFloat(item.tilt), on: screen) { [weak self, manager] in
+            if let self {
+                self.finishFlight(id: id)
+            } else {
+                manager.land(id)
+            }
         }
     }
 
@@ -590,6 +755,7 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
         // 否则溢出（+N）时飞行/掉落的落位会算错。
         let visibleCount = ClotheslineLayout.visibleCount(total: manager.items.count, width: width)
         let displayIndex = index - (manager.items.count - visibleCount)
+        guard displayIndex >= 0 else { return nil }
         let x = ClotheslineLayout.photoX(displayIndex: displayIndex, count: visibleCount, width: width)
         let viewTop = ClotheslineLayout.ropeY(x: x, width: width) - ClotheslineLayout.pinAbove
         let size = PeggedPhotoView.cardSize(for: manager.items[index].thumb.size)
@@ -617,10 +783,15 @@ final class ClotheslineCoordinator: NSObject, ObservableObject {
 
     private func removeMonitors() {
         stopMouseTracking()
+        removeRevealedMoveMonitors()
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
         mouseMonitors.removeAll()
         if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         keyObserver = nil
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        spaceObserver = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        screenObserver = nil
     }
 }
 

@@ -26,15 +26,24 @@ final class ClotheslinePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     static func screenUnderPointer() -> NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        ClotheslineCoordinator.screenContaining(NSEvent.mouseLocation) ?? NSScreen.main
+    }
+
+    /// 面板目标位置：顶边对齐菜单栏下沿（自动隐藏菜单栏或全屏滑出菜单栏时不遮挡），
+    /// 水平方向保留左右 Dock 让位。
+    static func panelFrame(for screen: NSScreen) -> NSRect {
+        let visible = screen.visibleFrame
+        let topY = ClotheslineCoordinator.menuBarBand(of: screen).minY
+        return NSRect(x: visible.minX,
+                      y: topY - ClotheslineLayout.panelHeight,
+                      width: visible.width,
+                      height: ClotheslineLayout.panelHeight)
     }
 
     /// 贴某屏顶边占满宽度。
     func placeOnScreen(_ screen: NSScreen?) {
-        guard let visible = (screen ?? Self.screenUnderPointer())?.visibleFrame else { return }
-        let target = NSRect(x: visible.minX, y: visible.maxY - ClotheslineLayout.panelHeight,
-                            width: visible.width, height: ClotheslineLayout.panelHeight)
+        guard let targetScreen = screen ?? Self.screenUnderPointer() else { return }
+        let target = Self.panelFrame(for: targetScreen)
         if frame != target { setFrame(target, display: true) }
     }
 }

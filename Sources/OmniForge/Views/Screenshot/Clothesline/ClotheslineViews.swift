@@ -89,15 +89,14 @@ struct ClotheslineView: View {
                                     + (ClotheslineLayout.panelHeight - ropeY) / 2)
                 }
                 if hiddenCount > 0 {
-                    let badgeX = ClotheslineLayout.photoX(displayIndex: 0, count: visibleCount, width: width)
-                        - ClotheslineLayout.spacing
+                    let badgeX = ClotheslineLayout.overflowBadgeX(visibleCount: visibleCount, width: width)
                     let badgeRopeY = ClotheslineLayout.ropeY(x: badgeX, width: width)
                     OverflowBadge(count: hiddenCount,
                                   items: Array(manager.items.prefix(hiddenCount)),
                                   manager: manager,
                                   menuProvider: menuProvider,
                                   overflowA11yFormat: overflowA11yFormat)
-                        .frame(width: 64,
+                        .frame(width: ClotheslineLayout.overflowBadgeWidth,
                                height: ClotheslineLayout.panelHeight - badgeRopeY, alignment: .top)
                         .position(x: badgeX,
                                   y: badgeRopeY - ClotheslineLayout.pinAbove
@@ -342,7 +341,18 @@ private struct OverflowBadge: View {
                                        value: [ClotheslineControls.badgeID: g.frame(in: .global)])
             })
             .popover(isPresented: $showList, arrowEdge: .bottom) {
-                OverflowListView(items: items, manager: manager, menuProvider: menuProvider)
+                OverflowListView(
+                    items: items,
+                    manager: manager,
+                    menuProvider: menuProvider,
+                    onDismiss: { showList = false }
+                )
+            }
+            .onChange(of: showList) { _, open in
+                manager.isOverflowListPresented = open
+            }
+            .onDisappear {
+                manager.isOverflowListPresented = false
             }
         }
     }
@@ -353,12 +363,18 @@ private struct OverflowListView: View {
     let items: [PeggedPhoto]
     @ObservedObject var manager: ClotheslineManager
     var menuProvider: ((PeggedPhoto) -> NSMenu)?
+    var onDismiss: () -> Void
 
     var body: some View {
         ScrollView {
             VStack(spacing: 6) {
                 ForEach(items) { item in
-                    OverflowRow(item: item, manager: manager, menuProvider: menuProvider)
+                    OverflowRow(
+                        item: item,
+                        manager: manager,
+                        menuProvider: menuProvider,
+                        onDismiss: onDismiss
+                    )
                 }
             }
             .padding(10)
@@ -372,9 +388,13 @@ private struct OverflowRow: View {
     let item: PeggedPhoto
     @ObservedObject var manager: ClotheslineManager
     var menuProvider: ((PeggedPhoto) -> NSMenu)?
+    var onDismiss: () -> Void
 
     var body: some View {
-        Button(action: { manager.markup(item.id) }) {
+        Button(action: {
+            onDismiss()
+            manager.markup(item.id)
+        }) {
             HStack(spacing: 10) {
                 Image(nsImage: item.thumb)
                     .resizable()
@@ -393,24 +413,32 @@ private struct OverflowRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .overlay(ContextMenuBridge { menuProvider?(item) ?? NSMenu() })
+        .overlay(ContextMenuBridge(
+            menuProvider: { menuProvider?(item) ?? NSMenu() },
+            onMenuStateChange: { manager.isContextMenuOpen = $0 }
+        ))
     }
 }
 
 /// 右键弹出注入 NSMenu 的桥（浮层行用；绳上卡片的右键走 GrabPhotoView）。
 private struct ContextMenuBridge: NSViewRepresentable {
     let menuProvider: () -> NSMenu
+    var onMenuStateChange: (Bool) -> Void = { _ in }
 
     func makeNSView(context: Context) -> MenuView { MenuView() }
 
     func updateNSView(_ view: MenuView, context: Context) {
         view.menuProvider = menuProvider
+        view.onMenuStateChange = onMenuStateChange
     }
 
     final class MenuView: NSView {
         var menuProvider: () -> NSMenu = { NSMenu() }
+        var onMenuStateChange: (Bool) -> Void = { _ in }
 
         override func rightMouseDown(with event: NSEvent) {
+            onMenuStateChange(true)
+            defer { onMenuStateChange(false) }
             NSMenu.popUpContextMenu(menuProvider(), with: event, for: self)
         }
     }

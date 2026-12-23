@@ -7,6 +7,8 @@ enum ClotheslineLayout {
     static let ropeTop: CGFloat = 10
     static let spacing: CGFloat = 174
     static let cardWidth: CGFloat = 150
+    static let edgeMargin: CGFloat = 16
+    static let overflowBadgeWidth: CGFloat = 64
     /// 卡片顶（衣夹下缘）距绳线的上偏移。
     static let pinAbove: CGFloat = 9.5
 
@@ -39,9 +41,21 @@ enum ClotheslineLayout {
         return center + centerGap / 2 + spacing * (CGFloat(n) + 0.5)
     }
 
-    /// 按屏宽算容量，钳在 3…12。
+    /// 按屏宽算容量，扣除中央扫帚缺口、卡片半宽与左右边距，钳在 3…12。
     static func capacity(width: CGFloat) -> Int {
-        max(3, min(12, Int((width - 200) / spacing)))
+        let perSide = Int(floor((width / 2 - centerGap / 2 - cardWidth / 2 - edgeMargin) / spacing + 0.5))
+        return max(3, min(12, max(1, perSide) * 2))
+    }
+
+    /// +N 徽章中心 x：紧贴最左展示卡左侧，并钳制在屏幕可见范围内。
+    static func overflowBadgeX(visibleCount: Int, width: CGFloat) -> CGFloat {
+        let halfBadge = overflowBadgeWidth / 2
+        let minX = halfBadge + 4
+        let maxX = max(minX, width - halfBadge - 4)
+        guard visibleCount > 0 else { return minX }
+        let leftCardEdge = photoX(displayIndex: 0, count: visibleCount, width: width) - cardWidth / 2
+        let ideal = leftCardEdge - 12 - halfBadge
+        return max(minX, min(maxX, ideal))
     }
 
     /// 屏上可见张数 = min(总数, 屏宽可容纳数)：展示最新的一段（后缀）。

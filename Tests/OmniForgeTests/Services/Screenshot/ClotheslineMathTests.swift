@@ -49,9 +49,11 @@ final class ClotheslineMathTests: XCTestCase {
     }
 
     func testCapacityClamped() {
-        XCTAssertEqual(ClotheslineLayout.capacity(width: 300), 3)      // (300-200)/174 < 1 → 3
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 300), 3)      // 最小下限
         XCTAssertEqual(ClotheslineLayout.capacity(width: 3820), 12)    // 上限
-        XCTAssertEqual(ClotheslineLayout.capacity(width: 1500), 7)     // (1500-200)/174 ≈ 7.47 → 7
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 1500), 6)     // 扣除中央缺口、卡片半宽与边距后每侧 3 张
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 1440), 6)
+        XCTAssertEqual(ClotheslineLayout.capacity(width: 1920), 10)
     }
 
     func testVisibleAndHiddenCounts() {
@@ -59,11 +61,33 @@ final class ClotheslineMathTests: XCTestCase {
         XCTAssertEqual(ClotheslineLayout.visibleCount(total: 5, width: 1500), 5)
         XCTAssertEqual(ClotheslineLayout.hiddenCount(total: 5, width: 1500), 0)
         // 总数超出：展示最新的屏宽容量段
-        XCTAssertEqual(ClotheslineLayout.visibleCount(total: 10, width: 1500), 7)
-        XCTAssertEqual(ClotheslineLayout.hiddenCount(total: 10, width: 1500), 3)
+        XCTAssertEqual(ClotheslineLayout.visibleCount(total: 10, width: 1500), 6)
+        XCTAssertEqual(ClotheslineLayout.hiddenCount(total: 10, width: 1500), 4)
         // 总数 0
         XCTAssertEqual(ClotheslineLayout.visibleCount(total: 0, width: 1500), 0)
         XCTAssertEqual(ClotheslineLayout.hiddenCount(total: 0, width: 1500), 0)
+    }
+
+    func testVisiblePhotosStayInsideScreenForCommonWidths() {
+        let halfCard = ClotheslineLayout.cardWidth / 2
+        for width in [1280, 1440, 1512, 1728, 1920, 2560] as [CGFloat] {
+            let count = ClotheslineLayout.capacity(width: width)
+            for i in 0..<count {
+                let x = ClotheslineLayout.photoX(displayIndex: i, count: count, width: width)
+                XCTAssertGreaterThanOrEqual(x - halfCard, 0, "width=\(width) idx=\(i) 左边缘超屏")
+                XCTAssertLessThanOrEqual(x + halfCard, width, "width=\(width) idx=\(i) 右边缘超屏")
+            }
+        }
+    }
+
+    func testOverflowBadgeXClampedInsideScreen() {
+        let halfBadge = ClotheslineLayout.overflowBadgeWidth / 2
+        for width in [1000, 1280, 1440, 1512, 1920, 2560] as [CGFloat] {
+            let visible = ClotheslineLayout.capacity(width: width)
+            let badgeX = ClotheslineLayout.overflowBadgeX(visibleCount: visible, width: width)
+            XCTAssertGreaterThanOrEqual(badgeX - halfBadge, 0, "width=\(width) 徽章左侧超屏")
+            XCTAssertLessThanOrEqual(badgeX + halfBadge, width, "width=\(width) 徽章右侧超屏")
+        }
     }
 
     func testEaseInOutCubicEndpoints() {

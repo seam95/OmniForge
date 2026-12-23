@@ -63,6 +63,9 @@ final class ClotheslineManager: ObservableObject {
 
     /// 卡片帧（窗口坐标），视图上报；面板据此做「仅照片区接收鼠标」。
     var hitRects: [UUID: CGRect] = [:]
+    /// 运行时弹窗忙碌态（协调器据此避免自动收绳或误杀窗口）。
+    var isOverflowListPresented = false
+    var isContextMenuOpen = false
     var liveCount: Int { items.filter { !$0.falling }.count }
 
     /// 用户配置的容量（1–20，默认 12），直读 UserDefaults——

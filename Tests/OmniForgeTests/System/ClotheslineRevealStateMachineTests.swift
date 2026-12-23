@@ -66,6 +66,189 @@ final class ClotheslineRevealStateMachineTests: XCTestCase {
         // 两者皆无 → 不压制
         XCTAssertNil(ClotheslineCoordinator.fullScreenCheckScreen(panelScreen: nil, pointerScreen: nil))
     }
+
+    func testMenuBarHitIncludesTopAndRightScreenEdges() {
+        let screen = FakeScreen(frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875))
+        // 最顶边 1px（y == maxY）与最右上角（x == maxX, y == maxY）均应命中菜单栏与屏幕
+        let topEdge = NSPoint(x: 720, y: 900)
+        let topRight = NSPoint(x: 1440, y: 900)
+        XCTAssertTrue(ClotheslineCoordinator.screenContaining(topEdge, in: [screen]) === screen)
+        XCTAssertTrue(ClotheslineCoordinator.screenContaining(topRight, in: [screen]) === screen)
+        XCTAssertTrue(ClotheslineCoordinator.isPointInMenuBar(topEdge, on: screen))
+        XCTAssertTrue(ClotheslineCoordinator.isPointInMenuBar(topRight, on: screen))
+        // 菜单栏下界之外不命中
+        XCTAssertFalse(ClotheslineCoordinator.isPointInMenuBar(NSPoint(x: 720, y: 874), on: screen))
+    }
+
+    func testPanelFrameRespectsAutoHideMenuBar() {
+        // 自动隐藏菜单栏：visibleFrame.maxY == frame.maxY，面板顶边应让出 menuBarBand 高度
+        let autoHideScreen = FakeScreen(frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                        visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                        safeAreaInsets: NSEdgeInsets(top: 24, left: 0, bottom: 0, right: 0))
+        let autoHideBand = ClotheslineCoordinator.menuBarBand(of: autoHideScreen)
+        let autoHideFrame = ClotheslinePanel.panelFrame(for: autoHideScreen)
+        XCTAssertEqual(autoHideFrame.maxY, autoHideBand.minY)
+        XCTAssertLessThan(autoHideFrame.maxY, autoHideScreen.frame.maxY)
+        XCTAssertEqual(autoHideFrame.height, ClotheslineLayout.panelHeight)
+
+        // 普通屏：visibleFrame.maxY 已扣除菜单栏，面板顶边等于 visibleFrame.maxY
+        let normalScreen = FakeScreen(frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                      visibleFrame: NSRect(x: 40, y: 0, width: 1400, height: 875))
+        let normalFrame = ClotheslinePanel.panelFrame(for: normalScreen)
+        XCTAssertEqual(normalFrame.minX, 40)
+        XCTAssertEqual(normalFrame.width, 1400)
+        XCTAssertEqual(normalFrame.maxY, 875)
+    }
+
+    func testHotZoneDecisionForDesktopAndFullScreen() {
+        let now = Date()
+        // 桌面阈值 0.14s：0.10s 不触发，0.16s 触发
+        XCTAssertFalse(ClotheslineCoordinator.shouldRevealFromMenuBar(
+            inMenuBar: true, suppressed: false, hotZoneSince: now.addingTimeInterval(-0.10), now: now, inFullScreen: false))
+        XCTAssertTrue(ClotheslineCoordinator.shouldRevealFromMenuBar(
+            inMenuBar: true, suppressed: false, hotZoneSince: now.addingTimeInterval(-0.16), now: now, inFullScreen: false))
+        // 全屏阈值 0.35s：0.20s 不触发，0.40s 触发
+        XCTAssertFalse(ClotheslineCoordinator.shouldRevealFromMenuBar(
+            inMenuBar: true, suppressed: false, hotZoneSince: now.addingTimeInterval(-0.20), now: now, inFullScreen: true))
+        XCTAssertTrue(ClotheslineCoordinator.shouldRevealFromMenuBar(
+            inMenuBar: true, suppressed: false, hotZoneSince: now.addingTimeInterval(-0.40), now: now, inFullScreen: true))
+    }
+
+    func testMenuBarSuppressionReleasesOnLeaveOrHorizontalMove() {
+        let click = NSPoint(x: 300, y: 890)
+        // 离开菜单栏立即解除抑制
+        XCTAssertTrue(ClotheslineCoordinator.shouldReleaseMenuBarSuppression(
+            inMenuBar: false, mouse: NSPoint(x: 300, y: 850), clickedAt: click))
+        // 原地小幅抖动保持抑制
+        XCTAssertFalse(ClotheslineCoordinator.shouldReleaseMenuBarSuppression(
+            inMenuBar: true, mouse: NSPoint(x: 320, y: 890), clickedAt: click))
+        // 横向移动超过 48pt 解除抑制
+        XCTAssertTrue(ClotheslineCoordinator.shouldReleaseMenuBarSuppression(
+            inMenuBar: true, mouse: NSPoint(x: 348, y: 890), clickedAt: click))
+    }
+
+    func testKeyWindowHidingSkipsOverflowPopoverAndContextMenu() {
+        XCTAssertFalse(ClotheslineCoordinator.shouldHideForKeyWindow(
+            className: "_NSPopoverWindow",
+            isChildOfPanel: false,
+            isOverflowListPresented: true,
+            isContextMenuOpen: false))
+        XCTAssertFalse(ClotheslineCoordinator.shouldHideForKeyWindow(
+            className: "NSWindow",
+            isChildOfPanel: true,
+            isOverflowListPresented: false,
+            isContextMenuOpen: false))
+        XCTAssertFalse(ClotheslineCoordinator.shouldHideForKeyWindow(
+            className: "NSWindow",
+            isChildOfPanel: false,
+            isOverflowListPresented: false,
+            isContextMenuOpen: true))
+        // 普通窗口（含控制中心、设置窗）或未打开溢出列表时的 popover 仍应收绳
+        XCTAssertTrue(ClotheslineCoordinator.shouldHideForKeyWindow(
+            className: "_NSPopoverWindow",
+            isChildOfPanel: false,
+            isOverflowListPresented: false,
+            isContextMenuOpen: false))
+        XCTAssertTrue(ClotheslineCoordinator.shouldHideForKeyWindow(
+            className: "NSWindow",
+            isChildOfPanel: false,
+            isOverflowListPresented: true,
+            isContextMenuOpen: false))
+    }
+
+    @MainActor
+    func testCoordinatorToggleEnableRestoresTrackingAndKeepOpenResets() throws {
+        let suite = "clothesline-coord-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clothesline-coord-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let shot = dir.appendingPathComponent("shot.png")
+        FileManager.default.createFile(atPath: shot.path, contents: Data([0x89, 0x50]))
+
+        let inbox = ScreenshotInboxSettings(store: NoopScreenshotPrefsStore(), userDefaults: defaults)
+        inbox.wasOffered = true
+        let manager = ClotheslineManager.testable(userDefaults: defaults)
+        manager.hang(shot, quietly: true)
+
+        let coordinator = ClotheslineCoordinator(
+            userDefaults: defaults,
+            manager: manager,
+            watcher: ScreenshotFolderWatcher(),
+            inbox: inbox,
+            outputConfiguration: ScreenshotOutputConfiguration(userDefaults: defaults),
+            animator: NoopFlightAnimator()
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(coordinator.wanted)
+        XCTAssertTrue(coordinator.isMouseTrackingForTesting)
+
+        // 关闭总开关后：停止跟踪，且快捷键不能强行拉起
+        defaults.set(false, forKey: UserDefaultsKeys.screenshotClotheslineEnabled)
+        coordinator.syncWithPreferences()
+        XCTAssertFalse(coordinator.wanted)
+        XCTAssertFalse(coordinator.isMouseTrackingForTesting)
+        coordinator.toggleReveal()
+        XCTAssertFalse(coordinator.wanted)
+        XCTAssertFalse(manager.revealed)
+
+        // 重新打开总开关：已有照片时应自动恢复 wanted 与鼠标跟踪
+        defaults.set(true, forKey: UserDefaultsKeys.screenshotClotheslineEnabled)
+        coordinator.syncWithPreferences()
+        XCTAssertTrue(coordinator.wanted)
+        XCTAssertTrue(coordinator.isMouseTrackingForTesting)
+
+        // 空绳子：toggleReveal 打开后，经 hideForControlCenter 收起也应复位 keepOpen 与 wanted
+        let emptySuite = "clothesline-coord-empty-\(UUID().uuidString)"
+        let emptyDefaults = try XCTUnwrap(UserDefaults(suiteName: emptySuite))
+        emptyDefaults.removePersistentDomain(forName: emptySuite)
+        defer { emptyDefaults.removePersistentDomain(forName: emptySuite) }
+        let emptyManager = ClotheslineManager.testable(userDefaults: emptyDefaults)
+        let emptyInbox = ScreenshotInboxSettings(store: NoopScreenshotPrefsStore(), userDefaults: emptyDefaults)
+        emptyInbox.wasOffered = true
+        let emptyCoordinator = ClotheslineCoordinator(
+            userDefaults: emptyDefaults,
+            manager: emptyManager,
+            watcher: ScreenshotFolderWatcher(),
+            inbox: emptyInbox,
+            outputConfiguration: ScreenshotOutputConfiguration(userDefaults: emptyDefaults),
+            animator: NoopFlightAnimator()
+        )
+        emptyCoordinator.start()
+        defer { emptyCoordinator.teardown() }
+
+        emptyCoordinator.toggleReveal()
+        XCTAssertTrue(emptyCoordinator.keepOpen)
+        XCTAssertTrue(emptyCoordinator.wanted)
+        XCTAssertTrue(emptyManager.revealed)
+
+        emptyCoordinator.hideForControlCenter()
+        XCTAssertFalse(emptyManager.revealed)
+        XCTAssertFalse(emptyCoordinator.keepOpen)
+        XCTAssertFalse(emptyCoordinator.wanted)
+    }
+}
+
+private final class NoopScreenshotPrefsStore: ScreenshotPreferencesStore {
+    func copyValue(forKey key: String, domain: String) -> Any? { nil }
+    func setValue(_ value: Any?, forKey key: String, domain: String) {}
+    func synchronize(domain: String) {}
+}
+
+@MainActor
+private final class NoopFlightAnimator: CaptureFlightAnimating {
+    func fly(image: CGImage, from: CGRect, to: CGRect, tilt: CGFloat, on screen: NSScreen,
+             completion: @escaping () -> Void) { completion() }
+    func fall(image: CGImage, card: CGRect, tilt: CGFloat, on screen: NSScreen) {}
 }
 
 /// 测试用 NSScreen 替身：frame/visibleFrame/safeAreaInsets 可注入（类别覆写不可行，用轻量子类）。
