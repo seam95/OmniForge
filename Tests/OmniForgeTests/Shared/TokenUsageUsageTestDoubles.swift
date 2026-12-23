@@ -226,12 +226,24 @@ class FakeUsageStore: UsageStoring {
     /// 窗口内会话数（断言辅助）。
     /// 失败注入版原子提交：commitError 置位时整体不生效（游标/桶/seen 均不推进）。
     func commitScan(_ commit: OmniForge.ScanCommit) throws {
+        let errorToThrow: Error?
+        let delay: TimeInterval
+        lock.lock()
+        _commitCallCount += 1
+        errorToThrow = commitError
+        delay = upsertDelay
+        lock.unlock()
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        if delay > 0 {
+            let writes = commit.buckets.count + commit.bucketDeltas.count + commit.crossSourceGuardedDeltas.count
+            if writes > 0 {
+                Thread.sleep(forTimeInterval: delay * Double(writes))
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
-        _commitCallCount += 1
-        if let commitError {
-            throw commitError
-        }
         for bucket in commit.buckets {
             _upsertCount += 1
             _bucketsByKey[bucket.key] = bucket
