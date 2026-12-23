@@ -65,4 +65,12 @@ final class StringsTranslationTests: XCTestCase {
                                               .keepAwakeClamshellPreferred]
         XCTAssertEqual(Set(ids.map(\.rawValue)).count, ids.count)
     }
+
+    func test_onboardingPermissionAndSeparatorStrings_areAccurate() {
+        XCTAssertEqual(Strings.zhHans.listSeparator, "、")
+        XCTAssertEqual(Strings.en.listSeparator, ", ")
+        XCTAssertEqual(Strings.zhHans.onboardingZeroPermissionDynamicFormat, "%@ 及另外 %d 项免授权即可直接使用")
+        XCTAssertFalse(Strings.zhHans.onboardingPermissionNotificationsDescription.contains("所必需"))
+        XCTAssertFalse(Strings.en.onboardingPermissionNotificationsDescription.contains("Required"))
+    }
 }

@@ -83,8 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MainMenuSettingsTarget
             coordinator.readCurrentPersona = {
                 OnboardingPersona.matching(isAvailable: { FeatureRuntime.shared.isAvailable($0) })
             }
-            coordinator.onApplyPersona = { persona in
+            coordinator.onApplyPersona = { [weak root] persona in
                 await persona.apply(to: FeatureRuntime.shared, userDefaults: .standard)
+                root?.appState.syncClipboardFeatureEnabledFromDefaults()
             }
             OnboardingWindowController.shared.startObserving(coordinator, l10n: root.appState.l10n, appearance: root.appState.appearance)
             DispatchQueue.main.async {

@@ -20,7 +20,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var l10n: L10n?
     private weak var appearance: AppearanceSettings?
 
-    private override init() {
+    var onboardingWindowForTesting: NSWindow? { onboardingWindow }
+
+    override init() {
         super.init()
     }
 
@@ -39,6 +41,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 } else {
                     self?.closeOnboardingWindow()
                 }
+            }
+            .store(in: &subscriptions)
+
+        coordinator.$bringToFrontToken
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let window = self?.onboardingWindow else { return }
+                PanelKeySuppression.end()
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
             }
             .store(in: &subscriptions)
 

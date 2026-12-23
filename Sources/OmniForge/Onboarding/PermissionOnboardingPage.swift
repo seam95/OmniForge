@@ -204,7 +204,7 @@ struct PermissionOnboardingPage: View {
 
     private func readySummaryText(for features: [AppFeature]) -> String {
         let names = features.map { $0.hubName(in: strings) }
-        let separator = strings.onboardingMenubarFileMenu == "文件" ? "、" : ", "
+        let separator = strings.listSeparator
         if names.count > 4 {
             let preview = names.prefix(3).joined(separator: separator)
             return String(format: strings.onboardingZeroPermissionDynamicFormat, preview, names.count - 3)

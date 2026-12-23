@@ -377,14 +377,11 @@ struct Strings: Equatable {
     let featureHubPermDescScreenRecording: String
 
     // MARK: - Onboarding
+    let listSeparator: String
     let onboardingWelcomeTitle: String
-    let onboardingWelcomeBody: String
     let onboardingNext: String
     let onboardingBack: String
-    let onboardingFinish: String
-    let onboardingSkip: String
     let onboardingPermissionsTitle: String
-    let onboardingPermissionsBody: String
     let onboardingPermissionAccessibility: String
     let onboardingPermissionAccessibilityDescription: String
     let onboardingPermissionNotifications: String
@@ -393,13 +390,11 @@ struct Strings: Equatable {
     let onboardingPermissionGranted: String
     let onboardingRecheck: String
     let onboardingPermissionHint: String
-    let onboardingFeatureLaunchAtLoginTitle: String
     let onboardingFeatureLaunchAtLoginDescription: String
     // MARK: - Onboarding Enhancements
     let onboardingStepPersona: String
     let onboardingStepPermissions: String
     let onboardingStepLaunch: String
-    let onboardingPersonaTitle: String
     let onboardingPersonaSubtitle: String
     let onboardingPersonaAIDeveloperTitle: String
     let onboardingPersonaAIDeveloperDesc: String
@@ -416,10 +411,8 @@ struct Strings: Equatable {
     let onboardingPersonaFooterHint: String
     let onboardingPrivacyBanner: String
     let onboardingZeroPermissionTitle: String
-    let onboardingZeroPermissionDesc: String
     let onboardingZeroPermissionDynamicFormat: String
     let onboardingZeroPermissionListFormat: String
-    let onboardingSystemPermissionTitle: String
     let onboardingPermissionRequiredBadge: String
     let onboardingPermissionOptionalBadge: String
     let onboardingPermissionFullDiskAccess: String

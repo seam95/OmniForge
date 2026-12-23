@@ -171,6 +171,7 @@ final class AppState: ObservableObject {
     }
 
     func rebindFromRuntime() {
+        syncClipboardFeatureEnabledFromDefaults(applyRuntimeSideEffects: false)
         let runtime = FeatureRuntime.shared
         inputMethods = runtime.manager(for: .inputLock, as: InputMethodManager.self)
         lockState = runtime.manager(for: .inputLock, as: LockStateManager.self)
@@ -220,7 +221,12 @@ final class AppState: ObservableObject {
             ?? inputMethods?.currentInputSourceID()
 
         syncInputMethodRuntime()
+        applyClipboardRuntimeState()
 
+        setupMonitorSubscriptions()
+    }
+
+    private func applyClipboardRuntimeState() {
         if isClipboardFeatureEnabled, FeatureRuntime.shared.isAvailable(.clipboardHistory) {
             startClipboardMonitoring()
             clipboardHotkey?.resumeListening()
@@ -228,8 +234,21 @@ final class AppState: ObservableObject {
             stopClipboardMonitoring()
             clipboardHotkey?.stopListening()
         }
+    }
 
-        setupMonitorSubscriptions()
+    /// 同步 UserDefaults 中的剪贴板二级开关（用于引导预设应用或外部直接改写 Defaults 后刷新状态）。
+    func syncClipboardFeatureEnabledFromDefaults(applyRuntimeSideEffects: Bool = true) {
+        let latest = AppState.featureEnabled(
+            for: UserDefaultsKeys.clipboardFeatureEnabled,
+            in: userDefaults
+        )
+        let changed = (isClipboardFeatureEnabled != latest)
+        if changed {
+            isClipboardFeatureEnabled = latest
+        }
+        if applyRuntimeSideEffects && changed {
+            applyClipboardRuntimeState()
+        }
     }
 
     private func handleInputSourceChange() {

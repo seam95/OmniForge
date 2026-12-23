@@ -332,6 +332,44 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.selectedInputSourceID, "a")
         XCTAssertEqual(tis.listInputSourcesCallCount, baseline)
     }
+
+    func test_syncClipboardFeatureEnabledFromDefaults_updatesStateAndTriggersRuntimeCallback() {
+        let suiteName = "AppStateTests_syncClipboardDefaults"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: UserDefaultsKeys.clipboardFeatureEnabled)
+
+        var started = 0
+        var stopped = 0
+        let state = AppState(
+            inputMethods: InputMethodManager(
+                tis: FakeTISClient(inputSources: [], currentID: "a"),
+                scheduler: ImmediateScheduler(),
+                notifications: FakeNotificationCenterClient()
+            ),
+            lockState: LockStateManager(userDefaults: defaults),
+            l10n: L10n(userDefaults: defaults),
+            appearance: AppearanceSettings(userDefaults: defaults),
+            launchAtLogin: LaunchAtLoginManager(client: FakeLaunchAtLoginClient(), userDefaults: defaults),
+            clipboardHistory: ClipboardHistoryManager(store: FakeClipboardStore(entries: []), userDefaults: defaults),
+            clipboardHotkey: ClipboardHotkeyManager(userDefaults: defaults),
+            quickPhrases: QuickPhraseManager(store: FakeQuickPhraseStore()),
+            monitor: makeFakeMonitor(),
+            monitorPreferences: MonitorPreferences(userDefaults: defaults),
+            userDefaults: defaults,
+            startClipboardMonitoring: { started += 1 },
+            stopClipboardMonitoring: { stopped += 1 }
+        )
+        XCTAssertFalse(state.isClipboardFeatureEnabled)
+        XCTAssertEqual(stopped, 1)
+
+        // 模拟引导重跑直接改写 UserDefaults 后的同步
+        defaults.set(true, forKey: UserDefaultsKeys.clipboardFeatureEnabled)
+        state.syncClipboardFeatureEnabledFromDefaults()
+        XCTAssertTrue(state.isClipboardFeatureEnabled)
+        XCTAssertEqual(started, FeatureRuntime.shared.isAvailable(.clipboardHistory) ? 1 : 0)
+    }
 }
 
 @MainActor

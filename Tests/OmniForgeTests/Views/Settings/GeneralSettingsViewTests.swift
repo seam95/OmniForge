@@ -49,4 +49,11 @@ final class GeneralSettingsViewTests: XCTestCase {
         // 验证 body 属性可正常计算（不崩溃、View 层次正常展开）
         _ = view.body
     }
+
+    func test_generalSettingsView_defaultActionUsesInjectedUpdateManager() {
+        let appState = AppCompositionRoot.compose().appState
+        let view = GeneralSettingsView(state: appState, updateManager: .shared)
+        // 测试进程下 checkForUpdates() 为安全 no-op，确认默认闭包无崩溃。
+        view.onCheckForUpdates()
+    }
 }

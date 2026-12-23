@@ -109,4 +109,18 @@ final class UpdateManagerTests: XCTestCase {
         let publicKey = plist["SUPublicEDKey"] as? String ?? ""
         XCTAssertFalse(publicKey.isEmpty)
     }
+
+    func test_availableUpdateVersion_trimsAndNormalizesBlankToNil() {
+        let manager = UpdateManager.shared
+        defer { manager.setAvailableUpdateVersionForTesting(nil) }
+
+        manager.setAvailableUpdateVersionForTesting("  4.7.0 \n")
+        XCTAssertEqual(manager.availableUpdateVersion, "4.7.0")
+
+        manager.setAvailableUpdateVersionForTesting("   ")
+        XCTAssertNil(manager.availableUpdateVersion)
+
+        manager.setAvailableUpdateVersionForTesting("")
+        XCTAssertNil(manager.availableUpdateVersion)
+    }
 }

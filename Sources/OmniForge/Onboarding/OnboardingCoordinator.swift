@@ -14,11 +14,18 @@ final class OnboardingCoordinator: ObservableObject {
     @Published var currentStep: Int = 0
     @Published var isWindowVisible: Bool = false
     @Published var isWhatsNewVisible: Bool = false
-    @Published var selectedPersona: OnboardingPersona = .allInOne
+    @Published var selectedPersona: OnboardingPersona = .allInOne {
+        didSet {
+            guard !isRestoring, !isRelaunchSession, needsOnboarding else { return }
+            userDefaults.set(selectedPersona.rawValue, forKey: UserDefaultsKeys.onboardingSelectedPersona)
+        }
+    }
     @Published var retainDockIcon: Bool = false
     @Published var launchAtLogin: Bool = true
     /// 当前会话是否由「设置 → 通用 → 重新运行新手引导」触发。
     @Published private(set) var isRelaunchSession: Bool = false
+    /// 窗口已可见时再次发起展示，递增此令牌以通知窗口控制器前置激活。
+    @Published private(set) var bringToFrontToken: Int = 0
 
     /// 向导完成（或首次跳过）时的菜单栏锚定回调（如打开控制中心面板）。
     var onCompletionAnchoring: (() -> Void)?
@@ -36,6 +43,7 @@ final class OnboardingCoordinator: ObservableObject {
     var anchoringDelayNanoseconds: UInt64 = 150_000_000
 
     private let userDefaults: UserDefaults
+    private var isRestoring = false
 
     /// 当前应用版本号（来自 Bundle）
     var currentAppVersion: String {
@@ -116,6 +124,7 @@ final class OnboardingCoordinator: ObservableObject {
         userDefaults.set(true, forKey: UserDefaultsKeys.hasOnboarded)
         userDefaults.set(currentAppVersion, forKey: UserDefaultsKeys.onboardingCompletedVersion)
         userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingCurrentStep)
+        userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingSelectedPersona)
 
         isWindowVisible = false
         currentStep = 0
@@ -126,6 +135,7 @@ final class OnboardingCoordinator: ObservableObject {
         userDefaults.set(true, forKey: UserDefaultsKeys.hasOnboarded)
         userDefaults.set(currentAppVersion, forKey: UserDefaultsKeys.onboardingCompletedVersion)
         userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingCurrentStep)
+        userDefaults.removeObject(forKey: UserDefaultsKeys.onboardingSelectedPersona)
 
         // 1. 立即标记不可见并重置状态，窗口同步关闭
         isWindowVisible = false
@@ -138,17 +148,15 @@ final class OnboardingCoordinator: ObservableObject {
         let applyPersona = onApplyPersona
         let defaults = userDefaults
 
-        // 2. 异步应用特性预设，不阻塞主线程 UI
+        // 2. 先串行应用特性预设，完成后再呼出控制中心定锚，避免展开时短暂闪烁旧功能列表。
         Task { @MainActor in
             if let applyPersona {
                 await applyPersona(persona)
             } else {
                 await persona.apply(to: FeatureRuntime.shared, userDefaults: defaults)
             }
+            self.scheduleCompletionAnchoring()
         }
-
-        // 3. 呼出控制中心定锚
-        scheduleCompletionAnchoring()
     }
 
     /// 重新运行新手引导（供设置页调用），回显老用户当前偏好与场景。
@@ -177,7 +185,11 @@ final class OnboardingCoordinator: ObservableObject {
     // MARK: - 窗口控制
 
     func showOnboarding() {
-        isWindowVisible = true
+        if isWindowVisible {
+            bringToFrontToken &+= 1
+        } else {
+            isWindowVisible = true
+        }
     }
 
     func showWhatsNew() {
@@ -200,14 +212,20 @@ final class OnboardingCoordinator: ObservableObject {
         }
     }
 
-    /// 从持久化恢复步骤——仅在未完成 onboarding 时生效
+    /// 从持久化恢复步骤与场景选择——仅在未完成 onboarding 时生效
     private func restoreStepIfNeeded() {
+        isRestoring = true
+        defer { isRestoring = false }
         guard needsOnboarding else {
             currentStep = 0
             return
         }
         let saved = userDefaults.integer(forKey: UserDefaultsKeys.onboardingCurrentStep)
         currentStep = min(max(0, saved), Self.totalSteps - 1)
+        if let rawPersona = userDefaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona),
+           let persona = OnboardingPersona(rawValue: rawPersona) {
+            selectedPersona = persona
+        }
     }
 
     // MARK: - 测试支持

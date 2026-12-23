@@ -44,6 +44,7 @@ enum UserDefaultsKeys {
     static let hasOnboarded = "hasOnboarded"
     static let onboardingCompletedVersion = "onboardingCompletedVersion"
     static let onboardingCurrentStep = "onboardingCurrentStep"
+    static let onboardingSelectedPersona = "onboardingSelectedPersona"
     static let lastWhatsNewVersion = "lastWhatsNewVersion"
     // Cleaner
     static let cleanerScheduleFrequency = "cleanerScheduleFrequency"    // off | daily | weekly

@@ -13,14 +13,14 @@ struct GeneralSettingsView: View {
     init(
         state: AppState,
         updateManager: UpdateManager = .shared,
-        onCheckForUpdates: @escaping @MainActor () -> Void = {
-            NSApp.activate(ignoringOtherApps: true)
-            UpdateManager.shared.checkForUpdates()
-        }
+        onCheckForUpdates: (@MainActor () -> Void)? = nil
     ) {
         self.state = state
         self.updateManager = updateManager
-        self.onCheckForUpdates = onCheckForUpdates
+        self.onCheckForUpdates = onCheckForUpdates ?? { [updateManager] in
+            NSApp.activate(ignoringOtherApps: true)
+            updateManager.checkForUpdates()
+        }
         _appearance = ObservedObject(wrappedValue: state.appearance)
     }
 

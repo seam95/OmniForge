@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import os
 import Sparkle
 
 /// Sparkle 标准界面驱动代理：为 LSUIElement 菜单栏应用接入温和更新提醒。
@@ -84,6 +85,7 @@ final class UpdateUserDriverDelegate: NSObject, SPUStandardUserDriverDelegate {
 final class UpdateManager: NSObject, ObservableObject {
 
     static let sparkleAutomaticallyUpdateKey = "SUAutomaticallyUpdate"
+    private static let logger = Logger(subsystem: "com.omniforge.app", category: "Update")
 
     /// 共享实例。构造函数不自动启动 updater，由 `start()` 在完成迁移后再启动。
     static let shared = UpdateManager()
@@ -127,9 +129,14 @@ final class UpdateManager: NSObject, ObservableObject {
     private override init() {
         let isUnitTest = Self.detectUnitTestProcess()
         isRunningUnitTests = isUnitTest
+        // 在构造 SPUStandardUpdaterController 之前先完成旧版自动下载偏好的存量迁移，
+        // 避免 Sparkle 初始化时读取到旧版强制写入的 SUAutomaticallyUpdate = true。
+        if !isUnitTest {
+            Self.migrateLegacyAutoDownloadIfNeeded()
+        }
         let delegate = UpdateUserDriverDelegate()
         userDriverDelegate = delegate
-        // 统一以 startingUpdater: false 构造：生产进程需在 start() 中先执行存量迁移再启动。
+        // 统一以 startingUpdater: false 构造：生产进程需在 start() 中确认迁移后启动。
         controller = SPUStandardUpdaterController(
             startingUpdater: false,
             updaterDelegate: nil,
@@ -138,7 +145,7 @@ final class UpdateManager: NSObject, ObservableObject {
         super.init()
 
         delegate.onAvailableUpdateChanged = { [weak self] version in
-            self?.availableUpdateVersion = version
+            self?.availableUpdateVersion = Self.normalizedVersion(version)
         }
         delegate.onActivateForImmediateUpdate = {
             NSApp.activate(ignoringOtherApps: true)
@@ -158,9 +165,12 @@ final class UpdateManager: NSObject, ObservableObject {
     func start() {
         guard !isRunningUnitTests, !hasStarted else { return }
         Self.migrateLegacyAutoDownloadIfNeeded()
-        if (try? updater.start()) != nil {
+        do {
+            try updater.start()
             hasStarted = true
             canCheckForUpdates = updater.canCheckForUpdates
+        } catch {
+            Self.logger.error("updater.start() failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -176,7 +186,15 @@ final class UpdateManager: NSObject, ObservableObject {
 
     /// 仅用于测试验证可用更新提示 UI。
     func setAvailableUpdateVersionForTesting(_ version: String?) {
-        availableUpdateVersion = version
+        availableUpdateVersion = Self.normalizedVersion(version)
+    }
+
+    private static func normalizedVersion(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     /// 测试进程判定：`swift test` 下 `XCTestConfigurationFilePath` 可能不存在，

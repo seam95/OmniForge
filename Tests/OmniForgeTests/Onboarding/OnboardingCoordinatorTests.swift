@@ -304,4 +304,41 @@ final class OnboardingCoordinatorTests: XCTestCase {
         coordinator.complete()
         XCTAssertEqual(appliedDock, true)
     }
+
+    func test_personaSelectionPersistsDuringFirstRunAndClearsOnCompleteAndSkip() {
+        let defaults = UserDefaults(suiteName: suite)!
+        coordinator.selectedPersona = .macGeek
+        XCTAssertEqual(defaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona), OnboardingPersona.macGeek.rawValue)
+
+        let resumed = OnboardingCoordinator(userDefaults: defaults)
+        XCTAssertEqual(resumed.selectedPersona, .macGeek)
+
+        resumed.complete()
+        XCTAssertNil(defaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona))
+
+        defaults.set(false, forKey: UserDefaultsKeys.hasOnboarded)
+        defaults.set(OnboardingPersona.aiDeveloper.rawValue, forKey: UserDefaultsKeys.onboardingSelectedPersona)
+        let skipped = OnboardingCoordinator(userDefaults: defaults)
+        XCTAssertEqual(skipped.selectedPersona, .aiDeveloper)
+        skipped.skip()
+        XCTAssertNil(defaults.string(forKey: UserDefaultsKeys.onboardingSelectedPersona))
+    }
+
+    func test_complete_waitsForApplyPersonaBeforeAnchoring() async {
+        var events: [String] = []
+        let anchorExpectation = expectation(description: "anchoring after persona applied")
+        coordinator.onApplyPersona = { _ in
+            events.append("applyStart")
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            events.append("applyEnd")
+        }
+        coordinator.onCompletionAnchoring = {
+            events.append("anchor")
+            anchorExpectation.fulfill()
+        }
+
+        coordinator.complete()
+        await fulfillment(of: [anchorExpectation], timeout: 1.0)
+        XCTAssertEqual(events, ["applyStart", "applyEnd", "anchor"])
+    }
 }
