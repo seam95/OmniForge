@@ -18,10 +18,12 @@ enum WhatsNewReleaseCatalog {
                 WhatsNewEntry(type: .added, text: "自动更新新增菜单栏温和提醒：检测到新版本后在控制中心顶部与通用设置中提示，不再静默等待退出安装"),
                 WhatsNewEntry(type: .changed, text: "首次启动新手引导精简为 3 步：按所选场景动态筛选系统权限与快捷键速览，支持全程跳过与重跑回显当前偏好"),
                 WhatsNewEntry(type: .changed, text: "Token 用量恢复含缓存总量口径并自动重建历史账本；打开菜单栏面板即预刷新限额与 DeepSeek 余额，关闭后暂停轮询"),
+                WhatsNewEntry(type: .changed, text: "优化截图贴图边框与悬浮阴影：外暗内亮双层描边配柔和外投影，低透明度下仍可辨识，补齐选中与穿透状态提示及锁标"),
                 WhatsNewEntry(type: .fixed, text: "修复设置页语言切换弹回、快捷键录制冲突与失灵、步进器回滚、访达扩展状态误判与页签切换错位"),
                 WhatsNewEntry(type: .fixed, text: "修复剪贴板历史双击与回车偶发粘贴失效、非鼠标事件闪退与跨行误粘，补齐异步落库缓冲与故障重连"),
                 WhatsNewEntry(type: .fixed, text: "修复截图窗口吸附误吸透明/穿透窗、远处浮窗横切细长条带与溢出跳块，查询迁至后台队列消除卡顿"),
                 WhatsNewEntry(type: .fixed, text: "修复截图晾衣绳顶边/右边 1px 唤出死区、全屏完全屏蔽、菜单交互误收绳与总开关关闭后状态泄漏"),
+                WhatsNewEntry(type: .fixed, text: "修复截图贴图滚轮缩放失控与连乘漂移，改为线性缩放并支持双指捏合、「实际大小（100%）」还原与比例提示"),
                 WhatsNewEntry(type: .fixed, text: "修复多源 Token 用量采集偏差（ZCode、Antigravity、Pi、Codex、Qoder、DSH、Claude）及 DeepSeek 密钥竞态"),
             ]
         ),
