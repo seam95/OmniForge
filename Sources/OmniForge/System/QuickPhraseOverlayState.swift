@@ -9,8 +9,8 @@ final class QuickPhraseOverlayState: ObservableObject {
     @Published var selectedPhraseID: UUID? = nil
     @Published var pasteTargetAppName: String? = nil
 
-    private(set) var searchFocusToken: Int = 0
-    private(set) var sessionResetToken: Int = 0
+    @Published private(set) var searchFocusToken: Int = 0
+    @Published private(set) var sessionResetToken: Int = 0
 
     func requestSearchFocus() {
         searchFocusToken += 1

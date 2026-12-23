@@ -15,7 +15,11 @@ final class TabPanelState: ObservableObject {
     @Published var selectedTab: TabPanel
 
     init(availableTabs: [TabPanel] = TabPanel.allCases) {
-        let resolved = availableTabs.isEmpty ? TabPanel.allCases : availableTabs
+        var unique: [TabPanel] = []
+        for tab in availableTabs where !unique.contains(tab) {
+            unique.append(tab)
+        }
+        let resolved = unique.isEmpty ? TabPanel.allCases : unique
         self.availableTabs = resolved
         self.selectedTab = resolved[0]
     }
@@ -25,20 +29,20 @@ final class TabPanelState: ObservableObject {
     }
 
     func selectPreviousTab() {
-        guard availableTabs.count > 1 else { return }
         guard let index = availableTabs.firstIndex(where: { $0 == selectedTab }) else {
             selectedTab = availableTabs[0]
             return
         }
+        guard availableTabs.count > 1 else { return }
         selectedTab = index > 0 ? availableTabs[index - 1] : availableTabs[availableTabs.count - 1]
     }
 
     func selectNextTab() {
-        guard availableTabs.count > 1 else { return }
         guard let index = availableTabs.firstIndex(where: { $0 == selectedTab }) else {
             selectedTab = availableTabs[0]
             return
         }
+        guard availableTabs.count > 1 else { return }
         selectedTab = index < availableTabs.count - 1 ? availableTabs[index + 1] : availableTabs[0]
     }
 }

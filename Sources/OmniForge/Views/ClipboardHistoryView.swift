@@ -113,14 +113,17 @@ struct ClipboardHistoryView: View {
             wordCountTask = nil
         }
         .onChange(of: history.entries) { _, _ in
+            rowTapDetector.reset()
             rebuildDerivedState()
             refreshSelectedTextDetail()
         }
         .onChange(of: uiState.searchText) { _, _ in
+            rowTapDetector.reset()
             rebuildDerivedState()
             refreshSelectedTextDetail()
         }
         .onChange(of: uiState.filter) { _, _ in
+            rowTapDetector.reset()
             rebuildDerivedState()
             refreshSelectedTextDetail()
         }
@@ -412,6 +415,7 @@ struct ClipboardHistoryView: View {
             // 键盘导航由 ClipboardWindowController 更新 selectedEntryID + keyboardSelectionToken；
             // View 只负责扩容懒加载窗口并滚动到选中项。
             .onChange(of: uiState.keyboardSelectionToken) { _, _ in
+                rowTapDetector.reset()
                 ensureSelectedEntryLoaded()
                 guard let selectedEntryID = uiState.selectedEntryID else { return }
                 withAnimation(.easeInOut(duration: 0.12)) {
@@ -603,13 +607,8 @@ struct ClipboardHistoryView: View {
         wordCountTask = nil
         let text = loadFullText(for: entry)
         guard let text else {
-            selectedTextDetailCache = SelectedTextDetail(
-                entryID: entry.id,
-                contentHash: entry.contentHash,
-                text: nil,
-                characterCount: 0,
-                wordCount: 0
-            )
+            // 读取失败（如 DB 临时故障）时不写负缓存，恢复后可自动重试加载。
+            selectedTextDetailCache = nil
             return
         }
         let characterCount = text.count
@@ -638,6 +637,7 @@ struct ClipboardHistoryView: View {
             let computedWords = Self.countWords(in: text)
             guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 guard let current = selectedTextDetailCache,
                       current.entryID == entryID,
                       current.contentHash == contentHash else {
@@ -698,6 +698,9 @@ struct ClipboardHistoryView: View {
         tokenizer.string = text
         var count = 0
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            if Task.isCancelled {
+                return false
+            }
             if !text[range].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 count += 1
             }
@@ -791,9 +794,12 @@ struct ClipboardHistoryView: View {
     }
 
     private func handleRowTap(for entry: ClipboardEntry) {
+        guard let clickCount = RowTapClickDetector.safeClickCount(from: NSApp.currentEvent) else {
+            return
+        }
         let action = rowTapDetector.registerTap(
             entryID: entry.id,
-            clickCount: NSApp.currentEvent?.clickCount ?? 1,
+            clickCount: clickCount,
             timestamp: ProcessInfo.processInfo.systemUptime,
             doubleClickInterval: NSEvent.doubleClickInterval
         )
@@ -809,17 +815,7 @@ struct ClipboardHistoryView: View {
     }
 
     private func pasteEntry(_ entry: ClipboardEntry) {
-        // blob 类型的条目可能 Data 为 nil（轻量模式），需要先从 DB 加载完整内容
-        var entryToPaste = entry
-        switch entry.content {
-        case .text(nil), .image(nil), .rtf(nil), .unknown(nil):
-            if let fullContent = history.fullContent(for: entry.id) {
-                entryToPaste = entry.withContent(fullContent)
-            }
-        default:
-            break
-        }
-        onPasteEntry(entryToPaste)
+        onPasteEntry(entry)
     }
 
 }

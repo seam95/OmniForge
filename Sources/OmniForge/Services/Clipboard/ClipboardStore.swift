@@ -6,7 +6,8 @@ protocol ClipboardStore {
     var storageErrorMessage: String? { get }
 
     func loadEntries() -> [ClipboardEntry]
-    func saveEntry(_ entry: ClipboardEntry)
+    @discardableResult
+    func saveEntry(_ entry: ClipboardEntry) -> Bool
     func deleteEntries(ids: Set<UUID>)
     func loadFullContent(for entryID: UUID) -> ClipboardContent?
     func releaseMemory()

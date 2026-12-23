@@ -61,6 +61,10 @@ enum ClipboardHistoryGrouper {
         calendar: Calendar,
         now: Date
     ) -> ClipboardSection {
+        // 系统时钟回拨/NTP 校正产生的未来时间戳统一归入最顶部「今天」，与 sortDate DESC 保持一致。
+        if date > now {
+            return .today
+        }
         if calendar.isDate(date, inSameDayAs: now) {
             return .today
         }

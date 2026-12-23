@@ -11,6 +11,7 @@ final class GRDBClipboardStore: ClipboardStore {
     private let fileManager: FileManager
     private let legacyStoreDirectoryURL: URL?
     private let removeLegacyStoreFiles: Bool
+    private let openLock = NSLock()
     private let queueLock = OSAllocatedUnfairLock<DatabaseQueue?>(initialState: nil)
     private var databaseQueue: DatabaseQueue? {
         get { queueLock.withLock { $0 } }
@@ -39,6 +40,8 @@ final class GRDBClipboardStore: ClipboardStore {
 
     /// 尝试打开并初始化数据库；init 与错误态重试共用，允许故障恢复后重新建连。
     private func openDatabase() {
+        openLock.lock()
+        defer { openLock.unlock() }
         do {
             try Self.ensureParentDirectory(for: databaseURL, fileManager: fileManager)
 
@@ -128,12 +131,16 @@ final class GRDBClipboardStore: ClipboardStore {
         } catch {
             Self.logger.error("loadEntries failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
+            if Self.isFatalConnectionError(error) {
+                self.databaseQueue = nil
+            }
             return []
         }
     }
 
     func retryLoading() -> [ClipboardEntry] {
-        if databaseQueue == nil {
+        if databaseQueue == nil || storageErrorMessage != nil {
+            databaseQueue = nil
             openDatabase()
         }
         return loadEntries()
@@ -146,6 +153,8 @@ final class GRDBClipboardStore: ClipboardStore {
 
         do {
             return try databaseQueue.read { db in
+                // .file / .url 在内存中始终保留完整内容并已做精确匹配，不再对 filesJSON 做 LIKE，
+                // 避免搜引号、括号、反斜杠等常见代码字符时伪命中全部文件条目。
                 let idStrings = try String.fetchAll(
                     db,
                     sql: #"""
@@ -153,9 +162,8 @@ final class GRDBClipboardStore: ClipboardStore {
                         WHERE preview LIKE ? ESCAPE '\'
                            OR textValue LIKE ? ESCAPE '\'
                            OR urlValue LIKE ? ESCAPE '\'
-                           OR filesJSON LIKE ? ESCAPE '\'
                         """#,
-                    arguments: [pattern, pattern, pattern, pattern]
+                    arguments: [pattern, pattern, pattern]
                 )
                 return Set(idStrings.compactMap(UUID.init(uuidString:)))
             }
@@ -174,17 +182,24 @@ final class GRDBClipboardStore: ClipboardStore {
 
     // MARK: - 增量方法
 
-    func saveEntry(_ entry: ClipboardEntry) {
-        guard let databaseQueue else { return }
+    @discardableResult
+    func saveEntry(_ entry: ClipboardEntry) -> Bool {
+        guard let databaseQueue else { return false }
 
         do {
             try databaseQueue.write { db in
                 let record = ClipboardEntryDBRecord.from(entry)
                 try record.save(db)
             }
+            storageErrorMessage = nil
+            return true
         } catch {
             Self.logger.error("saveEntry failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
+            if Self.isFatalConnectionError(error) {
+                self.databaseQueue = nil
+            }
+            return false
         }
     }
 
@@ -199,6 +214,7 @@ final class GRDBClipboardStore: ClipboardStore {
                     arguments: [lastUsedAt, id.uuidString]
                 )
             }
+            storageErrorMessage = nil
         } catch {
             Self.logger.error("touchEntry failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
@@ -215,6 +231,7 @@ final class GRDBClipboardStore: ClipboardStore {
                     .filter(idStrings.contains(Column("id")))
                     .deleteAll(db)
             }
+            storageErrorMessage = nil
         } catch {
             Self.logger.error("deleteEntries failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
@@ -262,6 +279,18 @@ final class GRDBClipboardStore: ClipboardStore {
     private static func isDatabaseCorruption(_ error: Error) -> Bool {
         guard let dbError = error as? DatabaseError else { return false }
         return dbError.resultCode == .SQLITE_NOTADB || dbError.resultCode == .SQLITE_CORRUPT
+    }
+
+    private static func isFatalConnectionError(_ error: Error) -> Bool {
+        guard let dbError = error as? DatabaseError else { return false }
+        switch dbError.resultCode {
+        case .SQLITE_NOTADB, .SQLITE_CORRUPT, .SQLITE_IOERR, .SQLITE_CANTOPEN:
+            return true
+        case .SQLITE_READONLY:
+            return dbError.extendedResultCode == .SQLITE_READONLY_DBMOVED
+        default:
+            return false
+        }
     }
 
     /// 把损坏库文件改名保留现场：`entries.sqlite` → `entries.sqlite.corrupt-<yyyyMMdd-HHmmss>`。

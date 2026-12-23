@@ -129,4 +129,26 @@ final class ClipboardHistoryGroupingTests: XCTestCase {
         XCTAssertEqual(groups.map(\.section), [.today, .earlier])
         XCTAssertEqual(groups.flatMap(\.entries).map(\.id), [janEntry.id, decEntry.id], "跨年条目不得被静默丢弃")
     }
+
+    func test_futureTimestamp_isGroupedIntoToday() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 23))
+        )
+        let future = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2027, month: 1, day: 10, hour: 9))
+        )
+        let entry = ClipboardEntry(
+            id: UUID(),
+            createdAt: future,
+            type: .text,
+            preview: "未来时间条目",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("未来时间条目")
+        )
+        let groups = ClipboardHistoryGrouper.groups(entries: [entry], calendar: calendar, now: now)
+        XCTAssertEqual(groups.map(\.section), [.today])
+    }
 }

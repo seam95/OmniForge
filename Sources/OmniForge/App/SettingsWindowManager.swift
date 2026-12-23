@@ -102,6 +102,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
         if let existing = window, existing.isMiniaturized {
             existing.deminiaturize(nil)
         }
+        PanelKeySuppression.end()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }

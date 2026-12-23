@@ -1028,6 +1028,43 @@ final class ClipboardHistoryManagerTests: XCTestCase {
         XCTAssertTrue(store.deletedIDs.contains(expired.id))
     }
 
+    func test_addEntry_saveFailureRetainsPendingContentAndSearchMatches() {
+        let suite = "ClipboardHistoryManagerTests.saveFailure.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = FakeClipboardStore(entries: [])
+        store.shouldFailSave = true
+        let manager = ClipboardHistoryManager(store: store, userDefaults: defaults)
+
+        let body = String(repeating: "X", count: 120) + "FailedSaveNeedle"
+        let entry = makeTextEntry(id: UUID(), text: body)
+        manager.addEntry(entry)
+
+        XCTAssertEqual(manager.fullContent(for: entry.id), .text(body), "写库失败时仍应保留内存正文缓冲")
+        XCTAssertEqual(manager.matchingEntryIDs(for: "FailedSaveNeedle"), [entry.id])
+        XCTAssertNotNil(manager.storageError)
+    }
+
+    func test_matchingEntryIDs_cachesRepeatedQueriesUntilEntriesChange() {
+        let suite = "ClipboardHistoryManagerTests.searchCache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let entry = makeTextEntry(id: UUID(), text: "CacheableSearchToken")
+        let store = FakeClipboardStore(entries: [entry])
+        let manager = ClipboardHistoryManager(store: store, userDefaults: defaults)
+
+        XCTAssertEqual(manager.matchingEntryIDs(for: "Cacheable"), [entry.id])
+        XCTAssertEqual(manager.matchingEntryIDs(for: "Cacheable"), [entry.id])
+        XCTAssertEqual(store.searchCallCount, 1, "相同查询在 entries 未变时必须命中缓存")
+
+        manager.addEntry(makeTextEntry(id: UUID(), text: "CacheableSecond"))
+        let updated = manager.matchingEntryIDs(for: "Cacheable")
+        XCTAssertEqual(updated?.count, 2)
+        XCTAssertEqual(store.searchCallCount, 2, "entries 变更后缓存必须失效重查")
+    }
+
     private func makeTextEntry(id: UUID, text: String) -> ClipboardEntry {
         ClipboardEntry(
             id: id,
@@ -1127,6 +1164,8 @@ private final class FakeClipboardStore: ClipboardStore {
     private(set) var retryCallCount = 0
     var retryResultEntries: [ClipboardEntry]?
     var storageErrorMessageValue: String?
+    var shouldFailSave = false
+    private(set) var searchCallCount = 0
 
     init(entries: [ClipboardEntry]) {
         self.entries = entries
@@ -1146,10 +1185,27 @@ private final class FakeClipboardStore: ClipboardStore {
         return entries
     }
 
-    func saveEntry(_ entry: ClipboardEntry) {
+    func saveEntry(_ entry: ClipboardEntry) -> Bool {
+        if shouldFailSave {
+            storageErrorMessageValue = "simulated write failure"
+            return false
+        }
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
         savedEntries.append(entry)
+        return true
+    }
+
+    func searchEntryIDs(matching query: String) -> Set<UUID>? {
+        searchCallCount += 1
+        let hits = entries.compactMap { entry -> UUID? in
+            if entry.preview.localizedCaseInsensitiveContains(query) { return entry.id }
+            if case .text(let text?) = entry.content, text.localizedCaseInsensitiveContains(query) {
+                return entry.id
+            }
+            return nil
+        }
+        return Set(hits)
     }
 
     func touchEntry(id: UUID, lastUsedAt: Date) {
@@ -1194,13 +1250,14 @@ private final class BlockingSaveClipboardStore: ClipboardStore {
         lock.withLock { Array(entries.values) }
     }
 
-    func saveEntry(_ entry: ClipboardEntry) {
+    func saveEntry(_ entry: ClipboardEntry) -> Bool {
         onSaveStart()
         _ = releaseSemaphore.wait(timeout: .now() + 5)
         lock.withLock {
             entries[entry.id] = entry
         }
         onSaveFinish()
+        return true
     }
 
     func deleteEntries(ids: Set<UUID>) {

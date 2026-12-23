@@ -137,7 +137,7 @@ private final class PerKeyDelayBlobStore: ClipboardStore {
 
     var storageErrorMessage: String? { nil }
     func loadEntries() -> [ClipboardEntry] { [] }
-    func saveEntry(_ entry: ClipboardEntry) {}
+    func saveEntry(_ entry: ClipboardEntry) -> Bool { true }
     func deleteEntries(ids: Set<UUID>) {}
     func releaseMemory() {}
 

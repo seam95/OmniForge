@@ -112,6 +112,7 @@ final class TranslationWindowController: NSObject, NSWindowDelegate, Translation
         if !NSApp.isActive {
             NSApp.activate(ignoringOtherApps: true)
         }
+        PanelKeySuppression.end()
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
 

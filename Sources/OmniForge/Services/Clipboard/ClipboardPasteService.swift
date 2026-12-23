@@ -112,13 +112,6 @@ final class ClipboardPasteService {
     /// 写入系统剪贴板并注入 Cmd+V 粘贴回原输入框。
     ///
     /// 无 reactivate 时：面板为 nonactivating 且本 app 无其他可持焦窗口，
-    /// close（面板 orderOut）后同步注入即可命中原输入框。
-    ///
-    /// reactivate：本 app 内存在其他可成为 key 的窗口（便签）时，面板关闭后
-    /// 系统焦点可能滞留其中。闭包负责把焦点交还原应用（激活 + 等待确认），
-    /// 返回 true 表示可注入；返回 false 表示焦点确认仍在本 app，注入会
-    /// 错投（此时跳过注入，剪贴板已写入，用户可手动 Cmd+V）。
-    /// 注入发生在闭包返回的同一调用栈内——隔一个 runloop 事件焦点可能回弹。
     /// 写入系统剪贴板并注入 Cmd+V 粘贴回原输入框。
     ///
     /// 无 reactivate 时：面板为 nonactivating 且本 app 无其他可持焦窗口，

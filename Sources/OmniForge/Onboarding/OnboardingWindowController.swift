@@ -73,6 +73,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         onboardingWindow = window
         window.delegate = self
         appearance?.attach(window)
+        PanelKeySuppression.end()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -120,6 +121,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         whatsNewWindow = window
         window.delegate = self
         appearance?.attach(window)
+        PanelKeySuppression.end()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

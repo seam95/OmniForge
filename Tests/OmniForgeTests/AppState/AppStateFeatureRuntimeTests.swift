@@ -131,9 +131,10 @@ private final class FRFakeStore: ClipboardStore {
     init(entries: [ClipboardEntry]) { self.entries = entries }
     var storageErrorMessage: String? { nil }
     func loadEntries() -> [ClipboardEntry] { entries }
-    func saveEntry(_ entry: ClipboardEntry) {
+    func saveEntry(_ entry: ClipboardEntry) -> Bool {
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
+        return true
     }
     func deleteEntries(ids: Set<UUID>) { entries.removeAll { ids.contains($0.id) } }
     func loadFullContent(for entryID: UUID) -> ClipboardContent? { entries.first { $0.id == entryID }?.content }

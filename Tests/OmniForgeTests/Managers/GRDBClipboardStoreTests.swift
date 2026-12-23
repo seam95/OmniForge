@@ -680,6 +680,58 @@ final class GRDBClipboardStoreTests: XCTestCase {
         XCTAssertEqual(store.searchEntryIDs(matching: "完成_测试"), [wildcardEntry.id], "下划线通配符必须转义")
     }
 
+    func test_searchEntryIDs_doesNotFalseMatchFileJSONSyntaxCharacters() {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_noFilesJSON_\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDB) }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        let fileEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: Date(timeIntervalSince1970: 1_700_000_100),
+            type: .file,
+            preview: "notes.txt",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .files([URL(fileURLWithPath: "/tmp/notes.txt")])
+        )
+        store.saveEntry(fileEntry)
+
+        XCTAssertEqual(store.searchEntryIDs(matching: "["), [], "不得伪命中 filesJSON 的数组括号")
+        XCTAssertEqual(store.searchEntryIDs(matching: "\""), [], "不得伪命中 filesJSON 的引号")
+        XCTAssertEqual(store.searchEntryIDs(matching: "\\"), [], "不得伪命中 filesJSON 的转义反斜杠")
+    }
+
+    func test_saveEntry_clearsTransientStorageErrorOnSuccess() {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_clearErr_\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDB) }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        store.storageErrorMessage = "transient busy"
+        let saved = store.saveEntry(makeTextEntry(id: UUID(), createdAt: Date(), text: "ok"))
+        XCTAssertTrue(saved)
+        XCTAssertNil(store.storageErrorMessage)
+    }
+
+    func test_retryLoading_reopensCorruptedDatabaseReplacedAtRuntime() throws {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_runtimeCorrupt_\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDB) }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        XCTAssertTrue(store.saveEntry(makeTextEntry(id: UUID(), createdAt: Date(), text: "before")))
+
+        // 模拟运行期库文件被破坏，先触发错误态，再调用 retryLoading 应隔离并重建可用空库。
+        try Data("not-a-sqlite-database".utf8).write(to: tempDB)
+        store.storageErrorMessage = "SQLITE_NOTADB"
+
+        let recovered = store.retryLoading()
+        XCTAssertEqual(recovered, [])
+        XCTAssertNil(store.storageErrorMessage)
+        XCTAssertTrue(store.saveEntry(makeTextEntry(id: UUID(), createdAt: Date(), text: "after")))
+    }
+
     private func makeTextEntry(id: UUID, createdAt: Date, text: String) -> ClipboardEntry {
         ClipboardEntry(
             id: id,

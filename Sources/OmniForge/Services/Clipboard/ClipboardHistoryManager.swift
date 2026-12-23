@@ -28,7 +28,9 @@ enum ClipboardHistoryLimits {
 
 @MainActor
 final class ClipboardHistoryManager: ObservableObject {
-    @Published private(set) var entries: [ClipboardEntry]
+    @Published private(set) var entries: [ClipboardEntry] {
+        didSet { entriesRevision &+= 1 }
+    }
     /// 存储层错误（nil = 健康）：数据库不可用时界面据此提示，
     /// 不得伪装为空历史继续静默丢弃写入（审查 R19，对齐 QuickPhraseManager）。
     @Published private(set) var storageError: String?
@@ -60,10 +62,24 @@ final class ClipboardHistoryManager: ObservableObject {
     nonisolated private static let logger = Logger(subsystem: "com.omniforge.clipboard", category: "history")
     nonisolated private static let slowCaptureThresholdSeconds: TimeInterval = 0.5
 
+    nonisolated private static let maxRetainedFailedPendingEntries = 30
+    nonisolated private static let maxRetainedFailedPendingBytes = 20 * 1024 * 1024
+
     private struct PendingContentState {
         var nextSequence: UInt64 = 0
-        var entries: [UUID: (sequence: UInt64, content: ClipboardContent)] = [:]
+        var revision: UInt64 = 0
+        var entries: [UUID: (sequence: UInt64, content: ClipboardContent, failed: Bool, bytes: Int)] = [:]
     }
+
+    private struct SearchCache {
+        let query: String
+        let entriesRevision: UInt64
+        let pendingRevision: UInt64
+        let result: Set<UUID>?
+    }
+
+    private var entriesRevision: UInt64 = 0
+    private var searchCache: SearchCache?
 
     private let store: ClipboardStore
     private let userDefaults: UserDefaults
@@ -200,6 +216,14 @@ final class ClipboardHistoryManager: ObservableObject {
         )
         entries = pruned
         storageError = store.storageErrorMessage
+        let validIDs = Set(pruned.map(\.id))
+        pendingContentLock.withLock { state in
+            let previousCount = state.entries.count
+            state.entries = state.entries.filter { validIDs.contains($0.key) }
+            if state.entries.count != previousCount {
+                state.revision &+= 1
+            }
+        }
 
         let removedIDs = Set(loaded.map(\.id)).subtracting(Set(pruned.map(\.id)))
         if !removedIDs.isEmpty {
@@ -370,24 +394,42 @@ final class ClipboardHistoryManager: ObservableObject {
 
     private func persistEntry(_ entry: ClipboardEntry) {
         if shouldPersistSynchronously {
-            store.saveEntry(entry)
+            let saved = store.saveEntry(entry)
+            if !saved {
+                bufferFailedPendingEntry(entry)
+            } else {
+                pendingContentLock.withLock { state in
+                    if state.entries.removeValue(forKey: entry.id) != nil {
+                        state.revision &+= 1
+                    }
+                }
+            }
             storageError = store.storageErrorMessage
             return
         }
+        let estimatedBytes = Self.estimatedByteSize(of: entry.content)
         let sequence = pendingContentLock.withLock { state -> UInt64 in
             state.nextSequence &+= 1
+            state.revision &+= 1
             let seq = state.nextSequence
-            state.entries[entry.id] = (seq, entry.content)
+            state.entries[entry.id] = (seq, entry.content, false, estimatedBytes)
             return seq
         }
         let pendingLock = self.pendingContentLock
         nonisolated(unsafe) let store = self.store
         persistenceQueue.async { [weak self] in
-            store.saveEntry(entry)
+            let saved = store.saveEntry(entry)
             pendingLock.withLock { state in
-                if state.entries[entry.id]?.sequence == sequence {
-                    state.entries.removeValue(forKey: entry.id)
+                guard let current = state.entries[entry.id], current.sequence == sequence else {
+                    return
                 }
+                if saved {
+                    state.entries.removeValue(forKey: entry.id)
+                } else {
+                    state.entries[entry.id] = (current.sequence, current.content, true, current.bytes)
+                    Self.trimFailedPendingEntries(in: &state)
+                }
+                state.revision &+= 1
             }
             let errorMessage = store.storageErrorMessage
             Task { @MainActor [weak self] in
@@ -396,10 +438,47 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
+    private func bufferFailedPendingEntry(_ entry: ClipboardEntry) {
+        let estimatedBytes = Self.estimatedByteSize(of: entry.content)
+        pendingContentLock.withLock { state in
+            state.nextSequence &+= 1
+            state.revision &+= 1
+            state.entries[entry.id] = (state.nextSequence, entry.content, true, estimatedBytes)
+            Self.trimFailedPendingEntries(in: &state)
+        }
+    }
+
+    nonisolated private static func trimFailedPendingEntries(in state: inout PendingContentState) {
+        var failed = state.entries
+            .filter { $0.value.failed }
+            .sorted { $0.value.sequence < $1.value.sequence }
+        var totalBytes = failed.reduce(0) { $0 + $1.value.bytes }
+        while failed.count > maxRetainedFailedPendingEntries || totalBytes > maxRetainedFailedPendingBytes {
+            guard let oldest = failed.first else { break }
+            failed.removeFirst()
+            totalBytes -= oldest.value.bytes
+            state.entries.removeValue(forKey: oldest.key)
+        }
+    }
+
+    nonisolated private static func estimatedByteSize(of content: ClipboardContent) -> Int {
+        switch content {
+        case .text(let text?): return text.utf8.count
+        case .url(let url): return url.absoluteString.utf8.count
+        case .files(let urls): return urls.reduce(0) { $0 + $1.path.utf8.count }
+        case .image(let data?), .rtf(let data?), .unknown(let data?): return data.count
+        default: return 0
+        }
+    }
+
     private func persistDeletions(_ ids: Set<UUID>) {
         pendingContentLock.withLock { state in
-            for id in ids {
-                state.entries.removeValue(forKey: id)
+            var removed = false
+            for id in ids where state.entries.removeValue(forKey: id) != nil {
+                removed = true
+            }
+            if removed {
+                state.revision &+= 1
             }
         }
         persist { $0.deleteEntries(ids: ids) }
@@ -439,29 +518,54 @@ final class ClipboardHistoryManager: ObservableObject {
     }
 
     /// 检索命中关键字的条目 ID（覆盖完整文本、链接、文件名和待落库缓冲）。
-    /// query 为空或存储不支持全文检索时返回 nil，由调用方按内存预览兜底。
+    /// 按 `(query, entriesRevision, pendingRevision)` 缓存结果，消除方向键/回车重复扫库。
     func matchingEntryIDs(for query: String) -> Set<UUID>? {
         guard !query.isEmpty else { return nil }
-        guard var matched = store.searchEntryIDs(matching: query) else {
-            return nil
+        let pendingSnapshot = pendingContentLock.withLock { state in
+            (revision: state.revision, entries: state.entries)
+        }
+        if let cache = searchCache,
+           cache.query == query,
+           cache.entriesRevision == entriesRevision,
+           cache.pendingRevision == pendingSnapshot.revision {
+            return cache.result
         }
 
-        // 合并尚未落盘的待写缓冲，确保刚复制的长文本也能立即被搜到。
-        let pendingMatched = pendingContentLock.withLock { state -> [UUID] in
-            state.entries.compactMap { id, item in
-                Self.content(item.content, matches: query) ? id : nil
-            }
+        let dbMatched = store.searchEntryIDs(matching: query)
+        let pendingMatched = pendingSnapshot.entries.compactMap { id, item in
+            Self.content(item.content, matches: query) ? id : nil
         }
-        matched.formUnion(pendingMatched)
 
-        // 合并内存中可解码的多文件中文名（filesJSON 中非 ASCII 路径为百分号编码）。
-        for entry in entries where !matched.contains(entry.id) {
-            if entry.preview.localizedCaseInsensitiveContains(query)
-                || Self.content(entry.content, matches: query) {
-                matched.insert(entry.id)
+        let resolved: Set<UUID>?
+        if var matched = dbMatched {
+            matched.formUnion(pendingMatched)
+            for entry in entries where !matched.contains(entry.id) {
+                if entry.preview.localizedCaseInsensitiveContains(query)
+                    || Self.content(entry.content, matches: query) {
+                    matched.insert(entry.id)
+                }
             }
+            resolved = matched
+        } else if !pendingMatched.isEmpty {
+            var matched = Set(pendingMatched)
+            for entry in entries where !matched.contains(entry.id) {
+                if entry.preview.localizedCaseInsensitiveContains(query)
+                    || Self.content(entry.content, matches: query) {
+                    matched.insert(entry.id)
+                }
+            }
+            resolved = matched
+        } else {
+            resolved = nil
         }
-        return matched
+
+        searchCache = SearchCache(
+            query: query,
+            entriesRevision: entriesRevision,
+            pendingRevision: pendingSnapshot.revision,
+            result: resolved
+        )
+        return resolved
     }
 
     nonisolated private static func content(_ content: ClipboardContent, matches query: String) -> Bool {

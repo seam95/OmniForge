@@ -40,6 +40,11 @@ struct QuickPhraseView: View {
 
             footer
         }
+        .onAppear {
+            rowTapDetector.reset()
+        }
+        .onChange(of: uiState.searchText) { _, _ in rowTapDetector.reset() }
+        .onChange(of: uiState.selectedGroup) { _, _ in rowTapDetector.reset() }
         .onChange(of: uiState.searchFocusToken) { _, _ in focusSearchField() }
         .onChange(of: uiState.sessionResetToken) { _, _ in resetSession() }
         .sheet(isPresented: $showEditor) {
@@ -219,15 +224,15 @@ struct QuickPhraseView: View {
 
     private func resetSession() {
         rowTapDetector.reset()
-        uiState.searchText = ""
-        uiState.selectedGroup = nil
-        uiState.selectedPhraseID = nil
     }
 
     private func handleRowTap(for phrase: QuickPhraseEntry) {
+        guard let clickCount = RowTapClickDetector.safeClickCount(from: NSApp.currentEvent) else {
+            return
+        }
         let action = rowTapDetector.registerTap(
             entryID: phrase.id,
-            clickCount: NSApp.currentEvent?.clickCount ?? 1,
+            clickCount: clickCount,
             timestamp: ProcessInfo.processInfo.systemUptime,
             doubleClickInterval: NSEvent.doubleClickInterval
         )
@@ -275,6 +280,7 @@ struct QuickPhraseView: View {
     }
 
     private func deletePhrase(_ phrase: QuickPhraseEntry) {
+        rowTapDetector.reset()
         let deleted = manager.delete(id: phrase.id)
         if deleted, uiState.selectedPhraseID == phrase.id {
             uiState.selectedPhraseID = nil

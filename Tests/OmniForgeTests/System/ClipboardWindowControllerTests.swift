@@ -728,9 +728,10 @@ private final class FakeClipboardStore: ClipboardStore {
         entries
     }
 
-    func saveEntry(_ entry: ClipboardEntry) {
+    func saveEntry(_ entry: ClipboardEntry) -> Bool {
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
+        return true
     }
 
     func deleteEntries(ids: Set<UUID>) {
