@@ -2,8 +2,8 @@ import Foundation
 
 /// 聚合桶写入策略（参考 02 queue.jsonl 约定）。
 enum UsageStorePolicy {
-    /// 已见 key 容量上限，超出做 LRU 淘汰（参考 02：10 万条封顶）。
-    static let maxSeenKeys = 100_000
+    /// 已见 key 容量上限，超出做 LRU 淘汰（含 Magpie 历史归档与多采集器，扩至 100 万防挤爆）。
+    static let maxSeenKeys = 1_000_000
 }
 
 /// 用量存储错误（原子提交路径）。
@@ -55,6 +55,8 @@ protocol UsageStoring: AnyObject {
 
     // 已见消息 id 集合（跨 sync 持久化；容量上限 LRU 截断）。
     func loadSeenKeys() -> Set<String>
+    /// 按前缀子集加载已见 key（空前缀数组等价全量加载；供默认实现兼容测试替身）。
+    func loadSeenKeys(prefixes: [String]) -> Set<String>
     func storeSeenKeys(_ keys: Set<String>, asOf date: Date)
 
     // 文件游标 {inode, offset}。
@@ -81,6 +83,9 @@ protocol UsageStoring: AnyObject {
 /// 单轮扫描的原子提交载荷（审查 R14：游标推进必须后于桶写入成功）。
 struct ScanCommit {
     var buckets: [UsageBucketState] = []
+    /// 本轮待事务内原子累加的桶增量（正负均支持，最终逐列 clamp >= 0）。
+    /// 与 `buckets`（快照覆盖）并存：跨采集器可共享同一桶（如 Magpie 与直连源）时必须使用本字段。
+    var bucketDeltas: [UsageBucketState] = []
     /// 本次推进的文件游标（path → cursor）。
     var cursors: [String: JSONLCursor] = [:]
     /// 本次新见的去重 key。
@@ -93,10 +98,27 @@ struct ScanCommit {
 }
 
 extension UsageStoring {
+    func loadSeenKeys(prefixes: [String]) -> Set<String> {
+        let all = loadSeenKeys()
+        guard !prefixes.isEmpty else { return all }
+        return all.filter { key in
+            prefixes.contains { key.hasPrefix($0) }
+        }
+    }
+
     /// 默认组合实现：内存替身或未实现原子事务的存储按序应用（无中断语义下等价）。
     func commitScan(_ commit: ScanCommit) throws {
         for bucket in commit.buckets {
             upsertBucket(bucket)
+        }
+        for delta in commit.bucketDeltas {
+            let current = loadBucket(delta.key) ?? .empty(delta.key)
+            let merged = UsageBucketState(
+                key: delta.key,
+                usage: current.usage.clampedAdding(delta.usage),
+                conversationCount: max(0, current.conversationCount + delta.conversationCount)
+            )
+            upsertBucket(merged)
         }
         for (path, cursor) in commit.cursors {
             storeCursor(path: path, cursor: cursor)

@@ -88,8 +88,7 @@ struct CopilotUsageEvent: Equatable {
 ///   cache_read，因为 OTel 的 input_tokens 只含缓存读）；
 /// - `cached` = cache_read；`cacheCreation` = cache_write；`output` = 输出；
 ///   `reasoning` = 思考分项；
-/// - `total` = input + output + reasoning。缓存读写是复用流量，不计入总量
-///   （与 tokscale `TokenBreakdown.total()` 含缓存的展示口径不同，这里仅为总量展示口径差异）。
+/// - `total` = input + cache_read + cache_write + output + reasoning（全站含缓存口径）。
 ///
 /// 隐私红线：只读取 token 数字、时间、模型与身份字段；prompt/正文/工具输出从不物化。
 enum CopilotUsageProcessing {
@@ -154,7 +153,7 @@ enum CopilotUsageProcessing {
     /// 行六列归一化；五项全零 → nil（不产生计数）。
     ///
     /// `input_tokens` 是**含缓存读写的输入**：扣除 `cache_read_tokens` +
-    /// `cache_write_tokens` 后得到非缓存输入（clamp ≥ 0）。`total` 不含缓存读写。
+    /// `cache_write_tokens` 后得到非缓存输入（clamp ≥ 0）。`total` 为五列正交之和（含缓存）。
     static func sessionStoreTokenUsage(_ row: CopilotSessionUsageRow) -> TokenUsage? {
         let cacheRead = max(0, row.cacheReadTokens)
         let cacheWrite = max(0, row.cacheWriteTokens)
@@ -164,8 +163,14 @@ enum CopilotUsageProcessing {
         // 先截断再相减，坏数据（缓存分项远大于输入）只归零，不触发溢出陷阱。
         let subtractable = min(inclusiveInput, safeAdd(cacheRead, cacheWrite))
         let nonCachedInput = inclusiveInput - subtractable
-        let total = safeAdd(safeAdd(nonCachedInput, output), reasoning)
-        guard nonCachedInput > 0 || cacheRead > 0 || cacheWrite > 0 || output > 0 || reasoning > 0 else {
+        let total = TokenUsage.sumTotal(
+            input: nonCachedInput,
+            cached: cacheRead,
+            cacheCreation: cacheWrite,
+            output: output,
+            reasoning: reasoning
+        )
+        guard total > 0 else {
             return nil
         }
         return TokenUsage(
@@ -340,7 +345,7 @@ enum CopilotUsageProcessing {
     /// OTEL 六列归一化：
     /// - input = 原始输入 − cache_read（OTel 的 input_tokens 含缓存读）；
     /// - cache_write/cache_read 保留独立桶（计价口径，不从 input 重复扣）；
-    /// - total = input + output + reasoning（缓存不计入总量）。
+    /// - total = input + cache_read + cache_write + output + reasoning（含缓存）。
     static func normalizedOTELUsage(_ candidate: ResolvedOTELCandidate) -> TokenUsage {
         normalizedOTELUsage(
             rawInputTokens: candidate.rawInputTokens,
@@ -371,7 +376,13 @@ enum CopilotUsageProcessing {
             cacheCreationInputTokens: cacheWrite,
             outputTokens: output,
             reasoningOutputTokens: reasoning,
-            totalTokens: safeAdd(safeAdd(input, output), reasoning)
+            totalTokens: TokenUsage.sumTotal(
+                input: input,
+                cached: cacheRead,
+                cacheCreation: cacheWrite,
+                output: output,
+                reasoning: reasoning
+            )
         )
     }
 

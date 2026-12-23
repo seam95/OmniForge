@@ -71,7 +71,7 @@ final class PiUsageCollectorTests: XCTestCase {
         XCTAssertEqual(bucket.usage.cacheCreationInputTokens, 50)
         XCTAssertEqual(bucket.usage.outputTokens, 65, "output 拆掉 reasoning 子集：60 + 5")
         XCTAssertEqual(bucket.usage.reasoningOutputTokens, 40)
-        XCTAssertEqual(bucket.usage.totalTokens, 1115, "缓存不计入总量")
+        XCTAssertEqual(bucket.usage.totalTokens, 1365, "六列正交含缓存总量：1010 + 200 + 50 + 65 + 40")
         XCTAssertEqual(store.seenKeys.count, 3, "2 条消息 + 1 个会话 marker")
 
         let cursor = try XCTUnwrap(store.cursors[file.standardizedFileURL.path])
@@ -251,6 +251,30 @@ final class PiUsageCollectorTests: XCTestCase {
 
         XCTAssertEqual(store.totalTokens(), 220)
         XCTAssertEqual(store.conversations(), 2, "两个 session 文件 = 两个会话")
+    }
+
+    func test_skipMagpieProxied_skipsMagpieUpstreamAndKeepsDirect() throws {
+        _ = try writeSession(project: "--tmp-proj--", lines: [
+            sessionLine(id: sessionID),
+            modelChangeLine(model: "deepseek-v4.1-flash", provider: "magpie-pialo"),
+            messageLine(id: "m1", usage: ["input": 500, "output": 50]),
+            messageLine(id: "m2", usage: ["input": 300, "output": 30], model: "claude-opus-5", provider: "magpie-trestle"),
+            messageLine(id: "m3", usage: ["input": 100, "output": 10, "cacheRead": 50], model: "gemini-2.5", provider: "google-ai-ultra"),
+        ])
+        let filtered = PiUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+
+        XCTAssertEqual(store.totalTokens(), 160, "仅保留直连 google-ai-ultra 且含缓存")
+        XCTAssertEqual(store.conversations(), 1)
+        filtered.stop()
     }
 
     // MARK: - 生命周期 / 保护

@@ -44,7 +44,26 @@ final class OpencodeUsageProcessingTests: XCTestCase {
         XCTAssertEqual(totals?.cacheCreationInputTokens, 3)
         XCTAssertEqual(totals?.outputTokens, 20)
         XCTAssertEqual(totals?.reasoningOutputTokens, 5)
-        XCTAssertEqual(totals?.totalTokens, 125, "缓存两列不计入总量")
+        XCTAssertEqual(totals?.totalTokens, 138, "含缓存五列之和：100 + 10 + 3 + 20 + 5")
+    }
+
+    func test_normalizedTotals_subtractsCacheAndReasoningWhenIncluded() {
+        let tokens = OpencodeMessageData.Tokens(
+            input: 1000,
+            output: 100,
+            reasoning: 30,
+            cache: .init(read: 900, write: 0)
+        )
+        let totals = OpencodeUsageProcessing.normalizedTotals(
+            from: tokens,
+            inputIncludesCacheRead: true,
+            outputIncludesReasoning: true
+        )
+        XCTAssertEqual(totals?.inputTokens, 100)
+        XCTAssertEqual(totals?.cachedInputTokens, 900)
+        XCTAssertEqual(totals?.outputTokens, 70)
+        XCTAssertEqual(totals?.reasoningOutputTokens, 30)
+        XCTAssertEqual(totals?.totalTokens, 1100)
     }
 
     func test_normalizedTotals_nilWhenAllZero() {

@@ -113,15 +113,28 @@ struct OpencodeMessageData: Decodable, Equatable {
 enum OpencodeUsageProcessing {
     static let defaultModel = "unknown"
 
-    /// 六列映射（字段互斥，无减法）；全零 → nil。
-    static func normalizedTotals(from tokens: OpencodeMessageData.Tokens?) -> TokenUsage? {
+    /// 六列映射（默认字段互斥；对 `input` 含缓存或 `output` 含推理的 fork 源通过参数拆净）；
+    /// 全零 → nil。
+    static func normalizedTotals(
+        from tokens: OpencodeMessageData.Tokens?,
+        inputIncludesCacheRead: Bool = false,
+        outputIncludesReasoning: Bool = false
+    ) -> TokenUsage? {
         guard let tokens else { return nil }
-        let input = max(0, tokens.input ?? 0)
-        let output = max(0, tokens.output ?? 0)
+        let rawInput = max(0, tokens.input ?? 0)
+        let rawOutput = max(0, tokens.output ?? 0)
         let reasoning = max(0, tokens.reasoning ?? 0)
         let cached = max(0, tokens.cache?.read ?? 0)
         let cacheWrite = max(0, tokens.cache?.write ?? 0)
-        let total = input + output + reasoning
+        let input = inputIncludesCacheRead ? max(0, rawInput - min(rawInput, cached)) : rawInput
+        let output = outputIncludesReasoning ? max(0, rawOutput - min(rawOutput, reasoning)) : rawOutput
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cached,
+            cacheCreation: cacheWrite,
+            output: output,
+            reasoning: reasoning
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

@@ -115,7 +115,7 @@ final class WorkbuddyUsageCollectorTests: XCTestCase {
         XCTAssertEqual(buckets.count, 1)
         XCTAssertEqual(buckets.first?.value.usage.inputTokens, 80, "100 - cached 20")
         XCTAssertEqual(buckets.first?.value.usage.cachedInputTokens, 20)
-        XCTAssertEqual(buckets.first?.value.usage.totalTokens, 90, "缓存不计入总量")
+        XCTAssertEqual(buckets.first?.value.usage.totalTokens, 110, "含缓存总量")
         XCTAssertEqual(buckets.first?.key.model, "deepseek-v4-flash", "模型链 requestModelId 胜出")
     }
 
@@ -152,7 +152,7 @@ final class WorkbuddyUsageCollectorTests: XCTestCase {
         XCTAssertEqual(buckets.count, 1)
         XCTAssertEqual(buckets.first?.value.usage.inputTokens, 700)
         XCTAssertEqual(buckets.first?.value.usage.cachedInputTokens, 300)
-        XCTAssertEqual(buckets.first?.value.usage.totalTokens, 900, "缓存不计入总量")
+        XCTAssertEqual(buckets.first?.value.usage.totalTokens, 1200, "含缓存总量")
         XCTAssertEqual(buckets.first?.value.conversationCount, 1)
     }
 

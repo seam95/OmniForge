@@ -240,6 +240,36 @@ final class ClaudeUsageCollectorTests: XCTestCase {
         XCTAssertTrue(store.seenKeys.isEmpty, "subagents 内 user 行也不写 key")
     }
 
+    func test_skipMagpieProxied_skipsUserLinesAndCountsDirectSessionOnce() throws {
+        store.storeSeenKeys(["xsrc:resp:m_magpie"], asOf: Date())
+        let magpieOnly = [
+            userLine(uuid: "u-magpie"),
+            #"{"type":"assistant","sessionId":"s-magpie","timestamp":"2026-08-22T01:50:04Z","message":{"id":"m_magpie","model":"claude-sonnet-4","usage":{"input_tokens":500,"output_tokens":50}}}"#,
+        ].joined(separator: "\n") + "\n"
+        let mixedDirect = [
+            userLine(uuid: "u-direct-1"),
+            userLine(uuid: "u-direct-2"),
+            #"{"type":"assistant","sessionId":"s-direct","timestamp":"2026-08-22T01:51:04Z","message":{"id":"m_direct_1","model":"claude-sonnet-4","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            #"{"type":"assistant","sessionId":"s-direct","timestamp":"2026-08-22T01:52:04Z","message":{"id":"m_direct_2","model":"claude-sonnet-4","usage":{"input_tokens":30,"output_tokens":10}}}"#,
+        ].joined(separator: "\n") + "\n"
+        try writeFile("magpie-only.jsonl", contents: magpieOnly)
+        try writeFile("direct.jsonl", contents: mixedDirect)
+
+        let filtered = ClaudeUsageCollector(
+            store: store,
+            projectsDirectory: projectsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 160, "跳过命中 xsrc:resp 的 assistant，仅计入直连")
+        XCTAssertEqual(store.conversations(), 1, "跳过 user 行，仅按直连 assistant 所在 session 计 1 次对话")
+        filtered.stop()
+    }
+
     // MARK: - 信号合并
 
     func test_signalsDuringScan_coalesce() {

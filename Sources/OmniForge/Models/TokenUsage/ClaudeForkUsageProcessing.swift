@@ -106,7 +106,13 @@ enum ClaudeForkUsageProcessing {
         let reasoning = min(completionRaw, max(0, rawUsage.completionTokensDetails?.reasoningTokens ?? 0))
         let output = max(0, completionRaw - reasoning)
         let input = max(0, promptTokens - cacheRead - cacheCreation)
-        let total = input + output + reasoning
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cacheRead,
+            cacheCreation: cacheCreation,
+            output: output,
+            reasoning: reasoning
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

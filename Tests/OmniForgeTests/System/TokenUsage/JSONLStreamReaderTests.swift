@@ -110,6 +110,23 @@ final class JSONLStreamReaderTests: XCTestCase {
         XCTAssertEqual(consumed, 0)
     }
 
+    /// 完整超长行（> maxLineBytes 且带换行）：跳过该行并继续消费后续行，游标正常推进。
+    func test_forEachLine_skipsCompleteOverlongLineAndContinues() throws {
+        var payload = Data("{\"ok\":1}\n".utf8)
+        payload.append(Data(repeating: UInt8(ascii: "a"), count: JSONLStreamReader.maxLineBytes + 1024))
+        payload.append(Data("\n{\"ok\":2}\n".utf8))
+        let url = directory.appendingPathComponent("overlong-complete.jsonl")
+        try payload.write(to: url)
+
+        var lines: [String] = []
+        let cursor = JSONLStreamReader.forEachLine(fileURL: url, previous: nil) { line in
+            lines.append(line)
+        }
+
+        XCTAssertEqual(lines, ["{\"ok\":1}", "{\"ok\":2}"])
+        XCTAssertEqual(cursor?.offset, UInt64(payload.count))
+    }
+
     /// 增量语义：游标后续读只拿新增字节。
     func test_forEachLine_incremental() throws {
         let url = try makeFile(name: "inc.jsonl", contents: "one\n")

@@ -111,7 +111,13 @@ enum TraeCnUsageProcessing {
         let cachedInput = min(inputRaw, cacheRead)
         let cacheCreation = min(inputRaw - cachedInput, cacheWrite)
         let input = inputRaw - cachedInput - cacheCreation
-        let total = input + output
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cachedInput,
+            cacheCreation: cacheCreation,
+            output: output,
+            reasoning: 0
+        )
         let model = (row.modelName?.isEmpty == false ? row.modelName! : unknownModel)
         let usage = TokenUsage(
             inputTokens: input,

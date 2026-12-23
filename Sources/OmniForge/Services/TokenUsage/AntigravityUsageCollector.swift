@@ -79,29 +79,39 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
         guard !files.isEmpty else { return }
         loadPersistedSignaturesIfNeeded()
 
+        var changedFiles: [(file: DatabaseFile, signature: FileSignature?)] = []
+        for file in files {
+            let signature = fileSignature(for: file.url)
+            if let signature, fileSignatures[file.url.path] == signature {
+                continue // 未变化：跳过解析（回填后的常态路径，不触碰 seenKeys 表）
+            }
+            changedFiles.append((file, signature))
+        }
+        guard !changedFiles.isEmpty else { return }
+
         let scan = ScanContext(
             provider: provider,
             aggregator: UsageAggregator { [store] key in
                 store.loadBucket(key)
             },
-            seen: store.loadSeenKeys()
+            seen: store.loadSeenKeys(prefixes: ["antigravity:"])
         )
         var pendingSignatures: [String: FileSignature] = [:]
 
-        for file in files {
-            let signature = fileSignature(for: file.url)
-            if let signature, fileSignatures[file.url.path] == signature {
-                continue // 未变化：跳过解析（回填后的常态路径）
-            }
+        for (file, signature) in changedFiles {
             parsedFileCount += 1
             guard let generations = loadGenerations(from: file) else {
                 continue // 坏库/缺表/被锁：静默跳过，不缓存指纹 → 下轮重试
             }
+            let sessionID = file.url.deletingPathExtension().lastPathComponent
+            let sessionMarker = "antigravity:session:\(file.client.rawValue):\(sessionID)"
             for generation in generations {
+                guard scan.markSeen(generation.deduplicationKey) else { continue }
+                let conversationDelta = scan.markSeen(sessionMarker) ? 1 : 0
                 scan.ingest(
-                    dedupKey: generation.deduplicationKey,
+                    dedupKey: nil,
                     usage: generation.usage,
-                    conversationDelta: generation.conversationDelta,
+                    conversationDelta: conversationDelta,
                     model: generation.model,
                     bucketStart: generation.bucketStart
                 )
@@ -111,15 +121,15 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
             }
         }
 
-        let buckets = scan.aggregator.drainTouched()
+        let bucketDeltas = scan.aggregator.drainDeltas()
         let newSeenKeys = scan.drainNewSeen()
-        guard !buckets.isEmpty || !newSeenKeys.isEmpty || !pendingSignatures.isEmpty else {
+        guard !bucketDeltas.isEmpty || !newSeenKeys.isEmpty || !pendingSignatures.isEmpty else {
             return // 无任何变化：不写空事务，保持定时扫描轻量
         }
 
         // 即使本轮无新增桶，也提交指纹：否则首次回填后重启仍会全量重解析。
         var commit = ScanCommit()
-        commit.buckets = buckets
+        commit.bucketDeltas = bucketDeltas
         commit.newSeenKeys = newSeenKeys
         commit.seenAt = Date()
         if !pendingSignatures.isEmpty {
@@ -129,7 +139,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
             try store.commitScan(commit)
             fileSignatures.merge(pendingSignatures) { _, latest in latest }
         } catch {
-            // 提交失败：不推进指纹与去重进度，下一轮重扫重算（桶累计快照幂等）。
+            // 提交失败：不推进指纹与去重进度，下一轮重扫重算。
             print("[AntigravityUsageCollector] commitScan failed, will retry next scan: \(error)")
         }
     }
@@ -173,14 +183,28 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
         return files.sorted { $0.url.path < $1.url.path }
     }
 
-    /// 读取 (size, mtime) 指纹；属性缺失 → nil（不参与跳过缓存，每轮都尝试解析）。
+    /// 读取主 `.db` 与 `-wal` / `-shm` 侧文件的综合 `(size, mtime)` 指纹；
+    /// 主文件属性缺失 → nil（不参与跳过缓存，每轮都尝试解析）。
     private func fileSignature(for url: URL) -> FileSignature? {
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
-              let size = (attributes[.size] as? NSNumber)?.int64Value,
-              let modificationDate = attributes[.modificationDate] as? Date else {
+              let mainSize = (attributes[.size] as? NSNumber)?.int64Value,
+              let mainDate = attributes[.modificationDate] as? Date else {
             return nil
         }
-        return FileSignature(size: size, modifiedAt: modificationDate)
+        var totalSize = mainSize
+        var latestDate = mainDate
+        for suffix in ["-wal", "-shm"] {
+            guard let sideAttrs = try? fileManager.attributesOfItem(atPath: url.path + suffix) else {
+                continue
+            }
+            if let sideSize = (sideAttrs[.size] as? NSNumber)?.int64Value {
+                totalSize += sideSize
+            }
+            if let sideDate = sideAttrs[.modificationDate] as? Date, sideDate > latestDate {
+                latestDate = sideDate
+            }
+        }
+        return FileSignature(size: totalSize, modifiedAt: latestDate)
     }
 
     // MARK: - 只读解析

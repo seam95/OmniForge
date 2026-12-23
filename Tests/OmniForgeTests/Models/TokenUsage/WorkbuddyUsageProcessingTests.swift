@@ -46,7 +46,7 @@ final class WorkbuddyUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage?.usage.inputTokens, 700, "totalInput 含缓存 → 拆分")
         XCTAssertEqual(usage?.usage.cachedInputTokens, 300)
         XCTAssertEqual(usage?.usage.outputTokens, 200)
-        XCTAssertEqual(usage?.usage.totalTokens, 900, "缓存不计入总量")
+        XCTAssertEqual(usage?.usage.totalTokens, 1200, "含缓存总量")
     }
 
     func test_traceUsage_secondsTimestampAdaptive() throws {
@@ -129,7 +129,7 @@ final class WorkbuddyUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage?.cacheCreationInputTokens, 50)
         XCTAssertEqual(usage?.outputTokens, 270, "completion 含 reasoning → 拆分")
         XCTAssertEqual(usage?.reasoningOutputTokens, 30)
-        XCTAssertEqual(usage?.totalTokens, 750 + 270 + 30, "缓存读写不计入总量")
+        XCTAssertEqual(usage?.totalTokens, 750 + 200 + 50 + 270 + 30, "缓存读写计入总量")
         XCTAssertNil(WorkbuddyUsageProcessing.tokenUsage(from: rawUsage()))
         XCTAssertNil(WorkbuddyUsageProcessing.tokenUsage(from: nil))
     }

@@ -242,12 +242,12 @@ final class AntigravityUsageProcessingTests: XCTestCase {
         let record = try XCTUnwrap(AntigravityUsageProcessing.parseGeneration(data: data, sequence: 3))
 
         XCTAssertEqual(record.sequence, 3)
-        XCTAssertEqual(record.usage.inputTokens, 16_154, "input = #1 + #2")
+        XCTAssertEqual(record.usage.inputTokens, 14_836, "input = #2（忽略模型枚举 #1）")
         XCTAssertEqual(record.usage.cachedInputTokens, 7)
         XCTAssertEqual(record.usage.cacheCreationInputTokens, 0)
         XCTAssertEqual(record.usage.outputTokens, 470)
         XCTAssertEqual(record.usage.reasoningOutputTokens, 91)
-        XCTAssertEqual(record.usage.totalTokens, 16_154 + 470 + 91, "缓存不计入 total")
+        XCTAssertEqual(record.usage.totalTokens, 14_836 + 7 + 470 + 91, "total 含缓存且不含模型枚举 #1")
         XCTAssertTrue(record.hasTokenUsage)
         XCTAssertEqual(record.responseID, "resp-1")
         XCTAssertEqual(record.responseModel, "gemini-3.8-flash")
@@ -279,12 +279,12 @@ final class AntigravityUsageProcessingTests: XCTestCase {
         )
         let message = try ProtoMessage(data: data)
         let usage = AntigravityUsageProcessing.tokenUsage(from: message)
-        XCTAssertEqual(usage.inputTokens, 300)
+        XCTAssertEqual(usage.inputTokens, 200, "忽略 #1 模型枚举 ID")
         XCTAssertEqual(usage.cachedInputTokens, 40)
         XCTAssertEqual(usage.cacheCreationInputTokens, 0)
         XCTAssertEqual(usage.outputTokens, 30, "output 取 #9 净额，不取 #3 含 reasoning 值")
         XCTAssertEqual(usage.reasoningOutputTokens, 20)
-        XCTAssertEqual(usage.totalTokens, 300 + 30 + 20)
+        XCTAssertEqual(usage.totalTokens, 200 + 40 + 30 + 20)
     }
 
     func test_tokenUsage_missingUsageMessageIsZero() {
@@ -339,18 +339,18 @@ final class AntigravityUsageProcessingTests: XCTestCase {
         )
         let item = try XCTUnwrap(result.first)
         XCTAssertEqual(result.count, 1)
-        XCTAssertEqual(item.usage.inputTokens, 16_154)
+        XCTAssertEqual(item.usage.inputTokens, 14_836)
         XCTAssertEqual(item.usage.cachedInputTokens, 0)
         XCTAssertEqual(item.usage.outputTokens, 470)
         XCTAssertEqual(item.usage.reasoningOutputTokens, 91)
-        XCTAssertEqual(item.usage.totalTokens, 16_715)
+        XCTAssertEqual(item.usage.totalTokens, 14_836 + 470 + 91)
         XCTAssertEqual(item.model, "gemini-3.8-flash")
         XCTAssertEqual(item.bucketStart.timeIntervalSince1970, sampleBucketStart)
         XCTAssertEqual(
             item.deduplicationKey,
-            "antigravity:cli:768db432-1cb8-4c46-9f50-b8f79a1f59d2:\(sampleResponseID)"
+            "antigravity:cli:\(sampleResponseID)"
         )
-        XCTAssertEqual(item.conversationDelta, 1, "每条有效生成计 1 次会话")
+        XCTAssertEqual(item.conversationDelta, 0, "会话计数由采集器按 session 计 1 次")
     }
 
     // MARK: - 零用量与去重
@@ -361,24 +361,24 @@ final class AntigravityUsageProcessingTests: XCTestCase {
             responseModel: "gemini-3.8-flash"
         )
         let inputOnly = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 1298),
+            usage: AntigravityTestProto.usage(input: 1298),
             responseModel: "gemini-3.7-flash-control"
         )
         let result = makeGenerations(
             [zero, inputOnly],
             fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000)
         )
-        XCTAssertEqual(result.count, 1, "四者全零跳过；仅固定输入非零仍计")
+        XCTAssertEqual(result.count, 1, "四者全零跳过；仅真实输入 #2 非零仍计")
         XCTAssertEqual(result.first?.usage.inputTokens, 1298)
         XCTAssertEqual(result.first?.usage.totalTokens, 1298)
     }
 
     func test_makeGenerations_dedupesSameResponseIDWithinDatabase() {
         let first = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 100, output: 10, responseID: "dup-id")
+            usage: AntigravityTestProto.usage(input: 100, output: 10, responseID: "dup-id")
         )
         let second = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 999, output: 99, responseID: "dup-id")
+            usage: AntigravityTestProto.usage(input: 999, output: 99, responseID: "dup-id")
         )
         let result = makeGenerations(
             [first, second],
@@ -386,11 +386,11 @@ final class AntigravityUsageProcessingTests: XCTestCase {
         )
         XCTAssertEqual(result.count, 1, "同一 DB 内 responseId 重复只计一次")
         XCTAssertEqual(result.first?.usage.inputTokens, 100, "保留首条")
-        XCTAssertEqual(result.first?.deduplicationKey, "antigravity:cli:session-1:dup-id")
+        XCTAssertEqual(result.first?.deduplicationKey, "antigravity:cli:dup-id")
     }
 
     func test_makeGenerations_usesSequenceKeyWhenResponseIDMissing() {
-        let data = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 1298))
+        let data = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 1298))
         let result = makeGenerations(
             [data],
             fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000)
@@ -400,14 +400,14 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_makeGenerations_ideClientPrefixDiffersFromCLI() {
         let data = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 1, responseID: "r1")
+            usage: AntigravityTestProto.usage(input: 1, responseID: "r1")
         )
         let result = makeGenerations(
             [data],
             client: .ide,
             fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000)
         )
-        XCTAssertEqual(result.first?.deduplicationKey, "antigravity:ide:session-1:r1")
+        XCTAssertEqual(result.first?.deduplicationKey, "antigravity:ide:r1")
     }
 
     // MARK: - 时间回退链
@@ -452,8 +452,8 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_timeFallback_stepsByGenerationSequence() throws {
         // 无 responseId 的生成：用 steps.#20.#3 的生成序号匹配。
-        let first = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 10))
-        let second = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 20))
+        let first = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 10))
+        let second = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 20))
         let stepZero = AntigravityTestProto.step(timestamp: (1_700_000_000, 0), generationSequence: 0)
         let stepOne = AntigravityTestProto.step(timestamp: (1_700_003_600, 0), generationSequence: 1)
         let result = makeGenerations([first, second], steps: [stepZero, stepOne])
@@ -464,7 +464,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_timeFallback_conversationCreationWhenStepsMissing() throws {
         let generation = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10, responseID: sampleResponseID)
+            usage: AntigravityTestProto.usage(input: 10, responseID: sampleResponseID)
         )
         let unmatchedStep = AntigravityTestProto.step(timestamp: (1_600_000_000, 0), responseID: "other-id")
         let trajectory = AntigravityTestProto.trajectory(createdAt: (1_792_500_000, 0))
@@ -482,7 +482,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
     }
 
     func test_timeFallback_fileModificationWhenNoOtherSource() throws {
-        let generation = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 10))
+        let generation = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 10))
         let result = makeGenerations(
             [generation],
             fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000)
@@ -498,7 +498,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_usesDirectResponseModel() {
         let data = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             responseModel: "gemini-3.8-flash"
         )
         let result = makeGenerations([data], fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000))
@@ -507,12 +507,12 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_routeLabelFallsBackToLabelMapping() {
         let routeRow = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             responseModel: "gemini-default",
             displayLabel: "Gemini 3.7 Flash (High)"
         )
         let modelRow = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 20),
+            usage: AntigravityTestProto.usage(input: 20),
             responseModel: "gemini-3.7-flash",
             displayLabel: "Gemini 3.7 Flash (High)"
         )
@@ -527,16 +527,16 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_labelMappingWinsOverFileUniqueModel() {
         let labelOnly = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             displayLabel: "Label A"
         )
         let modelA = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 20),
+            usage: AntigravityTestProto.usage(input: 20),
             responseModel: "gemini-x",
             displayLabel: "Label A"
         )
         let modelB = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 30),
+            usage: AntigravityTestProto.usage(input: 30),
             responseModel: "gemini-y",
             displayLabel: "Label B"
         )
@@ -549,16 +549,16 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_ambiguousLabelIsDropped() {
         let labelOnly = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             displayLabel: "Mystery Label"
         )
         let modelA = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 20),
+            usage: AntigravityTestProto.usage(input: 20),
             responseModel: "model-a",
             displayLabel: "Mystery Label"
         )
         let modelB = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 30),
+            usage: AntigravityTestProto.usage(input: 30),
             responseModel: "model-b",
             displayLabel: "Mystery Label"
         )
@@ -571,7 +571,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_knownDisplayNameMapping() {
         let data = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             displayLabel: "Gemini 3.5 Flash (High)"
         )
         let result = makeGenerations([data], fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000))
@@ -580,7 +580,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_knownDisplayNameMappingLowUsesExtraLow() {
         let data = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             displayLabel: "Gemini 3.5 Flash (Low)"
         )
         let result = makeGenerations([data], fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000))
@@ -588,9 +588,9 @@ final class AntigravityUsageProcessingTests: XCTestCase {
     }
 
     func test_modelRecovery_fileUniqueResponseModel() {
-        let labelOnly = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 10))
+        let labelOnly = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 10))
         let modeled = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 20),
+            usage: AntigravityTestProto.usage(input: 20),
             responseModel: "gemini-3.8-flash"
         )
         let result = makeGenerations(
@@ -602,11 +602,11 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_modelRecovery_uniqueFallbackRequiresRecognizedLabels() {
         let unknownLabel = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 10),
+            usage: AntigravityTestProto.usage(input: 10),
             displayLabel: "Mystery Model"
         )
         let modeled = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 20),
+            usage: AntigravityTestProto.usage(input: 20),
             responseModel: "gemini-3.8-flash"
         )
         let result = makeGenerations(
@@ -618,7 +618,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
     }
 
     func test_modelRecovery_unknownWhenNoSignal() {
-        let data = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 10))
+        let data = AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 10))
         let result = makeGenerations([data], fileModificationDate: Date(timeIntervalSince1970: 1_700_000_000))
         XCTAssertEqual(result.first?.model, AntigravityUsageProcessing.defaultModel)
         XCTAssertEqual(AntigravityUsageProcessing.defaultModel, "unknown")
@@ -638,7 +638,7 @@ final class AntigravityUsageProcessingTests: XCTestCase {
 
     func test_makeGenerations_skipsBadBlobsWithoutCrash() throws {
         let good = AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: 100, responseID: "good"),
+            usage: AntigravityTestProto.usage(input: 100, responseID: "good"),
             responseModel: "gemini-3.8-flash"
         )
         let badGeneration = Data([0xFF, 0x00, 0x13, 0x37])

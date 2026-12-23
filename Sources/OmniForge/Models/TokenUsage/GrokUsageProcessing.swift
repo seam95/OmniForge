@@ -159,7 +159,7 @@ enum GrokUsageProcessing {
 
     /// 六列归一化：
     /// grok 的 `inputTokens` 含缓存命中 → 拆分出纯非缓存 input 与 cached；
-    /// total 取「input + output + reasoning」三列之和（缓存不计入，OmniForge 桶语义）。
+    /// total 取五列正交之和（input + cached + output + reasoning，含缓存）。
     static func tokenUsage(from usage: GrokTurnUsage?) -> TokenUsage? {
         guard let usage else { return nil }
         let inputRaw = max(0, usage.inputTokens ?? 0)
@@ -167,14 +167,21 @@ enum GrokUsageProcessing {
         let cached = max(0, usage.cachedReadTokens ?? 0)
         let reasoning = max(0, usage.reasoningTokens ?? 0)
         let input = max(0, inputRaw - cached)
-        guard input + output + reasoning > 0 else { return nil }
+        let total = TokenUsage.sumTotal(
+            input: Int(input),
+            cached: Int(cached),
+            cacheCreation: 0,
+            output: Int(output),
+            reasoning: Int(reasoning)
+        )
+        guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: Int(input),
             cachedInputTokens: Int(cached),
             cacheCreationInputTokens: 0,
             outputTokens: Int(output),
             reasoningOutputTokens: Int(reasoning),
-            totalTokens: Int(input + output + reasoning)
+            totalTokens: total
         )
     }
 

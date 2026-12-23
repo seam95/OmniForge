@@ -71,7 +71,7 @@ final class OmpUsageCollectorTests: XCTestCase {
         pumpUntil { self.collector.scanCount == 1 }
 
         XCTAssertEqual(store.conversations(), 2, "主会话与子代理文件各算 1 个会话")
-        XCTAssertEqual(store.totalTokens(), 190, "父 150 + 子 40（reasoning 是 output 子集，不重复计）")
+        XCTAssertEqual(store.totalTokens(), 205, "父 165（含缓存）+ 子 40（reasoning 是 output 子集，不重复计）")
         let byModel = Dictionary(uniqueKeysWithValues: store.bucketsByKey.values
             .filter { $0.key.provider == .omp }
             .map { ($0.key.model, $0.usage) })
@@ -82,7 +82,7 @@ final class OmpUsageCollectorTests: XCTestCase {
         XCTAssertEqual(parentUsage.cacheCreationInputTokens, 5)
         XCTAssertEqual(parentUsage.outputTokens, 30, "output 拆掉 reasoningTokens：50 - 20")
         XCTAssertEqual(parentUsage.reasoningOutputTokens, 20)
-        XCTAssertEqual(parentUsage.totalTokens, 150)
+        XCTAssertEqual(parentUsage.totalTokens, 165)
         let subagentUsage = try XCTUnwrap(byModel["claude-opus-5"], "子代理无 model_change 时回退消息模型");
         XCTAssertEqual(subagentUsage.outputTokens, 8)
         XCTAssertEqual(subagentUsage.totalTokens, 40)

@@ -44,6 +44,8 @@ struct QoderCNTranscriptEntry: Decodable, Equatable {
         /// 非 Claude 标准字段：部分兼容端点额外输出 reasoning 分项。
         /// 若存在，视为 `output_tokens` 的组成部分（与 Claude-fork rawUsage 语义一致）。
         let reasoningTokens: Int?
+        /// Qoder 国际版 JSONL 将 request_id 写在 usage 对象内。
+        let requestIdSnake: String?
 
         enum CodingKeys: String, CodingKey {
             case inputTokens = "input_tokens"
@@ -51,6 +53,7 @@ struct QoderCNTranscriptEntry: Decodable, Equatable {
             case cacheCreationInputTokens = "cache_creation_input_tokens"
             case cacheReadInputTokens = "cache_read_input_tokens"
             case reasoningTokens = "reasoning_tokens"
+            case requestIdSnake = "request_id"
         }
     }
 
@@ -70,9 +73,8 @@ struct QoderCNTranscriptEntry: Decodable, Equatable {
 
 /// Qoder CN 行解析归一化 — Claude 语义（纯函数）。
 ///
-/// 六列口径：`total = input + output`（reasoning 若存在单列且包含在总量内）；
-/// 缓存读/写只分项展示，不计入 total。
-/// 去重 key：`qoder-cn:<sessionId>:<message.id | requestId>`；无 id 时用「文件内
+/// 六列口径：`total = input + cached + creation + output + reasoning`（全站含缓存口径）。
+/// 去重 key：`<prefix>:<sessionId>:<message.id | requestId>`；无 id 时用「文件内
 /// 绝对字节偏移」兜底（等价行号身份，增量续读与游标丢失重读都稳定）。
 enum QoderCNUsageProcessing {
     static let defaultModel = "qoder-cn-unknown"
@@ -82,15 +84,26 @@ enum QoderCNUsageProcessing {
     // MARK: 六列归一化
 
     /// 六列归一化；全零 → nil（不产生计数）。
-    static func tokenUsage(from entry: QoderCNTranscriptEntry) -> TokenUsage? {
+    /// - Parameter inputIncludesCacheRead: 为 true 时（如 Qoder 国际版 JSONL）先从 `input_tokens` 扣除 `cache_read_input_tokens`。
+    static func tokenUsage(
+        from entry: QoderCNTranscriptEntry,
+        inputIncludesCacheRead: Bool = false
+    ) -> TokenUsage? {
         guard let usage = entry.message?.usage ?? entry.usage else { return nil }
-        let input = max(0, usage.inputTokens ?? 0)
+        let rawInput = max(0, usage.inputTokens ?? 0)
         let cached = max(0, usage.cacheReadInputTokens ?? 0)
         let creation = max(0, usage.cacheCreationInputTokens ?? 0)
+        let input = inputIncludesCacheRead ? max(0, rawInput - min(rawInput, cached)) : rawInput
         let outputRaw = max(0, usage.outputTokens ?? 0)
         let reasoning = min(outputRaw, max(0, usage.reasoningTokens ?? 0))
         let output = max(0, outputRaw - reasoning)
-        let total = input + output + reasoning
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cached,
+            cacheCreation: creation,
+            output: output,
+            reasoning: reasoning
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,
@@ -141,9 +154,10 @@ enum QoderCNUsageProcessing {
 
     // MARK: 去重 key
 
-    /// 助手往返级去重 key：`qoder-cn:<sessionId>:<message.id | requestId>`；
+    /// 助手往返级去重 key：`<prefix>:<sessionId>:<message.id | requestId>`；
     /// 无 id 时用文件内绝对字节偏移兜底（`lineOffset` 为行起始字节）。
     static func deduplicationKey(
+        prefix: String = dedupePrefix,
         sessionID: String,
         messageID: String?,
         requestID: String?,
@@ -151,26 +165,27 @@ enum QoderCNUsageProcessing {
         lineOffset: UInt64
     ) -> String {
         if let id = nonBlank(messageID) {
-            return "\(dedupePrefix):\(sessionID):\(id)"
+            return "\(prefix):\(sessionID):\(id)"
         }
         if let id = nonBlank(requestID) {
-            return "\(dedupePrefix):\(sessionID):\(id)"
+            return "\(prefix):\(sessionID):\(id)"
         }
-        return "\(dedupePrefix):\(sessionID):\(fileIdentity(file)):B\(lineOffset)"
+        return "\(prefix):\(sessionID):\(fileIdentity(file)):B\(lineOffset)"
     }
 
-    /// 会话计数（user 文本行）去重 key：`qoder-cn:u:<sessionId>:<uuid>`；
+    /// 会话计数（user 文本行）去重 key：`<prefix>:u:<sessionId>:<uuid>`；
     /// 无 uuid 时用绝对字节偏移兜底。
     static func userDeduplicationKey(
+        prefix: String = dedupePrefix,
         sessionID: String,
         uuid: String?,
         file: URL,
         lineOffset: UInt64
     ) -> String {
         if let uuid = nonBlank(uuid) {
-            return "\(dedupePrefix):u:\(sessionID):\(uuid)"
+            return "\(prefix):u:\(sessionID):\(uuid)"
         }
-        return "\(dedupePrefix):u:\(sessionID):\(fileIdentity(file)):B\(lineOffset)"
+        return "\(prefix):u:\(sessionID):\(fileIdentity(file)):B\(lineOffset)"
     }
 
     // MARK: - 工具

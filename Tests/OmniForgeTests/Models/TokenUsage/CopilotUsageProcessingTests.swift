@@ -21,7 +21,7 @@ final class CopilotUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage.cacheCreationInputTokens, 20_974)
         XCTAssertEqual(usage.outputTokens, 100)
         XCTAssertEqual(usage.reasoningOutputTokens, 0)
-        XCTAssertEqual(usage.totalTokens, 469, "total = input + output + reasoning，缓存不计入")
+        XCTAssertEqual(usage.totalTokens, 21_443, "total = input + cached + cacheCreation + output + reasoning")
     }
 
     func test_sessionStoreTokenUsage_keepsReasoningSeparateFromOutput() throws {
@@ -37,7 +37,7 @@ final class CopilotUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage.cachedInputTokens, 10)
         XCTAssertEqual(usage.outputTokens, 30)
         XCTAssertEqual(usage.reasoningOutputTokens, 12)
-        XCTAssertEqual(usage.totalTokens, 40 + 30 + 12)
+        XCTAssertEqual(usage.totalTokens, 40 + 10 + 30 + 12)
     }
 
     func test_sessionStoreTokenUsage_clampsWhenCacheExceedsInput() throws {
@@ -52,7 +52,7 @@ final class CopilotUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage.inputTokens, 0, "缓存分项大于输入时非缓存输入归零，不产生负值")
         XCTAssertEqual(usage.cachedInputTokens, 50)
         XCTAssertEqual(usage.cacheCreationInputTokens, 20)
-        XCTAssertEqual(usage.totalTokens, 0)
+        XCTAssertEqual(usage.totalTokens, 70, "含缓存总量：0 + 50 + 20")
     }
 
     func test_sessionStoreTokenUsage_returnsNilWhenAllColumnsZero() {
@@ -159,7 +159,7 @@ final class CopilotUsageProcessingTests: XCTestCase {
         XCTAssertEqual(event.usage.cacheCreationInputTokens, 10)
         XCTAssertEqual(event.usage.outputTokens, 20)
         XCTAssertEqual(event.usage.reasoningOutputTokens, 5)
-        XCTAssertEqual(event.usage.totalTokens, 60 + 20 + 5)
+        XCTAssertEqual(event.usage.totalTokens, 60 + 30 + 10 + 20 + 5)
         XCTAssertEqual(event.bucketStart.timeIntervalSince1970, 1_782_909_000, "UTC 半小时桶")
         XCTAssertEqual(event.deduplicationKey, "copilot:session-1:event:7")
         XCTAssertEqual(event.conversationDelta, 1)
@@ -266,7 +266,7 @@ final class CopilotUsageProcessingTests: XCTestCase {
         XCTAssertEqual(event.usage.cacheCreationInputTokens, 0)
         XCTAssertEqual(event.usage.outputTokens, 20)
         XCTAssertEqual(event.usage.reasoningOutputTokens, 5)
-        XCTAssertEqual(event.usage.totalTokens, 60 + 20 + 5)
+        XCTAssertEqual(event.usage.totalTokens, 60 + 40 + 20 + 5)
         XCTAssertEqual(event.bucketStart.timeIntervalSince1970, 1_775_934_000)
         XCTAssertEqual(event.deduplicationKey, "copilot:conv-1:span:trace-1:span-1")
         XCTAssertEqual(event.conversationDelta, 1)

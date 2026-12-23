@@ -317,6 +317,55 @@ final class GRDBUsageStore: UsageStoring {
         }
     }
 
+    func loadSeenKeys(prefixes: [String]) -> Set<String> {
+        guard !prefixes.isEmpty else { return loadSeenKeys() }
+        guard let databaseQueue else { return [] }
+        do {
+            return try databaseQueue.read { db in
+                var result = Set<String>()
+                for prefix in prefixes where !prefix.isEmpty {
+                    if let upper = Self.prefixUpperBound(for: prefix) {
+                        let keys = try String.fetchAll(
+                            db,
+                            sql: "SELECT key FROM message_seen WHERE key >= ? AND key < ?",
+                            arguments: [prefix, upper]
+                        )
+                        result.formUnion(keys)
+                    } else {
+                        let escaped = prefix
+                            .replacingOccurrences(of: "\\", with: "\\\\")
+                            .replacingOccurrences(of: "%", with: "\\%")
+                            .replacingOccurrences(of: "_", with: "\\_")
+                        let keys = try String.fetchAll(
+                            db,
+                            sql: "SELECT key FROM message_seen WHERE key LIKE ? ESCAPE '\\'",
+                            arguments: [escaped + "%"]
+                        )
+                        result.formUnion(keys)
+                    }
+                }
+                return result
+            }
+        } catch {
+            print("[GRDBUsageStore] loadSeenKeys(prefixes:) failed: \(error)")
+            return []
+        }
+    }
+
+    /// 构造 UTF-8 字典序上的排他上界字符串（走 `message_seen(key)` 主键 B-Tree 范围扫描）。
+    private static func prefixUpperBound(for prefix: String) -> String? {
+        var bytes = Array(prefix.utf8)
+        while let last = bytes.last {
+            if last < 0xFF {
+                bytes[bytes.count - 1] = last + 1
+                // 仅在仍为合法 UTF-8 标量序列时使用范围查询，否则回退 LIKE。
+                return String(bytes: bytes, encoding: .utf8)
+            }
+            bytes.removeLast()
+        }
+        return nil
+    }
+
     func storeSeenKeys(_ keys: Set<String>, asOf date: Date) {
         guard let databaseQueue else { return }
         do {
@@ -527,6 +576,27 @@ final class GRDBUsageStore: UsageStoring {
             for state in commit.buckets {
                 try Self.insertBucket(state, in: db)
             }
+            for delta in commit.bucketDeltas {
+                let row = try Row.fetchOne(
+                    db,
+                    sql: """
+                    SELECT * FROM usage_buckets
+                    WHERE provider = ? AND model = ? AND bucket_start = ?
+                    """,
+                    arguments: [
+                        delta.key.provider.rawValue,
+                        delta.key.model,
+                        delta.key.bucketStart.timeIntervalSince1970,
+                    ]
+                )
+                let current = row.map(Self.makeBucketState) ?? .empty(delta.key)
+                let merged = UsageBucketState(
+                    key: delta.key,
+                    usage: current.usage.clampedAdding(delta.usage),
+                    conversationCount: max(0, current.conversationCount + delta.conversationCount)
+                )
+                try Self.insertBucket(merged, in: db)
+            }
             for (path, cursor) in commit.cursors {
                 try db.execute(
                     sql: """
@@ -686,6 +756,15 @@ final class GRDBUsageStore: UsageStoring {
                 t.column("modified_at", .double).notNull()
                 t.primaryKey(["provider", "path"])
             }
+        }
+        // 2026-12-23：总量口径统一恢复含缓存 + 接入 Magpie + 修复 ZCode/Antigravity/Qoder/Pi 等
+        // 历史偏差，一次性清空 5 张用量表，升级后由各采集器按新口径全量重算重建干净账本。
+        migrator.registerMigration("resetForInclusiveCacheAndMagpieRebuild_20261223") { db in
+            try db.execute(sql: "DELETE FROM usage_buckets")
+            try db.execute(sql: "DELETE FROM message_seen")
+            try db.execute(sql: "DELETE FROM file_cursors")
+            try db.execute(sql: "DELETE FROM provider_message_state")
+            try db.execute(sql: "DELETE FROM file_signatures")
         }
         return migrator
     }

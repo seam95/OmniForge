@@ -23,16 +23,19 @@ final class ClaudeUsageCollector: JSONLUsageCollectorBase {
     }
 
     private let projectsDirectory: URL
+    private let skipMagpieProxied: Bool
 
     init(
         store: UsageStoring,
         projectsDirectory: URL = ClaudeUsageCollector.defaultProjectsDirectory,
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.projectsDirectory = projectsDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         super.init(
             provider: .claude,
             store: store,
@@ -48,6 +51,8 @@ final class ClaudeUsageCollector: JSONLUsageCollectorBase {
     }
 
     override var primaryWatchDirectory: URL? { projectsDirectory }
+
+    override var shortCircuitsUnchangedFiles: Bool { true }
 
     override func enumerateFiles() -> [URL] {
         JSONLUsageCollectorBase.enumerateFiles(in: projectsDirectory, fileManager: fileManager) {
@@ -72,18 +77,38 @@ final class ClaudeUsageCollector: JSONLUsageCollectorBase {
                   let bucketStart = ClaudeUsageProcessing.bucketStart(from: entry.timestamp) else {
                 return
             }
+            let crossSourceKey = entry.message?.id.flatMap { id -> String? in
+                id.isEmpty ? nil : "xsrc:resp:\(id)"
+            }
+            if skipMagpieProxied, let crossSourceKey, scan.isSeen(crossSourceKey) {
+                return
+            }
             // 无 message.id 的行不给去重保护，照常计数。
+            let dedupKey = ClaudeUsageProcessing.deduplicationKey(
+                messageID: entry.message?.id,
+                requestID: entry.requestId
+            )
+            if let dedupKey, !scan.markSeen(dedupKey) {
+                return
+            }
+            if skipMagpieProxied, let crossSourceKey {
+                _ = scan.markSeen(crossSourceKey)
+            }
+            let conversationDelta: Int
+            if skipMagpieProxied {
+                let sessionKey = entry.sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? file.path
+                conversationDelta = scan.markSeen("claude:session:\(sessionKey)") ? 1 : 0
+            } else {
+                conversationDelta = 0
+            }
             scan.ingest(
-                dedupKey: ClaudeUsageProcessing.deduplicationKey(
-                    messageID: entry.message?.id,
-                    requestID: entry.requestId
-                ),
+                dedupKey: nil,
                 usage: usage,
-                conversationDelta: 0,
+                conversationDelta: conversationDelta,
                 model: ClaudeUsageProcessing.modelName(entry.message?.model ?? entry.model),
                 bucketStart: bucketStart
             )
-        } else if entry.type == "user", !file.pathComponents.contains("subagents") {
+        } else if entry.type == "user", !skipMagpieProxied, !file.pathComponents.contains("subagents") {
             processUserLine(entry, scan: scan)
         }
     }

@@ -24,11 +24,19 @@ struct PiSessionRecord: Decodable, Equatable {
     let message: PiMessage?
 }
 
-/// 单条消息 — 只声明角色/模型/用量字段；正文内容不在解析范围内。
+/// 单条消息 — 只声明角色/模型/上游 provider/用量字段；正文内容不在解析范围内。
 struct PiMessage: Decodable, Equatable {
     let role: String?
     let model: String?
+    let provider: String?
     let usage: PiTokenUsage?
+
+    init(role: String? = nil, model: String? = nil, provider: String? = nil, usage: PiTokenUsage? = nil) {
+        self.role = role
+        self.model = model
+        self.provider = provider
+        self.usage = usage
+    }
 }
 
 /// Pi 系 usage 块 — camelCase：
@@ -49,13 +57,9 @@ struct PiTokenUsage: Decodable, Equatable {
 
 /// Pi / Oh My Pi 行解析归一化 — 纯函数；会话/模型归属、六列映射、去重 key、半小时桶。
 ///
-/// 口径说明（与 tokscale 的差异）：
-/// - Pi 自身 usage.totalTokens = input + output + cacheRead + cacheWrite（不含 reasoning）；
-/// - tokscale 的 total 含 cache、且因 reasoning 是 output 子集而置 0，避免重复计；
-/// - 本仓库六列口径为 total = input + output + reasoning，缓存读写单列存储但不计入 total（SPEC 4.2）。
-///   因此这里把 reasoning 从 output 中拆出（output = max(0, rawOutput - reasoning)），
-///   与 DSH/ClaudeFork 的「从父列拆子列」一致：total 等价于 input + rawOutput，与 Pi 自身
-///   totalTokens 扣除缓存后的金额对账一致，也不会重复计入。
+/// 口径说明：
+/// - 六列口径为 `total = input + cacheRead + cacheWrite + output + reasoning`（全站含缓存口径）；
+/// - reasoning 是 output 的子集，拆出后 output 存净额、total 与 Pi 自身 totalTokens 对账一致且不重复计。
 enum PiUsageProcessing {
     static let defaultModel = "unknown"
 
@@ -96,11 +100,11 @@ enum PiUsageProcessing {
 
     // MARK: 六列归一化
 
-    /// assistant usage → 六列；无有效新增 token 返回 nil（不产生计数）。
+    /// assistant usage → 六列；无有效 token 返回 nil（不产生计数）。
     ///
-    /// 映射（SPEC 4.2）：input=usage.input、cached=cacheRead、cacheCreation=cacheWrite、
-    /// output=usage.output（先扣除 reasoning 子集）、reasoning=usage.reasoning/reasoningTokens、
-    /// total=input+output+reasoning（缓存不计入）。
+    /// 映射：input=usage.input、cached=cacheRead、cacheCreation=cacheWrite、
+    /// output=max(0, usage.output - reasoning)、reasoning=usage.reasoning/reasoningTokens、
+    /// total=input+cached+cacheCreation+output+reasoning。
     static func tokenUsage(from usage: PiTokenUsage?) -> TokenUsage? {
         guard let usage else { return nil }
         let input = max(0, usage.input ?? 0)
@@ -111,7 +115,13 @@ enum PiUsageProcessing {
         let outputRaw = max(0, usage.output ?? 0)
         // reasoning 是 output 的子集：拆出后六列自洽，total 不重复计。
         let output = max(0, outputRaw - reasoning)
-        let total = input + output + reasoning
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cached,
+            cacheCreation: cacheCreation,
+            output: output,
+            reasoning: reasoning
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

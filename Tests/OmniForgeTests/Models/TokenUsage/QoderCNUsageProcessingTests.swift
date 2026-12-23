@@ -32,7 +32,7 @@ final class QoderCNUsageProcessingTests: XCTestCase {
         XCTAssertEqual(usage?.cacheCreationInputTokens, 30)
         XCTAssertEqual(usage?.outputTokens, 50)
         XCTAssertEqual(usage?.reasoningOutputTokens, 0)
-        XCTAssertEqual(usage?.totalTokens, 150, "缓存读写不计入总量")
+        XCTAssertEqual(usage?.totalTokens, 380, "缓存读写计入总量")
     }
 
     func test_tokenUsage_rootUsageFallback() throws {

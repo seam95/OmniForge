@@ -138,6 +138,7 @@ extension TokenUsageProvider {
         case .copilot: return nil
         case .qoderCN: return ProviderLogoAssets.qoder
         case .ollamaCloud: return ProviderLogoAssets.ollama
+        case .magpie: return nil
         }
     }
 }

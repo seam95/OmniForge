@@ -20,7 +20,13 @@ enum QoderUsageProcessing {
         let cachedInt = min(promptInt, Int(cachedRaw))
         let output = Int(completion)
         let input = max(0, promptInt - cachedInt)
-        let total = input + output
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cachedInt,
+            cacheCreation: 0,
+            output: output,
+            reasoning: 0
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

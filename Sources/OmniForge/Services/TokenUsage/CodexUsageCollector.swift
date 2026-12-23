@@ -59,6 +59,7 @@ final class CodexUsageCollector: UsageCollecting {
     private let store: UsageStoring
     private let sessionsDirectory: URL
     private let archivedDirectory: URL
+    private let skipMagpieProxied: Bool
     private let fileManager: FileManager
     private let scheduler: RepeatingScheduling
     private let watcher: DirectoryWatching
@@ -76,6 +77,7 @@ final class CodexUsageCollector: UsageCollecting {
         store: UsageStoring,
         sessionsDirectory: URL = CodexUsageCollector.defaultSessionsDirectory(),
         archivedDirectory: URL = CodexUsageCollector.defaultArchivedDirectory(),
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
@@ -84,6 +86,7 @@ final class CodexUsageCollector: UsageCollecting {
         self.store = store
         self.sessionsDirectory = sessionsDirectory
         self.archivedDirectory = archivedDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         self.fileManager = fileManager
         self.scheduler = scheduler
         self.watcher = watcher
@@ -194,20 +197,71 @@ final class CodexUsageCollector: UsageCollecting {
         guard !files.isEmpty else { return }
 
         var cursors = store.loadCursors()
+        var zstSignatures = store.loadFileSignatures(provider: .codex)
+        var pendingSignatures: [String: UsageFileSignature] = [:]
+
+        // 快速预检：无新增/变化文件时直接短路，不加载 seenKeys。
+        let hasPendingWork = files.contains { fileURL in
+            if fileURL.pathExtension.lowercased() == "zst" {
+                guard let sig = Self.fileSignature(of: fileURL, fileManager: fileManager) else { return true }
+                return zstSignatures[fileURL.path] != sig
+            }
+            guard let cursor = cursors[fileURL.path] else { return true }
+            guard let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+                  let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+                return true
+            }
+            return cursor.inode != inode || cursor.offset != size
+        }
+        guard hasPendingWork else { return }
+
         var seen = store.loadSeenKeys()
         var newSeen = Set<String>()
         let aggregator = UsageAggregator { [store] key in
             store.loadBucket(key)
         }
         let decoder = JSONDecoder()
-        // 原子提交（审查 R14，对齐 JSONLUsageCollectorBase）：桶/游标/新见 key
-        // 同一事务落库；提交失败不推进任何进度，下轮从旧游标重读重算——
-        // 此前游标先落库、桶写入失败时该段增量永久丢失。
+        // 原子提交（审查 R14）：桶增量/游标/新见 key/zst 指纹同一事务落库。
         var commit = ScanCommit()
         // 本轮扫描到的、采集时间最新的服务端限额快照（与文件扫描顺序无关）。
         var latestRateLimit: ProviderUsageLimits?
 
         for fileURL in files {
+            if fileURL.pathExtension.lowercased() == "zst" {
+                let signature = Self.fileSignature(of: fileURL, fileManager: fileManager)
+                if let signature, zstSignatures[fileURL.path] == signature {
+                    continue
+                }
+                guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+                      data.count <= ZstdFrameDecoder.maxCompressedBytes else {
+                    continue
+                }
+                let decoded = ZstdFrameDecoder.decodeIncrement(data, maxDecodedBytes: 128 * 1024 * 1024)
+                guard !decoded.text.isEmpty else { continue }
+                var state = FileScanState(
+                    model: "",
+                    sessionID: Self.sessionIDFromPath(fileURL),
+                    filePath: fileURL.path,
+                    isStreamStart: true
+                )
+                for line in decoded.text.split(separator: "\n", omittingEmptySubsequences: false) {
+                    processLine(
+                        String(line),
+                        decoder: decoder,
+                        aggregator: aggregator,
+                        seen: &seen,
+                        newSeen: &newSeen,
+                        state: &state,
+                        latestRateLimit: &latestRateLimit
+                    )
+                }
+                if let signature, !decoded.stoppedOnError {
+                    pendingSignatures[fileURL.path] = signature
+                }
+                continue
+            }
+
             let cursor = cursors[fileURL.path]
             guard let outcome = JSONLStreamReader.read(
                 fileURL: fileURL,
@@ -220,6 +274,7 @@ final class CodexUsageCollector: UsageCollecting {
             var state = FileScanState(
                 model: cursor?.model ?? "",
                 sessionID: Self.sessionIDFromPath(fileURL),
+                filePath: fileURL.path,
                 isStreamStart: cursor == nil || outcome.reset
             )
             for line in outcome.lines {
@@ -244,15 +299,19 @@ final class CodexUsageCollector: UsageCollecting {
             rateLimitSink(latestRateLimit)
         }
 
-        commit.buckets = aggregator.drainTouched()
+        commit.bucketDeltas = aggregator.drainDeltas()
         commit.newSeenKeys = newSeen
-        // seen_at = 首次实际看见时间；只写新见 key，避免每次扫描把全量 10 万级
+        // seen_at = 首次实际看见时间；只写新见 key，避免每次扫描把全量
         // key 的 seen_at 整体重写——否则截断退化、LRU 语义失真（参考 #09 评审 H4）。
         commit.seenAt = Date()
+        if !pendingSignatures.isEmpty {
+            commit.fileSignatureUpdates = [.codex: pendingSignatures]
+        }
 
         do {
             try store.commitScan(commit)
             seen.formUnion(newSeen)
+            zstSignatures.merge(pendingSignatures) { _, latest in latest }
         } catch {
             // 提交失败：内存进度随本轮丢弃，下轮重扫重算。
             print("[UsageCollector] codex commitScan failed, will rescan from last committed cursors: \(error)")
@@ -320,15 +379,36 @@ final class CodexUsageCollector: UsageCollecting {
                 total: resource.totalTokenUsage
             )
             state.advanceTotal(resource.totalTokenUsage)
+            // 若启用 Magpie 优先且该会话已由 Magpie 记账（或 model_provider 含 magpie），
+            // 仅跳过 token 入桶（限额快照已在上方提前提取，不受影响）。
+            if skipMagpieProxied {
+                if (state.fallbackModel ?? "").lowercased().contains("magpie") {
+                    return
+                }
+                if let sessionID = state.sessionID, !sessionID.isEmpty {
+                    let crossKey = "xsrc:codex-session:\(sessionID)"
+                    if seen.contains(crossKey) || newSeen.contains(crossKey) {
+                        return
+                    }
+                }
+            }
             if let key {
                 guard !seen.contains(key), !newSeen.contains(key) else {
                     return // 已见事件：不重复计数
                 }
                 newSeen.insert(key)
             }
+            let sessionMarker = "codex:session:\(state.sessionID ?? state.filePath)"
+            let conversationDelta: Int
+            if !seen.contains(sessionMarker) && !newSeen.contains(sessionMarker) {
+                newSeen.insert(sessionMarker)
+                conversationDelta = 1
+            } else {
+                conversationDelta = 0
+            }
             aggregator.ingest(
                 usage: delta,
-                conversationDelta: 0,
+                conversationDelta: conversationDelta,
                 key: UsageBucketKey(
                     provider: provider,
                     model: CodexUsageProcessing.modelName(state.currentModel),
@@ -342,7 +422,7 @@ final class CodexUsageCollector: UsageCollecting {
 
     // MARK: - 文件枚举
 
-    /// 递归收集 `rollout-*.jsonl`（sessions / archived_sessions 深目录），按路径稳定排序。
+    /// 递归收集 `rollout-*.jsonl` 与 `rollout-*.jsonl.zst`（sessions / archived_sessions 深目录），按路径稳定排序。
     static func enumerateRolloutFiles(in directory: URL, fileManager: FileManager) -> [URL] {
         guard let enumerator = fileManager.enumerator(
             at: directory,
@@ -351,13 +431,24 @@ final class CodexUsageCollector: UsageCollecting {
         ) else { return [] }
         var files: [URL] = []
         for case let url as URL in enumerator {
-            guard url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") else {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("rollout-"),
+                  name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst") else {
                 continue
             }
             // 统一解析符号链接前缀（/var → /private/var），保证游标 key 稳定。
             files.append(url.standardizedFileURL)
         }
         return files.sorted { $0.path < $1.path }
+    }
+
+    private static func fileSignature(of url: URL, fileManager: FileManager) -> UsageFileSignature? {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              let modifiedAt = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return UsageFileSignature(size: size, modifiedAt: modifiedAt)
     }
 
     /// 文件名中的会话 uuid 兜底（对齐 rolloutSessionIdFromPath；session_meta 通常优先）。
@@ -402,6 +493,8 @@ extension CodexUsageCollector {
         /// turn_context 未见时的模型兜底（session_meta.model_provider）。
         var fallbackModel: String?
         var sessionID: String?
+        /// 文件路径兜底（无 sessionID 时用于会话计数 key）。
+        var filePath: String = ""
         /// 本次扫描是否从文件头部开始（无游标 / inode 变化 / 截断重读）。
         var isStreamStart: Bool
         /// 本文件内最近一次 token_count 的 total_token_usage（差值基线）。

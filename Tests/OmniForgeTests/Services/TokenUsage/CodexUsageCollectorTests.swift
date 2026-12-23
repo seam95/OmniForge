@@ -1,4 +1,5 @@
 import Foundation
+import libzstd
 import XCTest
 @testable import OmniForge
 
@@ -292,11 +293,11 @@ final class CodexUsageCollectorTests: XCTestCase {
 
         XCTAssertEqual(backfillStates, [true, false], "首次扫描经历回填中 → 完成")
         XCTAssertEqual(usageChanges, 1)
-        XCTAssertEqual(store.totalTokens(), 52, "两条 last 事件（25+5=30 与 22）cached 减法后合计 52")
+        XCTAssertEqual(store.totalTokens(), 57, "两条 last 事件（25+5+5=35 与 22）含缓存合计 57")
         let bucket = store.bucketsByKey.first { $0.value.key.model == "gpt-5-codex" }?.value
         XCTAssertEqual(bucket?.usage.inputTokens, 25 + 20, "i1 = max(0, 30-5) = 25；i2 = 20")
         XCTAssertEqual(bucket?.usage.cachedInputTokens, 5)
-        XCTAssertEqual(bucket?.usage.totalTokens, 52)
+        XCTAssertEqual(bucket?.usage.totalTokens, 57)
 
         let stored = store.cursors[file.standardizedFileURL.path]
         XCTAssertNotNil(stored)
@@ -306,7 +307,7 @@ final class CodexUsageCollectorTests: XCTestCase {
             tokenCountLine(last: usageDict(input: 30, cached: 5, output: 5, total: 40), total: usageDict(input: 30, cached: 5, output: 5, total: 40)),
             tokenCountLine(last: usageDict(input: 20, output: 2, total: 22), total: usageDict(input: 50, cached: 5, output: 7, total: 62), timestamp: "2026-08-22T01:55:00Z"),
         ]).utf8.count), "游标停在文件末尾（只读新增）")
-        XCTAssertEqual(store.seenKeys.count, 2, "两条 token_count 事件写入去重 key")
+        XCTAssertEqual(store.seenKeys.count, 3, "两条 token_count 事件 + 1 个会话 marker")
         XCTAssertEqual(watcher.watchedURL, sessionsDir)
         XCTAssertTrue(watcher.isWatching)
         XCTAssertEqual(scheduler.lastInterval, CodexUsageCollector.defaultScanInterval, "5 分钟兜底")
@@ -321,7 +322,7 @@ final class CodexUsageCollectorTests: XCTestCase {
         collector.start()
         collector.waitForIdle()
         pumpUntil { self.collector.scanCount == 1 }
-        XCTAssertEqual(store.totalTokens(), 55, "cached 减法后 input 50 + output 5 = 55（缓存不计入总量）")
+        XCTAssertEqual(store.totalTokens(), 65, "cached 减法后正交含缓存：input 50 + cached 10 + output 5 = 65")
     }
 
     // MARK: - 增量 / 去重 / 截断
@@ -402,9 +403,9 @@ final class CodexUsageCollectorTests: XCTestCase {
         let bucket = try XCTUnwrap(store.bucketsByKey.first { $0.value.key.model == "gpt-5.2-codex" }?.value)
         XCTAssertEqual(bucket.usage.inputTokens, 20, "input = max(0, 100-80)")
         XCTAssertEqual(bucket.usage.cachedInputTokens, 80)
-        XCTAssertEqual(bucket.usage.totalTokens, 30, "20 + 0 + 0 + 10，缓存不计入总量")
-        XCTAssertEqual(store.totalTokens(), 30)
-        XCTAssertEqual(store.seenKeys.count, 1)
+        XCTAssertEqual(bucket.usage.totalTokens, 110, "20 + 80 + 0 + 10，含缓存总量不重复计入")
+        XCTAssertEqual(store.totalTokens(), 110)
+        XCTAssertEqual(store.seenKeys.count, 2, "1 条事件 + 1 个会话 marker")
         XCTAssertNotNil(store.cursors[gpt.standardizedFileURL.path])
     }
 
@@ -440,7 +441,7 @@ final class CodexUsageCollectorTests: XCTestCase {
         collector.waitForIdle()
         pumpUntil { self.collector.scanCount == 1 }
         XCTAssertEqual(store.totalTokens(), 200, "session 与 archived 同流事件只计一次（跨文件去重）")
-        XCTAssertEqual(store.seenKeys.count, 1)
+        XCTAssertEqual(store.seenKeys.count, 2, "1 条事件 + 1 个会话 marker")
     }
 
     func test_scan_ignoresNonRolloutJsonl_andBadLines() throws {
@@ -541,6 +542,86 @@ final class CodexUsageCollectorTests: XCTestCase {
         XCTAssertEqual(realCollector.scanCount, 0, "测试进程下默认目录采集器不启动扫描")
         XCTAssertNil(store.cursors.first, "不写入任何游标")
         realCollector.stop()
+    }
+
+    func test_zstRollout_isDecodedAndSkippedByFileSignature() throws {
+        let sessionID = "33333333-2222-3333-4444-555555555555"
+        let text = readLines([
+            sessionMetaLine(id: sessionID),
+            turnContextLine(model: "gpt-5.2-codex"),
+            tokenCountLine(
+                last: usageDict(input: 100, cached: 80, output: 10, total: 110),
+                total: usageDict(input: 100, cached: 80, output: 10, total: 110)
+            ),
+        ])
+        let zstURL = archivedDir.appendingPathComponent("rollout-2026-08-22-\(sessionID).jsonl.zst")
+        try zstdCompress(text).write(to: zstURL)
+
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+
+        XCTAssertEqual(store.totalTokens(), 110, "zst 归档正确解压并按含缓存总量入桶")
+        XCTAssertEqual(store.totalConversations(), 1)
+        XCTAssertNotNil(store.loadFileSignatures(provider: .codex)[zstURL.standardizedFileURL.path])
+
+        // 清空 seenKeys 后重扫：若未走指纹短路会再次计入导致翻倍。
+        store.seenKeys.removeAll()
+        watcher.simulateChange()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 2 }
+        XCTAssertEqual(store.totalTokens(), 110, "未变更的 zst 命中指纹短路，不重复解压入桶")
+    }
+
+    func test_skipMagpieProxied_skipsTokenButKeepsRateLimitSnapshot() throws {
+        let sessionID = "44444444-2222-3333-4444-555555555555"
+        store.seenKeys.insert("xsrc:codex-session:\(sessionID)")
+        try writeRollout(
+            sessionsDir,
+            name: "rollout-2026-08-22-\(sessionID).jsonl",
+            contents: readLines([
+                sessionMetaLine(id: sessionID, provider: "openai"),
+                turnContextLine(model: "gpt-5-codex"),
+                tokenCountLine(
+                    last: usageDict(input: 100, cached: 50, output: 20, total: 120),
+                    total: usageDict(input: 100, cached: 50, output: 20, total: 120),
+                    rateLimits: rateLimits(usedPercent: 55)
+                ),
+            ])
+        )
+        var submitted: [ProviderUsageLimits] = []
+        let filtered = CodexUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            archivedDirectory: archivedDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.rateLimitSink = { submitted.append($0) }
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+
+        XCTAssertEqual(store.totalTokens(), 0, "命中 xsrc:codex-session 时跳过 token 入桶")
+        XCTAssertEqual(submitted.first?.windows[.session]?.usedPercent, 55, "限额快照仍保留")
+        filtered.stop()
+    }
+
+    private func zstdCompress(_ text: String) -> Data {
+        let input = Data(text.utf8)
+        let bound = ZSTD_compressBound(input.count)
+        var output = [UInt8](repeating: 0, count: bound)
+        let written: Int = input.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { destination in
+                Int(ZSTD_compress(destination.baseAddress, destination.count, source.baseAddress, source.count, 3))
+            }
+        }
+        guard ZSTD_isError(written) == 0, written > 0 else {
+            XCTFail("zstd compress failed")
+            return Data()
+        }
+        return Data(output[0..<written])
     }
 
     // MARK: - 生命周期

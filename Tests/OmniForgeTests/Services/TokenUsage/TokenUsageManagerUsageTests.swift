@@ -60,6 +60,39 @@ final class TokenUsageManagerUsageTests: XCTestCase {
         XCTAssertFalse(manager.usageBackfilling)
     }
 
+    func test_start_waitsForMagpieBackfillBeforeStartingOtherCollectors() {
+        let magpie = FakeUsageCollector(provider: .magpie)
+        let pi = FakeUsageCollector(provider: .pi)
+        let claude = FakeUsageCollector(provider: .claude)
+        let manager = makeManager(
+            store: FakeUsageStore(),
+            collectors: [.magpie: magpie, .pi: pi, .claude: claude]
+        )
+        manager.start()
+        XCTAssertEqual(magpie.startCount, 1, "Magpie 先启动")
+        XCTAssertEqual(pi.startCount, 0, "Magpie 回填完成前其他采集器挂起")
+        XCTAssertEqual(claude.startCount, 0)
+
+        magpie.simulateBackfill(true)
+        XCTAssertEqual(pi.startCount, 0)
+
+        magpie.simulateBackfill(false)
+        XCTAssertEqual(pi.startCount, 1, "Magpie 首轮回填完成后启动其他采集器")
+        XCTAssertEqual(claude.startCount, 1)
+
+        // 重复通知不重复启动。
+        magpie.simulateBackfill(false)
+        XCTAssertEqual(pi.startCount, 1)
+
+        // 停用后重新启动：Magpie 已完成过回填，不得让其余采集器挂起不启。
+        manager.stop()
+        manager.start()
+        XCTAssertEqual(magpie.startCount, 2)
+        XCTAssertEqual(pi.startCount, 2)
+        XCTAssertEqual(claude.startCount, 2)
+        manager.stop()
+    }
+
     func test_start_refreshesUsageSnapshotFromStore() {
         let store = FakeUsageStore()
         store.upsertBucket(todayBuckets(total: 128_400, conversations: 3))

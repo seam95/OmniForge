@@ -168,6 +168,14 @@ class FakeUsageStore: UsageStoring {
         for bucket in commit.buckets {
             upsertBucket(bucket)
         }
+        for delta in commit.bucketDeltas {
+            let current = loadBucket(delta.key) ?? .empty(delta.key)
+            upsertBucket(UsageBucketState(
+                key: delta.key,
+                usage: current.usage.clampedAdding(delta.usage),
+                conversationCount: max(0, current.conversationCount + delta.conversationCount)
+            ))
+        }
         for (path, cursor) in commit.cursors {
             cursors[path] = cursor
         }

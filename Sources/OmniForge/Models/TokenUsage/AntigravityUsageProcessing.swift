@@ -54,10 +54,7 @@ struct AntigravityGeneration: Equatable {
     var bucketStart: Date
     /// 跨扫描去重 key（由采集器写入 seen keys）。
     var deduplicationKey: String
-    /// 会话计数增量：每条有效生成计 1。
-    ///
-    /// 口径说明：Antigravity 没有独立「会话」表可计数，一次生成 = 一次模型调用；
-    /// 与其它本地采集器「每轮对话计 1」的口径对齐，这里按生成条数计。
+    /// 会话计数增量：由采集器按 session 首次入桶计 1 次，此处默认填 0。
     var conversationDelta: Int
 }
 
@@ -134,10 +131,10 @@ struct AntigravityModelResolver: Equatable {
 
 /// Antigravity 会话库解析与入桶归一化。
 ///
-/// 字段语义（本机 agy 1.1.18+ 逆向确认）：
+/// 字段语义（本机 agy 1.1.18+ 与 182 个会话库实测确认）：
 /// - `gen_metadata.data.#1` = chatModel：
-///   `#4` = usage（`#1` 固定系统 prompt tokens、`#2` 非缓存输入、`#5` cacheRead、
-///   `#9` 输出净额、`#10` reasoning、`#11` responseId 字符串）；
+///   `#4` = usage（`#1` 为模型枚举 ID，如 1535=gemini-4-neon/XHigh，绝非 token 数！
+///   `#2` 非缓存输入、`#5` cacheRead、`#9` 输出净额、`#10` reasoning、`#11` responseId 字符串）；
 ///   `#19` = responseModel 字符串；`#21` = 展示 label 字符串；
 ///   `#9.` old = 时间（旧版 `#9.#4` Timestamp；新版无可用时间）。
 /// - `steps.metadata`：`#1` Timestamp、`#9.#11` responseId、`#20.#3` 生成序号。
@@ -209,23 +206,27 @@ enum AntigravityUsageProcessing {
     // MARK: - 字段语义归一化
 
     /// usage 消息 → 六列：
-    /// input = #1 + #2；cached = #5；cacheCreation = 0；output = #9；reasoning = #10；
-    /// total = input + output + reasoning（缓存是复用流量，不计入总量）。
+    /// input = #2（#1 为模型枚举 ID，绝非 token 数）；cached = #5；cacheCreation = 0；
+    /// output = #9；reasoning = #10；total = input + cached + output + reasoning。
     static func tokenUsage(from usage: ProtoMessage?) -> TokenUsage {
         guard let usage else { return .zero }
-        let fixedInput = tokenCount(usage.varint(1))
-        let nonCachedInput = tokenCount(usage.varint(2))
+        let input = tokenCount(usage.varint(2))
         let cached = tokenCount(usage.varint(5))
         let output = tokenCount(usage.varint(9))
         let reasoning = tokenCount(usage.varint(10))
-        let input = safeAdd(fixedInput, nonCachedInput)
         return TokenUsage(
             inputTokens: input,
             cachedInputTokens: cached,
             cacheCreationInputTokens: 0,
             outputTokens: output,
             reasoningOutputTokens: reasoning,
-            totalTokens: safeAdd(input, output, reasoning)
+            totalTokens: TokenUsage.sumTotal(
+                input: input,
+                cached: cached,
+                cacheCreation: 0,
+                output: output,
+                reasoning: reasoning
+            )
         )
     }
 
@@ -315,7 +316,9 @@ enum AntigravityUsageProcessing {
                 continue
             }
             let responseID = trimmedNonEmpty(record.responseID)
-            let key = responseID.map { "\(keyPrefix):\($0)" }
+            // 有 responseID 时不拼 sessionID，防止 fork/复制会话跨库重复计费；
+            // 无 responseID 时保留 sessionID + seq 兜底。
+            let key = responseID.map { "antigravity:\(client.rawValue):\($0)" }
                 ?? "\(keyPrefix):seq:\(record.sequence)"
             guard emittedKeys.insert(key).inserted else { continue }
             generations.append(AntigravityGeneration(
@@ -327,7 +330,7 @@ enum AntigravityUsageProcessing {
                 usage: record.usage,
                 bucketStart: bucketStart,
                 deduplicationKey: key,
-                conversationDelta: 1
+                conversationDelta: 0
             ))
         }
         return generations

@@ -108,6 +108,9 @@ enum TokenUsageProviderStatusBuilder {
         if provider == .dsh {
             return strings.tokenSettingsConfigureHintDsh
         }
+        if provider == .magpie {
+            return strings.tokenSettingsConfigureHintMagpie
+        }
         return String(
             format: strings.tokenSettingsConfigureHintFormat,
             provider.setupCLICommand
@@ -142,6 +145,7 @@ extension TokenUsageProvider {
         case .copilot: return "copilot"
         case .qoderCN: return "qoder"
         case .ollamaCloud: return ""
+        case .magpie: return ""
         }
     }
 }

@@ -1248,6 +1248,7 @@ struct Strings: Equatable {
     let tokenSettingsConfigureHintTraeCn: String
     /// DSH：本地会话日志自动采集，无需登录。
     let tokenSettingsConfigureHintDsh: String
+    let tokenSettingsConfigureHintMagpie: String
     let tokenAlertSessionTitle: String
     let tokenAlertSessionBodyFormat: String
     let tokenAlertPaceTitle: String

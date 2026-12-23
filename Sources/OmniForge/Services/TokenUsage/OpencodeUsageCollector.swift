@@ -23,8 +23,22 @@ class OpencodeSchemaCollectorBase: SQLiteUsageCollectorBase {
 
     override var databaseURL: URL? { schemaDatabaseURL }
 
-    /// 原生消息过滤（zcode 按 provider 黑名单剔除子代理）。
+    /// 原生消息过滤（zcode 按 provider 黑名单剔除子代理；opencode/zcode 在 Magpie 启用时跳过 magpie 流量）。
     func isNativeMessage(_ data: OpencodeMessageData) -> Bool { true }
+
+    /// 子类覆盖：`data.tokens.input` 是否已包含 `cache.read`（ZCode 为 true）。
+    var inputIncludesCacheRead: Bool { false }
+
+    /// 子类覆盖：`data.tokens.output` 是否已包含 `reasoning`（ZCode 为 true）。
+    var outputIncludesReasoning: Bool { false }
+
+    /// 是否跳过经 Magpie 网关转发的记录（防止与 MagpieUsageCollector 双计）。
+    var skipMagpieProxied: Bool { false }
+
+    override var seenKeyPrefixes: [String] { ["\(provider.rawValue):session:"] }
+
+    /// 可选：子类提供额外查询读取关联表的 provider_id（如 ZCode `model_usage.provider_id`）。
+    func resolveSupplementalProviderIDs(in db: Database) -> [String: String] { [:] }
 
     override func readMessages() -> [SQLiteMessageRecord]? {
         guard let dbURL = schemaDatabaseURL,
@@ -33,6 +47,7 @@ class OpencodeSchemaCollectorBase: SQLiteUsageCollectorBase {
         }
         do {
             return try queue.read { db in
+                let supplementalProviders = resolveSupplementalProviderIDs(in: db)
                 // 代际探测：session_message 有行 → v2（表存在但为空不算）。
                 let hasV2Rows = (try? Bool.fetchOne(
                     db,
@@ -63,16 +78,42 @@ class OpencodeSchemaCollectorBase: SQLiteUsageCollectorBase {
                 var records: [SQLiteMessageRecord] = []
                 for row in rows {
                     guard let dataString = row["data"] as String?,
-                          let data = try? JSONDecoder().decode(OpencodeMessageData.self, from: Data(dataString.utf8)),
-                          isNativeMessage(data) else {
+                          let decoded = try? JSONDecoder().decode(OpencodeMessageData.self, from: Data(dataString.utf8)) else {
                         continue
                     }
                     let rowID = row["id"] as String?
                     let rowSession = row["session_id"] as String?
+                    let lookupID = rowID ?? decoded.id
+                    let data: OpencodeMessageData
+                    if decoded.effectiveProviderID == nil,
+                       let lookupID,
+                       let supplemental = supplementalProviders[lookupID] {
+                        data = OpencodeMessageData(
+                            id: decoded.id,
+                            sessionID: decoded.sessionID,
+                            modelID: decoded.modelID,
+                            model: decoded.model,
+                            modelId: decoded.modelId,
+                            providerID: supplemental,
+                            provider: decoded.provider,
+                            nestedModel: decoded.nestedModel,
+                            time: decoded.time,
+                            tokens: decoded.tokens
+                        )
+                    } else {
+                        data = decoded
+                    }
+                    guard isNativeMessage(data) else {
+                        continue
+                    }
                     guard let key = OpencodeUsageProcessing.messageKey(
                         id: rowID ?? data.id,
                         sessionID: rowSession ?? data.sessionID
-                    ), let totals = OpencodeUsageProcessing.normalizedTotals(from: data.tokens) else {
+                    ), let totals = OpencodeUsageProcessing.normalizedTotals(
+                        from: data.tokens,
+                        inputIncludesCacheRead: inputIncludesCacheRead,
+                        outputIncludesReasoning: outputIncludesReasoning
+                    ) else {
                         continue
                     }
                     records.append(SQLiteMessageRecord(
@@ -126,11 +167,16 @@ class OpencodeSchemaCollectorBase: SQLiteUsageCollectorBase {
         if let delta, !Self.isZeroUsage(delta),
            let timestampMs = message.timestampMs,
            let bucketStart = Self.bucketStart(fromMilliseconds: timestampMs) {
-            // 会话计数只在首次有效贡献时 +1（审查 R16）：同一消息后续 totals
-            // 增长的差分只累加 token，不得重复推高对话数。
+            // 会话计数按 session 计 1 次（无 sessionKey 时回退消息级首次贡献计 1 次）。
+            let conversationDelta: Int
+            if let sessionKey = message.sessionKey, !sessionKey.isEmpty {
+                conversationDelta = scan.markSeen("\(provider.rawValue):session:\(sessionKey)") ? 1 : 0
+            } else {
+                conversationDelta = entry.countedConversation ? 0 : 1
+            }
             scan.aggregator.ingest(
                 usage: delta,
-                conversationDelta: entry.countedConversation ? 0 : 1,
+                conversationDelta: conversationDelta,
                 key: UsageBucketKey(provider: provider, model: message.model, bucketStart: bucketStart)
             )
             entry.countedConversation = true
@@ -163,16 +209,19 @@ final class OpencodeUsageCollector: OpencodeSchemaCollectorBase {
     }
 
     private let configuredDatabaseURL: URL
+    private let configuredSkipMagpieProxied: Bool
 
     init(
         store: UsageStoring,
         databaseURL: URL = OpencodeUsageCollector.defaultDatabaseURL(),
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.configuredDatabaseURL = databaseURL
+        self.configuredSkipMagpieProxied = skipMagpieProxied
         super.init(
             provider: .opencode,
             store: store,
@@ -185,7 +234,17 @@ final class OpencodeUsageCollector: OpencodeSchemaCollectorBase {
 
     override var schemaDatabaseURL: URL? { configuredDatabaseURL }
 
+    override var skipMagpieProxied: Bool { configuredSkipMagpieProxied }
+
     override var usesRealDirectories: Bool {
         configuredDatabaseURL == OpencodeUsageCollector.defaultDatabaseURL()
+    }
+
+    override func isNativeMessage(_ data: OpencodeMessageData) -> Bool {
+        if configuredSkipMagpieProxied,
+           (data.effectiveProviderID ?? "").lowercased().hasPrefix("magpie") {
+            return false
+        }
+        return true
     }
 }

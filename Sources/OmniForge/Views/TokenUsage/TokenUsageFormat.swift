@@ -392,6 +392,7 @@ extension TokenUsageProvider {
         case .copilot: return Color(red: 0x24 / 255, green: 0x29 / 255, blue: 0x2F / 255)
         case .qoderCN: return Color(red: 0xCA / 255, green: 0x8A / 255, blue: 0x04 / 255)
         case .ollamaCloud: return Color(red: 0x24 / 255, green: 0x29 / 255, blue: 0x2F / 255)
+        case .magpie: return Color(red: 0x14 / 255, green: 0xB8 / 255, blue: 0xA6 / 255)
         }
     }
 }

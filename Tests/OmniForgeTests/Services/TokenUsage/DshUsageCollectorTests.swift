@@ -211,6 +211,36 @@ final class DshUsageCollectorTests: XCTestCase {
         XCTAssertEqual(store.totalTokens(), 15)
     }
 
+    func test_skipMagpieProxied_skipsMagpieProviderAndMatchedResponseID_keepsDirect() throws {
+        store.storeSeenKeys(["xsrc:resp:upstream-hit"], asOf: Date())
+        let lines = [
+            sessionHeaderLine(sessionID: "session-mix"),
+            #"{"type":"assistant/message","seq":1,"time":1792205215000,"data":{"turn":1,"step":1,"message":{"id":"loc-1","source":{"provider":"magpie","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"upstream-magpie"}}}},"usage":{"inputTokens":500,"outputTokens":50,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":2,"time":1792205216000,"data":{"turn":2,"step":1,"message":{"id":"loc-2","source":{"provider":"magpie-anthropic","model":"claude-sonnet-4","replayState":{"response":{"responseId":"upstream-anth"}}}},"usage":{"inputTokens":400,"outputTokens":40,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":3,"time":1792205217000,"data":{"turn":3,"step":1,"message":{"id":"loc-3","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"upstream-hit"}}}},"usage":{"inputTokens":300,"outputTokens":30,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":4,"time":1792205218000,"data":{"turn":4,"step":1,"message":{"id":"loc-4","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":50}}}"#,
+        ]
+        _ = try writeSessionLog(
+            project: "proj",
+            session: "session-mix",
+            fileName: "session.jsonl",
+            content: lines.joined(separator: "\n")
+        )
+        let filtered = DshUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 170, "跳过 magpie/magpie-anthropic 与命中 xsrc:resp 的记录，仅保留直连且含缓存")
+        XCTAssertEqual(store.conversations(), 1)
+        filtered.stop()
+    }
+
     // MARK: - 工具
 
     private func pumpUntil(timeout: TimeInterval = 3, _ condition: @escaping () -> Bool) {

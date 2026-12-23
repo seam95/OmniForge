@@ -216,8 +216,52 @@ final class OpencodeUsageCollectorTests: XCTestCase {
         let buckets = store.bucketsByKey.filter { $0.key.provider == .opencode }
         XCTAssertEqual(buckets.count, 1, "同模型同时段聚合到一个桶")
         XCTAssertEqual(buckets.first?.value.usage.totalTokens, 180)
-        XCTAssertEqual(buckets.first?.value.conversationCount, 2)
+        XCTAssertEqual(buckets.first?.value.conversationCount, 1, "同会话按 session 计 1 次")
         XCTAssertEqual(buckets.first?.key.model, "deepseek-v4")
+    }
+
+    func test_scan_skipMagpieProxied_filtersMagpieProvider() throws {
+        try createDb(rows: [
+            MessageRow(id: "m1", session: "s1", data: messageData(providerID: "magpie", createdMs: 1_784_502_000_000, completedMs: 1_784_502_000_000, input: 500, output: 50)),
+            MessageRow(id: "m2", session: "s2", data: messageData(providerID: "google-ai-plan", createdMs: 1_784_502_000_000, completedMs: 1_784_502_000_000, input: 100, output: 20, cacheRead: 300)),
+        ])
+        let filtered = OpencodeUsageCollector(
+            store: store,
+            databaseURL: databaseURL,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 420, "仅保留直连 google-ai-plan 且含缓存")
+        filtered.stop()
+    }
+
+    func test_scan_secondScanDoesNotRewriteUnchangedMessageState() throws {
+        try createDb(rows: [
+            MessageRow(id: "m1", session: "s1", data: messageData(createdMs: 1_784_502_000_000, completedMs: 1_784_502_000_000, input: 100, output: 20)),
+        ])
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+        let baseline = store.loadProviderMessageState(.opencode)
+        XCTAssertEqual(baseline.count, 1)
+
+        // 人为构造与 sortedKeys 键序明显不同的 JSON 载荷模拟旧库数据：语义等值比对不得触发重写。
+        let firstPayload = baseline["s1|m1"]!
+        let decoded = try XCTUnwrap(SQLiteUsageCollectorBase.MessageState.decode(firstPayload))
+        let fingerprint = try XCTUnwrap(decoded.fingerprint)
+        let shuffled = """
+        {"dedupedForkCopy":false,"fingerprint":"\(fingerprint)","countedConversation":true,"conversationCount":0,"lastTotals":{"totalTokens":120,"reasoningOutputTokens":0,"outputTokens":20,"inputTokens":100,"cachedInputTokens":0,"cacheCreationInputTokens":0}}
+        """
+        XCTAssertNotEqual(firstPayload, shuffled, "前置校验：键序应与 sortedKeys 产出不同")
+        store.storeProviderMessageState(.opencode, entries: ["s1|m1": shuffled])
+        watcher.simulateChange()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 2 }
+        XCTAssertEqual(store.loadProviderMessageState(.opencode)["s1|m1"], shuffled, "语义一致时不重写状态记录")
     }
 
     func test_scan_cumulativeGrowthAddsOnlyDelta() throws {

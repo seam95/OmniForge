@@ -39,6 +39,7 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
     typealias FileSignature = UsageFileSignature
 
     private let sessionsDirectory: URL
+    private let skipMagpieProxied: Bool
     /// 文件 → 指纹（持久化加载 + 本进程已提交结果）。
     private var fileSignatures: [String: FileSignature] = [:]
     /// 本轮新解析成功、待随 commitScan 原子提交的指纹。
@@ -50,12 +51,14 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
     init(
         store: UsageStoring,
         sessionsDirectory: URL = DshUsageCollector.defaultSessionsDirectory,
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         super.init(
             provider: .dsh,
             store: store,
@@ -73,6 +76,23 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
 
     /// 监听根目录（会话文件在两层子目录内，追加写入不触发，靠 5 分钟兜底）。
     override var primaryWatchDirectory: URL? { sessionsDirectory }
+
+    override var seenKeyPrefixes: [String] {
+        skipMagpieProxied ? ["dsh:", "xsrc:resp:"] : ["dsh:"]
+    }
+
+    override func performScan() {
+        let files = enumerateFiles()
+        guard !files.isEmpty else { return }
+        loadPersistedSignaturesIfNeeded()
+        // 快速预检：全部文件指纹均未变化时直接短路，避免常态加载 seenKeys 表。
+        let hasChanged = files.contains { fileURL in
+            guard let sig = signature(of: fileURL) else { return true }
+            return fileSignatures[fileURL.path] != sig
+        }
+        guard hasChanged else { return }
+        super.performScan()
+    }
 
     override func enumerateFiles() -> [URL] {
         JSONLUsageCollectorBase.enumerateFiles(in: sessionsDirectory, fileManager: fileManager) {
@@ -244,6 +264,12 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
         }
 
         let bucketKey = UsageBucketKey(provider: provider, model: usageEvent.model, bucketStart: bucketStart)
+        let crossSourceKey = usageEvent.responseID.map { "xsrc:resp:\($0)" }
+        let isMagpieProvider = usageEvent.provider.lowercased().hasPrefix("magpie")
+        let isCrossSourceDuplicate = skipMagpieProxied && (isMagpieProvider || (crossSourceKey.map(scan.isSeen) ?? false))
+        if isCrossSourceDuplicate {
+            return
+        }
         let isNew = scan.markSeen(usageEvent.dedupKey)
         if isNew {
             scan.aggregator.ingest(
@@ -251,6 +277,9 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
                 conversationDelta: conversationDelta,
                 key: bucketKey
             )
+            if skipMagpieProxied, let crossSourceKey {
+                _ = scan.markSeen(crossSourceKey)
+            }
         }
         if let slot {
             state.lastSettlement[slot] = DshSettlement(

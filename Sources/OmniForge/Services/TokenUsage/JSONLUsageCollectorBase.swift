@@ -50,6 +50,13 @@ class JSONLUsageCollectorBase: UsageCollecting {
     /// 目录监听根；nil 表示不监听（仅定时兜底）。
     var primaryWatchDirectory: URL? { nil }
 
+    /// 本采集器读取 `message_seen` 时的前缀白名单（空 = 加载全量）。
+    /// 指定前缀可利用主键 B-Tree 范围查询避免常态把百万级去重键全量读入内存。
+    var seenKeyPrefixes: [String] { [] }
+
+    /// 是否在扫描前跳过「所有文件游标均未变化」的扫描（纯 JSONL 增量采集器可开启以零成本短路）。
+    var shortCircuitsUnchangedFiles: Bool { false }
+
     /// 本轮待随 `commitScan` 原子提交的文件版本指纹（非游标型采集器覆盖）。
     /// 与桶/游标同事务落库：提交失败时不推进，下一轮重新解析，不会漏计。
     var pendingFileSignatureUpdates: [TokenUsageProvider: [String: UsageFileSignature]] { [:] }
@@ -136,7 +143,7 @@ class JSONLUsageCollectorBase: UsageCollecting {
     // MARK: - UsageCollecting
 
     /// 测试进程守卫（xctest 或 XCTestConfigurationFilePath 环境）。
-    fileprivate var isRunningUnitTests: Bool {
+    var isRunningUnitTests: Bool {
         let hasXCTestEnvironment = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         return hasXCTestEnvironment || ProcessInfo.processInfo.processName == "xctest"
     }
@@ -233,9 +240,22 @@ class JSONLUsageCollectorBase: UsageCollecting {
         guard !files.isEmpty else { return }
 
         var cursors = store.loadCursors()
+        if shortCircuitsUnchangedFiles {
+            let hasPendingWork = files.contains { fileURL in
+                guard let cursor = cursors[fileURL.path] else { return true }
+                guard let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+                      let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+                      let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+                    return true
+                }
+                return cursor.inode != inode || cursor.offset != size
+            }
+            guard hasPendingWork else { return }
+        }
+
         let scan = ScanContext(provider: provider, aggregator: UsageAggregator { [store] key in
             store.loadBucket(key)
-        }, seen: store.loadSeenKeys())
+        }, seen: store.loadSeenKeys(prefixes: seenKeyPrefixes))
         let decoder = JSONDecoder()
 
         var commit = ScanCommit()
@@ -248,7 +268,7 @@ class JSONLUsageCollectorBase: UsageCollecting {
             commit.cursors[fileURL.path] = cursor
         }
 
-        commit.buckets = scan.aggregator.drainTouched()
+        commit.bucketDeltas = scan.aggregator.drainDeltas()
         commit.newSeenKeys = scan.drainNewSeen()
         // seen_at = 首次实际看见时间；只写新见 key，避免全量重写
         // （截断退化、LRU 语义失真；参考 #09 评审 H4）。
@@ -365,13 +385,14 @@ extension JSONLUsageCollectorBase {
             return drained
         }
 
-        /// 便捷入口：去重通过 + 无 key 时直接入桶。
+        /// 便捷入口：去重通过 + 无 key 时直接入桶（可选覆写目标 provider，供 Magpie 归属使用）。
         func ingest(
             dedupKey: String?,
             usage delta: TokenUsage,
             conversationDelta: Int = 0,
             model: String,
-            bucketStart: Date?
+            bucketStart: Date?,
+            overrideProvider: TokenUsageProvider? = nil
         ) {
             guard let bucketStart else { return }
             if let dedupKey {
@@ -381,7 +402,7 @@ extension JSONLUsageCollectorBase {
                 usage: delta,
                 conversationDelta: conversationDelta,
                 key: UsageBucketKey(
-                    provider: provider,
+                    provider: overrideProvider ?? provider,
                     model: model,
                     bucketStart: bucketStart
                 )

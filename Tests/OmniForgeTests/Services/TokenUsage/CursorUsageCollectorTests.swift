@@ -77,7 +77,7 @@ final class CursorUsageCollectorTests: XCTestCase {
         XCTAssertEqual(bucket.usage.cachedInputTokens, 578_207 + 20)
         XCTAssertEqual(bucket.usage.cacheCreationInputTokens, 10)
         XCTAssertEqual(bucket.usage.outputTokens, 2_055 + 5)
-        XCTAssertEqual(bucket.usage.totalTokens, 162_045 + 45, "总额 = input + output（缓存不计入；不以 CSV Total 列口径）")
+        XCTAssertEqual(bucket.usage.totalTokens, 162_045 + 45 + 578_227 + 10, "总额含缓存读/写六列正交求和")
         XCTAssertEqual(bucket.conversationCount, 2)
     }
 
@@ -118,13 +118,13 @@ final class CursorUsageCollectorTests: XCTestCase {
         fetcher.results = [.success(csv([row1])), .success(csv([corrected]))]
         collector.start()
         pumpUntil { self.collector.pollCount == 1 }
-        XCTAssertEqual(store.bucketsByKey.values.first?.usage.totalTokens, 99_000 + 2_000, "缓存不计入总量")
+        XCTAssertEqual(store.bucketsByKey.values.first?.usage.totalTokens, 99_000 + 5_000 + 1_000 + 2_000, "含缓存总量")
 
         scheduler.fire()
         pumpUntil { self.fetcher.callCount == 2 }
         XCTAssertEqual(
             store.bucketsByKey.values.first?.usage.totalTokens,
-            39_000 + 1_000,
+            39_000 + 1_000 + 1_000 + 1_000,
             "云端行以重新导出为准（快照替换）"
         )
         XCTAssertEqual(backfillStates, [true, false], "仅首个轮次标记回填")
@@ -141,7 +141,7 @@ final class CursorUsageCollectorTests: XCTestCase {
         scheduler.fire()
         pumpUntil { self.fetcher.callCount == 2 }
         XCTAssertEqual(store.bucketsByKey.count, 2, "导出窗口外的旧桶不删除（绝不回零覆盖）")
-        XCTAssertEqual(store.bucketsByKey.values.map(\.usage.totalTokens).sorted(), [460, 920])
+        XCTAssertEqual(store.bucketsByKey.values.map(\.usage.totalTokens).sorted(), [550, 1100])
     }
 
     // MARK: - 定时兜底

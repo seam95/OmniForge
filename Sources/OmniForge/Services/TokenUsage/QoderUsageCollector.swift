@@ -2,17 +2,15 @@ import Combine
 import Foundation
 import GRDB
 
-/// qoder 用量采集器（B 类 SQLite）。
+/// qoder 用量采集器（混合：旧版 SQLite `local.db` + 新版 Claude 兼容 JSONL）。
 ///
-/// 数据源：`~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db`
-/// （`$QODER_HOME` / `$QODER_DB_PATH` 覆盖）。SQL：
-/// JOIN chat_message / chat_record / chat_session，只取 assistant 且有 token_info 的行。
+/// 数据源：
+/// 1. 旧版 SQLite：`~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db`
+///    （`$QODER_HOME` / `$QODER_DB_PATH` 覆盖）；
+/// 2. 新版 JSONL：`~/.qoder/projects/**/*.jsonl`（`$QODER_CONFIG_DIR/projects` 覆盖），
+///    其 `input_tokens` 已含 `cache_read_input_tokens`，归一化时须先减法拆净再计含缓存总量。
 ///
-/// 差分语义（PLAN §3.4）：**变化整行减旧加新**（非逐列差分）——状态账本记上次入桶的
-/// 全量 totals/bucket/model；请求级会话归属（每条 request 只计 1 会话）每次从完整
-/// 有序快照重算。
-///
-/// 隐私红线（SPEC 2.6）：DB 只读打开；只读 token_info / 模型 / gmt_create 等字段。
+/// 隐私红线（SPEC 2.6）：DB 只读打开；JSONL 只声明身份/模型/时间/用量与内容块 `type`，正文永不物化。
 final class QoderUsageCollector: SQLiteUsageCollectorBase {
     static func defaultDatabaseURL(
         homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
@@ -28,6 +26,18 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
             root = URL(fileURLWithPath: homePath + "/Library/Application Support/Qoder")
         }
         return root.appendingPathComponent("SharedClientCache/cache/db/local.db")
+    }
+
+    static func defaultProjectsDirectory(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = environment["QODER_CONFIG_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+                .appendingPathComponent("projects", isDirectory: true)
+        }
+        return URL(fileURLWithPath: homePath, isDirectory: true)
+            .appendingPathComponent(".qoder/projects", isDirectory: true)
     }
 
     private static let qoderUsageSQL = """
@@ -51,16 +61,22 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
     """
 
     private let configuredDatabaseURL: URL
+    private let projectsDirectory: URL
+    private let skipMagpieProxied: Bool
 
     init(
         store: UsageStoring,
         databaseURL: URL = QoderUsageCollector.defaultDatabaseURL(),
+        projectsDirectory: URL = QoderUsageCollector.defaultProjectsDirectory(),
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.configuredDatabaseURL = databaseURL
+        self.projectsDirectory = projectsDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         super.init(
             provider: .qoder,
             store: store,
@@ -73,8 +89,153 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
 
     override var databaseURL: URL? { configuredDatabaseURL }
 
+    private var isUsingRealDatabase: Bool {
+        configuredDatabaseURL.standardizedFileURL == Self.defaultDatabaseURL().standardizedFileURL
+    }
+
+    private var isUsingRealProjects: Bool {
+        projectsDirectory.standardizedFileURL == Self.defaultProjectsDirectory().standardizedFileURL
+    }
+
+    override var primaryWatchDirectory: URL? {
+        if !(isRunningUnitTests && isUsingRealProjects),
+           fileManager.fileExists(atPath: projectsDirectory.path) {
+            return projectsDirectory
+        }
+        if !(isRunningUnitTests && isUsingRealDatabase) {
+            return configuredDatabaseURL.deletingLastPathComponent()
+        }
+        return nil
+    }
+
+    override var seenKeyPrefixes: [String] {
+        skipMagpieProxied ? ["qoder:", "xsrc:resp:"] : ["qoder:"]
+    }
+
     override var usesRealDirectories: Bool {
-        configuredDatabaseURL == QoderUsageCollector.defaultDatabaseURL()
+        isUsingRealDatabase && isUsingRealProjects
+    }
+
+    override func enumerateFiles() -> [URL] {
+        var files: [URL] = []
+        if !(isRunningUnitTests && isUsingRealDatabase) {
+            files.append(contentsOf: super.enumerateFiles())
+        }
+        if !(isRunningUnitTests && isUsingRealProjects) {
+            let jsonlFiles = JSONLUsageCollectorBase.enumerateFiles(
+                in: projectsDirectory,
+                fileManager: fileManager
+            ) { $0.pathExtension == "jsonl" }
+            files.append(contentsOf: jsonlFiles)
+        }
+        return files
+    }
+
+    override func visit(
+        file: URL,
+        previous: JSONLCursor?,
+        decoder: JSONDecoder,
+        scan: ScanContext
+    ) -> JSONLCursor? {
+        if file.pathExtension == "jsonl" {
+            return visitJSONL(file: file, previous: previous, decoder: decoder, scan: scan)
+        }
+        return super.visit(file: file, previous: previous, decoder: decoder, scan: scan)
+    }
+
+    private func visitJSONL(
+        file: URL,
+        previous: JSONLCursor?,
+        decoder: JSONDecoder,
+        scan: ScanContext
+    ) -> JSONLCursor? {
+        var state = newFileState(file: file, cursor: previous)
+        var lineOffset = scanStartOffset(for: file, previous: previous)
+        guard let cursor = JSONLStreamReader.forEachLine(
+            fileURL: file,
+            previous: previous,
+            fileManager: fileManager,
+            consume: { line in
+                let currentOffset = lineOffset
+                lineOffset += UInt64(line.utf8.count) + 1
+                processJSONLLine(
+                    line,
+                    lineOffset: currentOffset,
+                    decoder: decoder,
+                    file: file,
+                    state: &state,
+                    scan: scan
+                )
+            }
+        ) else {
+            return nil
+        }
+        return JSONLCursor(inode: cursor.inode, offset: cursor.offset, model: state.model)
+    }
+
+    private func scanStartOffset(for file: URL, previous: JSONLCursor?) -> UInt64 {
+        guard let previous,
+              let attrs = try? fileManager.attributesOfItem(atPath: file.path),
+              let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              inode == previous.inode,
+              previous.offset <= size else {
+            return 0
+        }
+        return previous.offset
+    }
+
+    private func processJSONLLine(
+        _ line: String,
+        lineOffset: UInt64,
+        decoder: JSONDecoder,
+        file: URL,
+        state: inout FileScanState,
+        scan: ScanContext
+    ) {
+        guard line.contains("usage") else { return }
+        guard let entry = try? decoder.decode(QoderCNTranscriptEntry.self, from: Data(line.utf8)) else {
+            return
+        }
+        guard entry.type == "assistant",
+              let usage = QoderCNUsageProcessing.tokenUsage(
+                  from: entry,
+                  inputIncludesCacheRead: true
+              ), let bucketStart = QoderCNUsageProcessing.bucketStart(from: entry.timestamp) else {
+            return
+        }
+        let messageID = entry.message?.id
+        let crossSourceKey = messageID.flatMap { id -> String? in
+            id.isEmpty ? nil : "xsrc:resp:\(id)"
+        }
+        if skipMagpieProxied, let crossSourceKey, scan.isSeen(crossSourceKey) {
+            return
+        }
+        let sessionID = QoderCNUsageProcessing.sessionID(from: entry, file: file)
+        let dedupKey = QoderCNUsageProcessing.deduplicationKey(
+            prefix: "qoder",
+            sessionID: sessionID,
+            messageID: messageID,
+            requestID: entry.requestId ?? entry.message?.usage?.requestIdSnake ?? entry.usage?.requestIdSnake,
+            file: file,
+            lineOffset: lineOffset
+        )
+        guard scan.markSeen(dedupKey) else { return }
+        if skipMagpieProxied, let crossSourceKey {
+            _ = scan.markSeen(crossSourceKey)
+        }
+        let conversationDelta = scan.markSeen("qoder:session:\(sessionID)") ? 1 : 0
+        let model = QoderCNUsageProcessing.modelName(
+            messageModel: entry.message?.model,
+            entryModel: entry.model
+        )
+        scan.ingest(
+            dedupKey: nil,
+            usage: usage,
+            conversationDelta: conversationDelta,
+            model: model == QoderCNUsageProcessing.defaultModel ? "qoder-unknown" : model,
+            bucketStart: bucketStart
+        )
     }
 
     override func readMessages() -> [SQLiteMessageRecord]? {

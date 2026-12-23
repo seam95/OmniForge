@@ -28,15 +28,20 @@ class PiUsageCollector: JSONLUsageCollectorBase {
     /// 采集器命名空间（= provider rawValue：pi / omp），用于去重 key 与会话计数 key。
     var namespace: String { provider.rawValue }
 
+    /// 是否跳过经 Magpie 网关转发的记录（防止与 MagpieUsageCollector 双计）。
+    private let skipMagpieProxied: Bool
+
     init(
         store: UsageStoring,
         sessionsDirectory: URL = PiUsageCollector.defaultSessionsDirectory,
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         super.init(
             provider: .pi,
             store: store,
@@ -52,12 +57,14 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         provider: TokenUsageProvider,
         sessionsDirectory: URL,
         store: UsageStoring,
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
+        self.skipMagpieProxied = skipMagpieProxied
         super.init(
             provider: provider,
             store: store,
@@ -76,6 +83,10 @@ class PiUsageCollector: JSONLUsageCollectorBase {
     }
 
     override var primaryWatchDirectory: URL? { sessionsDirectory }
+
+    override var seenKeyPrefixes: [String] { ["\(namespace):"] }
+
+    override var shortCircuitsUnchangedFiles: Bool { true }
 
     /// 递归收集 *.jsonl：Pi 子代理 / OMP 子代理目录内的会话文件同样是完整 session 文件。
     override func enumerateFiles() -> [URL] {
@@ -141,6 +152,9 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         case "model_change":
             if let change = PiUsageProcessing.modelChange(from: record) {
                 state.model = change.model
+                if let provider = change.provider {
+                    state.messageProvider = provider
+                }
             }
         case "message":
             ingest(record, file: file, state: &state, scan: scan)
@@ -161,6 +175,13 @@ class PiUsageCollector: JSONLUsageCollectorBase {
               let usage = PiUsageProcessing.tokenUsage(from: message.usage),
               let bucketStart = PiUsageProcessing.bucketStart(from: record.timestamp) else {
             return
+        }
+        // 启用 Magpie 优先时跳过经 Magpie 转发的消息，只保留直连流量。
+        if skipMagpieProxied {
+            let upstream = (message.provider ?? state.messageProvider ?? "").lowercased()
+            if upstream.hasPrefix("magpie") {
+                return
+            }
         }
         // 模型归属：最近 model_change（SPEC 4.2）；没有 model_change 的旧文件回退消息自带 model，
         // 并把回退值记入状态，使增量续读继续沿用（最终持久化到游标）。
@@ -200,6 +221,8 @@ extension PiUsageCollector {
     struct FileScanState {
         /// 最近 model_change 的模型（或消息自带模型兜底）；nil = 尚未见。
         var model: String?
+        /// 最近 model_change 的上游 provider（用于 skipMagpieProxied 判定兜底）。
+        var messageProvider: String?
         /// 会话 id：全量扫描取 session 头；增量扫描按路径推导。
         var sessionID: String?
         /// 本次增量读内的行号（从 1 开始）。

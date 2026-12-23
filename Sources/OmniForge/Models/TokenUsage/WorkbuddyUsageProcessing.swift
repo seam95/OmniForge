@@ -221,7 +221,13 @@ extension WorkbuddyUsageProcessing {
             cacheCreationInputTokens: 0,
             outputTokens: totalOutput,
             reasoningOutputTokens: 0,
-            totalTokens: input + totalOutput
+            totalTokens: TokenUsage.sumTotal(
+                input: input,
+                cached: totalCached,
+                cacheCreation: 0,
+                output: totalOutput,
+                reasoning: 0
+            )
         )
         return TraceUsage(
             traceId: traceId,

@@ -27,6 +27,8 @@ enum TokenUsageProvider: String, Codable, CaseIterable, Identifiable {
     case qoderCN = "qoder-cn"
     // 2026-11-14：Ollama Cloud 余额（官方 balance API，API Key 认证）。
     case ollamaCloud = "ollama-cloud"
+    // 2026-12-23：Magpie 转发网关（未归属到具体前端应用的转发流量兜底）。
+    case magpie
 
     var id: String { rawValue }
 
@@ -54,6 +56,7 @@ enum TokenUsageProvider: String, Codable, CaseIterable, Identifiable {
         case .copilot: return "GitHub Copilot"
         case .qoderCN: return "Qoder CN"
         case .ollamaCloud: return "Ollama Cloud"
+        case .magpie: return "Magpie"
         }
     }
 }

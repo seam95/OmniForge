@@ -66,13 +66,19 @@ class SQLiteUsageCollectorBase: JSONLUsageCollectorBase {
         /// 后续差分只加 token 不再加计数；旧 payload 缺字段按 false 解码）。
         var countedConversation: Bool = false
 
+        private static let sortedEncoder: JSONEncoder = {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return encoder
+        }()
+
         static func decode(_ payload: String?) -> MessageState? {
             guard let payload, let data = payload.data(using: .utf8) else { return nil }
             return try? JSONDecoder().decode(MessageState.self, from: data)
         }
 
         func encode() -> String {
-            let data = (try? JSONEncoder().encode(self)) ?? Data()
+            let data = (try? Self.sortedEncoder.encode(self)) ?? Data()
             return String(data: data, encoding: .utf8) ?? ""
         }
     }
@@ -122,9 +128,17 @@ class SQLiteUsageCollectorBase: JSONLUsageCollectorBase {
         for message in messages {
             _ = processMessage(message, state: &state, fingerprintIndex: fingerprintIndex, scan: scan)
         }
-        // 只提交实际变更的条目（脏 key 对比），并经扫描原子提交落库（审查 R14/R15）；
-        // 不再全量重写账本（也避免 updated_at 整体刷新干扰任何基于时间序的维护）。
-        let dirtyEntries = state.filter { baseline[$0.key] != $0.value }
+        // 只提交实际变更的条目（先比字符串，不同再做语义等值比较避免无序 JSON 触发全量重写）。
+        let dirtyEntries = state.filter { key, newValue in
+            guard let oldValue = baseline[key] else { return true }
+            if oldValue == newValue { return false }
+            if let oldState = MessageState.decode(oldValue),
+               let newState = MessageState.decode(newValue),
+               oldState == newState {
+                return false
+            }
+            return true
+        }
         if !dirtyEntries.isEmpty {
             scan.stageMessageState(provider: provider, entries: dirtyEntries)
         }

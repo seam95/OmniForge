@@ -112,8 +112,60 @@ final class ZcodeUsageCollectorTests: XCTestCase {
 
         let buckets = store.bucketsByKey.filter { $0.key.provider == .zcode }
         XCTAssertEqual(buckets.count, 1)
-        XCTAssertEqual(buckets.first?.value.conversationCount, 2, "仅两条原生消息计数")
+        XCTAssertEqual(buckets.first?.value.conversationCount, 1, "同会话按 session 计 1 次")
         XCTAssertEqual(buckets.first?.value.usage.totalTokens, 220)
+    }
+
+    func test_scan_deductsCacheFromInputAndSkipsMagpieFromModelUsage() throws {
+        let queue = try DatabaseQueue(path: databaseURL.path)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE message (
+                    id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    time_created INTEGER, time_updated INTEGER, data TEXT
+                )
+            """)
+            try db.execute(sql: """
+                CREATE TABLE model_usage (
+                    assistant_message_id TEXT, provider_id TEXT
+                )
+            """)
+            // ZCode 原生消息：input(1000) 已含 cache.read(900)，output(100) 已含 reasoning(30)。
+            // 净 input=100, cached=900, net output=70, reasoning=30 → total=1100（绝非 2000+）
+            let native = #"{"role":"assistant","modelID":"GLM-5.4","time":{"created":1784502000000,"completed":1784502000000},"tokens":{"input":1000,"output":100,"reasoning":30,"cache":{"read":900,"write":0}}}"#
+            let magpie = #"{"role":"assistant","modelID":"group/deepseek-v4.1","time":{"created":1784502001000,"completed":1784502001000},"tokens":{"input":500,"output":50,"reasoning":0,"cache":{"read":400,"write":0}}}"#
+            try db.execute(
+                sql: "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["m_native", "s_native", 1_784_500_000, 1_784_500_000, native]
+            )
+            try db.execute(
+                sql: "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["m_magpie", "s_magpie", 1_784_500_000, 1_784_500_000, magpie]
+            )
+            try db.execute(sql: "INSERT INTO model_usage VALUES ('m_native', 'account:bigmodel-individual-coding-plan')")
+            try db.execute(sql: "INSERT INTO model_usage VALUES ('m_magpie', 'magpie')")
+        }
+
+        let filteredCollector = ZcodeUsageCollector(
+            store: store,
+            databaseURL: databaseURL,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filteredCollector.start()
+        filteredCollector.waitForIdle()
+        pumpUntil { filteredCollector.scanCount == 1 }
+
+        let buckets = store.bucketsByKey.filter { $0.key.provider == .zcode }
+        XCTAssertEqual(buckets.count, 1, "magpie 消息应被跳过")
+        let usage = try XCTUnwrap(buckets.first?.value.usage)
+        XCTAssertEqual(usage.inputTokens, 100)
+        XCTAssertEqual(usage.cachedInputTokens, 900)
+        XCTAssertEqual(usage.outputTokens, 70)
+        XCTAssertEqual(usage.reasoningOutputTokens, 30)
+        XCTAssertEqual(usage.totalTokens, 1100)
+        filteredCollector.stop()
     }
 
     func test_scan_newSchemaWithoutProvider_keepsNativeAndFiltersSubagentByModelPrefix() throws {

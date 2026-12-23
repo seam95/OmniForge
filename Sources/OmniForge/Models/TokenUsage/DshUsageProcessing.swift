@@ -11,6 +11,8 @@ struct DshUsageEvent: Equatable {
     var provider: String
     /// 跨扫描稳定去重键（写入 message_seen）。
     var dedupKey: String
+    /// 响应级 id（用于与 Magpie 跨源去重；来自 data.message.id）。
+    var responseID: String?
     /// 事件时间（epoch 毫秒）。
     var timestampMs: Double
     /// 所属 turn（可能缺失）。
@@ -137,11 +139,21 @@ enum DshUsageProcessing {
             + "\(usage.inputTokens):\(usage.outputTokens):\(usage.cachedInputTokens):"
             + "\(usage.cacheCreationInputTokens):\(usage.reasoningOutputTokens)"
 
+        let responseID: String? = {
+            if let replay = source?["replayState"] as? [String: Any],
+               let response = replay["response"] as? [String: Any],
+               let upstream = nonEmpty(response["responseId"] as? String) {
+                return upstream
+            }
+            return nonEmpty(message?["id"] as? String)
+        }()
+
         return DshUsageEvent(
             usage: usage,
             model: model,
             provider: provider,
             dedupKey: key,
+            responseID: responseID,
             timestampMs: time,
             turn: int64(data["turn"]),
             step: int64(data["step"])
@@ -202,7 +214,13 @@ enum DshUsageProcessing {
         let reasoning = max(0, Int(clamping: int64(usage["reasoningTokens"]) ?? 0))
         let outputRaw = max(0, Int(clamping: int64(usage["outputTokens"]) ?? 0))
         let output = max(0, outputRaw - reasoning)
-        let total = input + output + reasoning
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cached,
+            cacheCreation: cacheCreation,
+            output: output,
+            reasoning: reasoning
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

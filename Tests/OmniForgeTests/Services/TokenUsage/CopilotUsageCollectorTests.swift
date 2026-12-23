@@ -207,7 +207,7 @@ final class CopilotUsageCollectorTests: XCTestCase {
         XCTAssertEqual(bucket.usage.cachedInputTokens, 0)
         XCTAssertEqual(bucket.usage.cacheCreationInputTokens, 20_974)
         XCTAssertEqual(bucket.usage.outputTokens, 100)
-        XCTAssertEqual(bucket.usage.totalTokens, 469)
+        XCTAssertEqual(bucket.usage.totalTokens, 21_443)
         XCTAssertEqual(bucket.conversationCount, 1)
         XCTAssertTrue(store.seenKeys.contains("copilot:session-1:event:1"))
     }

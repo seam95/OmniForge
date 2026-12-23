@@ -152,7 +152,13 @@ enum KimiUsageProcessing {
             creation = max(0, usage.inputCacheCreation ?? 0)
             output = max(0, usage.output ?? 0)
         }
-        let total = input + output
+        let total = TokenUsage.sumTotal(
+            input: input,
+            cached: cached,
+            cacheCreation: creation,
+            output: output,
+            reasoning: 0
+        )
         guard total > 0 else { return nil }
         return TokenUsage(
             inputTokens: input,

@@ -279,10 +279,16 @@ final class GRDBUsageStoreTests: XCTestCase {
     /// 模拟既有用户库：抹掉口径迁移的已应用记录，使下次初始化重新执行该迁移。
     private func unapplyTotalRecalculationMigration() throws {
         let queue = try DatabaseQueue(path: databaseURL.path)
+        // 总量口径切换（2026-09-02）历史测试；跳过 2026-12-23 全量清库迁移，
+        // 避免验证旧迁移重算结果时被新迁移清空。
         try queue.write { db in
             try db.execute(
                 sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
                 arguments: ["recalculateTotalsExcludingCache"]
+            )
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES (?)",
+                arguments: ["resetForInclusiveCacheAndMagpieRebuild_20261223"]
             )
         }
     }
@@ -346,5 +352,124 @@ final class GRDBUsageStoreTests: XCTestCase {
         let traePayload = try XCTUnwrap(migratedTraeCN["sess_2"])
         XCTAssertTrue(traePayload.contains("\"totalTokens\":860"), "totals.totalTokens 重算为 input + output")
         XCTAssertTrue(traePayload.contains("\"model\":\"doubao-1.5\""), "模型与桶字段原样保留")
+    }
+
+    // MARK: - 原子增量提交 / 前缀查询 / 2026-12-23 清库重算迁移
+
+    func test_commitScan_bucketDeltas_accumulatesAtomicallyAndClampsNegative() throws {
+        let key = UsageBucketKey(
+            provider: .pi,
+            model: "deepseek-v4.1-flash",
+            bucketStart: Date(timeIntervalSince1970: 1_784_700_000)
+        )
+        var first = ScanCommit()
+        first.bucketDeltas = [
+            UsageBucketState(
+                key: key,
+                usage: TokenUsage(
+                    inputTokens: 100,
+                    cachedInputTokens: 900,
+                    cacheCreationInputTokens: 0,
+                    outputTokens: 50,
+                    reasoningOutputTokens: 20,
+                    totalTokens: 1070
+                ),
+                conversationCount: 1
+            ),
+        ]
+        try store.commitScan(first)
+
+        var second = ScanCommit()
+        second.bucketDeltas = [
+            UsageBucketState(
+                key: key,
+                usage: TokenUsage(
+                    inputTokens: 40,
+                    cachedInputTokens: 100,
+                    cacheCreationInputTokens: 10,
+                    outputTokens: 15,
+                    reasoningOutputTokens: 5,
+                    totalTokens: 170
+                ),
+                conversationCount: 2
+            ),
+        ]
+        try store.commitScan(second)
+
+        let merged = try XCTUnwrap(store.loadBucket(key))
+        XCTAssertEqual(merged.usage.inputTokens, 140)
+        XCTAssertEqual(merged.usage.cachedInputTokens, 1000)
+        XCTAssertEqual(merged.usage.cacheCreationInputTokens, 10)
+        XCTAssertEqual(merged.usage.outputTokens, 65)
+        XCTAssertEqual(merged.usage.reasoningOutputTokens, 25)
+        XCTAssertEqual(merged.usage.totalTokens, 1240)
+        XCTAssertEqual(merged.conversationCount, 3)
+
+        // 负增量 clamp 到 0，不出现负数桶。
+        var rollback = ScanCommit()
+        rollback.bucketDeltas = [
+            UsageBucketState(
+                key: key,
+                usage: TokenUsage(
+                    inputTokens: -500,
+                    cachedInputTokens: -200,
+                    cacheCreationInputTokens: 0,
+                    outputTokens: -20,
+                    reasoningOutputTokens: 0,
+                    totalTokens: -720
+                ),
+                conversationCount: -10
+            ),
+        ]
+        try store.commitScan(rollback)
+        let afterRollback = try XCTUnwrap(store.loadBucket(key))
+        XCTAssertEqual(afterRollback.usage.inputTokens, 0)
+        XCTAssertEqual(afterRollback.usage.cachedInputTokens, 800)
+        XCTAssertEqual(afterRollback.usage.outputTokens, 45)
+        XCTAssertEqual(afterRollback.usage.reasoningOutputTokens, 25)
+        XCTAssertEqual(afterRollback.usage.totalTokens, 880)
+        XCTAssertEqual(afterRollback.conversationCount, 0)
+    }
+
+    func test_loadSeenKeys_prefixesFiltersAccurately() {
+        let now = Date(timeIntervalSince1970: 1_784_700_000)
+        store.storeSeenKeys(["pi:1", "pi:2", "dsh:1", "magpie:route:1", "xsrc:resp:r1", "raw-claude-id"], asOf: now)
+        XCTAssertEqual(store.loadSeenKeys(prefixes: ["pi:"]), ["pi:1", "pi:2"])
+        XCTAssertEqual(store.loadSeenKeys(prefixes: ["magpie:", "xsrc:"]), ["magpie:route:1", "xsrc:resp:r1"])
+        XCTAssertEqual(store.loadSeenKeys(prefixes: []).count, 6)
+    }
+
+    func test_migration_resetForInclusiveCacheAndMagpieRebuild_clearsAllFiveTablesOnce() throws {
+        let key = UsageBucketKey(
+            provider: .zcode,
+            model: "GLM-5.3",
+            bucketStart: Date(timeIntervalSince1970: 1_784_700_000)
+        )
+        store.upsertBucket(state(model: "GLM-5.3", total: 999, conversations: 5, provider: .zcode))
+        store.storeSeenKeys(["k1"], asOf: Date())
+        store.storeCursor(path: "/tmp/a.jsonl", cursor: JSONLCursor(inode: 1, offset: 10))
+        store.storeProviderMessageState(.zcode, entries: ["s1|m1": "{}"])
+        store.storeFileSignatures(["/tmp/b.db": UsageFileSignature(size: 10, modifiedAt: Date())], provider: .antigravity)
+
+        // 模拟老库尚未执行 2026-12-23 清库迁移。
+        let queue = try DatabaseQueue(path: databaseURL.path)
+        try queue.write { db in
+            try db.execute(
+                sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
+                arguments: ["resetForInclusiveCacheAndMagpieRebuild_20261223"]
+            )
+        }
+
+        store = GRDBUsageStore(databaseURL: databaseURL)
+        XCTAssertNil(store.loadBucket(key))
+        XCTAssertTrue(store.loadSeenKeys().isEmpty)
+        XCTAssertTrue(store.loadCursors().isEmpty)
+        XCTAssertTrue(store.loadProviderMessageState(.zcode).isEmpty)
+        XCTAssertTrue(store.loadFileSignatures(provider: .antigravity).isEmpty)
+
+        // 幂等：重建后再次初始化不会再次清空新数据。
+        store.upsertBucket(state(model: "GLM-5.3", total: 123, conversations: 1, provider: .zcode))
+        store = GRDBUsageStore(databaseURL: databaseURL)
+        XCTAssertEqual(store.loadBucket(key)?.usage.totalTokens, 123)
     }
 }

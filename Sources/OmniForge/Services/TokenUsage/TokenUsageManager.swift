@@ -74,6 +74,10 @@ final class TokenUsageManager: ObservableObject {
     private var overviewGeneration = 0
     /// 已落定（主线程赋值完成）的代际；与 overviewGeneration 相等 = 无在途重建。
     private var overviewSettledGeneration = 0
+    /// Magpie 首轮回填完成前挂起其余采集器，确保跨源去重键优先落库。
+    private var nonMagpieCollectorsStarted = false
+    /// 记录 Magpie 是否已完成过首轮回填（stop → start 重启时避免因不再重发回调而漏启其余采集器）。
+    private var magpieBackfillCompleted = false
 
     init(
         preferences: TokenUsagePreferences,
@@ -116,7 +120,14 @@ final class TokenUsageManager: ObservableObject {
                 self.usageDidChange(changed)
             }
             collector.onBackfillStateChange = { [weak self] value in
-                self?.usageBackfilling = value
+                guard let self else { return }
+                self.usageBackfilling = value
+                if provider == .magpie, !value {
+                    self.magpieBackfillCompleted = true
+                    if self.isActive, !self.nonMagpieCollectorsStarted {
+                        self.startNonMagpieCollectors()
+                    }
+                }
             }
         }
 
@@ -151,11 +162,26 @@ final class TokenUsageManager: ObservableObject {
         rescheduleRefreshTimer()
         // 重置闹钟：冷启动从持久化记录恢复（不触网、不读 Keychain）。
         resetAlarmScheduler?.restore()
-        // #04：启动采集器（首次即后台全量回填），并先渲染一次已有快照。
-        for collector in usageCollectors.values {
-            collector.start()
+        // #04：启动采集器（若存在 Magpie 网关采集器，先等其首轮回填完成再启动其余采集器，
+        // 确保 xsrc:* 跨源去重键先于直连采集器落盘）。
+        if let magpieCollector = usageCollectors[.magpie] {
+            nonMagpieCollectorsStarted = false
+            magpieCollector.start()
+            if magpieBackfillCompleted {
+                startNonMagpieCollectors()
+            }
+        } else {
+            startNonMagpieCollectors()
         }
         refreshUsageSnapshot()
+    }
+
+    private func startNonMagpieCollectors() {
+        guard !nonMagpieCollectorsStarted else { return }
+        nonMagpieCollectorsStarted = true
+        for (provider, collector) in usageCollectors where provider != .magpie {
+            collector.start()
+        }
     }
 
     /// 停用：停止所有后台刷新与监听。
@@ -163,6 +189,7 @@ final class TokenUsageManager: ObservableObject {
         guard isActive else { return }
         isActive = false
         hasDemand = false
+        nonMagpieCollectorsStarted = false
         refreshTimer?.cancel()
         refreshTimer = nil
         inFlight.removeAll()

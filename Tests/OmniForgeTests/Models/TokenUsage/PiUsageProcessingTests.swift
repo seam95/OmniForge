@@ -89,7 +89,7 @@ final class PiUsageProcessingTests: XCTestCase {
         XCTAssertEqual(normalized?.cacheCreationInputTokens, 50, "cacheCreation = cacheWrite")
         XCTAssertEqual(normalized?.outputTokens, 60, "output 拆出 reasoning 子集：100 - 40")
         XCTAssertEqual(normalized?.reasoningOutputTokens, 40)
-        XCTAssertEqual(normalized?.totalTokens, 1100, "total = input + output + reasoning，缓存不计入")
+        XCTAssertEqual(normalized?.totalTokens, 1350, "total = input + cached + cacheCreation + output + reasoning")
     }
 
     func test_tokenUsage_ompReasoningTokensIsSubsetOfOutput() {
@@ -97,7 +97,7 @@ final class PiUsageProcessingTests: XCTestCase {
         let normalized = PiUsageProcessing.tokenUsage(from: usage)
         XCTAssertEqual(normalized?.reasoningOutputTokens, 20, "OMP 拼写 reasoningTokens")
         XCTAssertEqual(normalized?.outputTokens, 30)
-        XCTAssertEqual(normalized?.totalTokens, 150, "total = 100 + 30 + 20")
+        XCTAssertEqual(normalized?.totalTokens, 165, "total = 100 + 10 + 5 + 30 + 20")
         XCTAssertEqual(normalized?.cachedInputTokens, 10)
         XCTAssertEqual(normalized?.cacheCreationInputTokens, 5)
     }
@@ -112,7 +112,7 @@ final class PiUsageProcessingTests: XCTestCase {
 
     func test_tokenUsage_cachesDoNotCountTowardTotal() {
         let usage = PiTokenUsage(input: 10, output: 5, cacheRead: 1000, cacheWrite: 500, reasoning: nil, reasoningTokens: nil)
-        XCTAssertEqual(PiUsageProcessing.tokenUsage(from: usage)?.totalTokens, 15)
+        XCTAssertEqual(PiUsageProcessing.tokenUsage(from: usage)?.totalTokens, 1515, "缓存读/写计入总量")
     }
 
     func test_tokenUsage_zeroOrNilReturnsNilAndNegativesAreClamped() {

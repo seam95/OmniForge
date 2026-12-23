@@ -131,7 +131,7 @@ final class QoderCNUsageCollectorTests: XCTestCase {
         pumpUntil { self.collector.scanCount == 1 }
 
         let buckets = store.bucketsByKey.filter { $0.key.provider == .qoderCN }
-        XCTAssertEqual(store.totalTokens(), 150, "缓存读写不计入总量")
+        XCTAssertEqual(store.totalTokens(), 380, "缓存读写计入总量")
         XCTAssertEqual(store.conversations(), 1, "user 文本行计 1 会话")
         let usageBreakdown = buckets.reduce(TokenUsage.zero) { $0.adding($1.value.usage) }
         XCTAssertEqual(usageBreakdown.inputTokens, 100)

@@ -87,15 +87,22 @@ enum CursorUsageProcessing {
     }
 
     /// 六列归一化：`input` = 不含缓存写列，`cached` = Cache Read，`cacheCreation` = 缓存写差，
-    /// `total` = input + output（缓存两列分项不计入总量；不以 CSV 的 Total 列为准）。
+    /// `total` = input + cacheRead + cacheWrite + output（含缓存口径；不以 CSV 的 Total 列为准）。
     static func tokenUsage(from row: CursorCsvRow) -> TokenUsage? {
+        let total = TokenUsage.sumTotal(
+            input: row.inputWithoutCache,
+            cached: row.cacheRead,
+            cacheCreation: row.cacheWrite,
+            output: row.outputTokens,
+            reasoning: 0
+        )
         let usage = TokenUsage(
             inputTokens: row.inputWithoutCache,
             cachedInputTokens: row.cacheRead,
             cacheCreationInputTokens: row.cacheWrite,
             outputTokens: row.outputTokens,
             reasoningOutputTokens: 0,
-            totalTokens: row.inputWithoutCache + row.outputTokens
+            totalTokens: total
         )
         return usage.totalTokens > 0 ? usage : nil
     }

@@ -19,6 +19,7 @@ final class OmpUsageCollector: PiUsageCollector {
     override init(
         store: UsageStoring,
         sessionsDirectory: URL = OmpUsageCollector.defaultSessionsDirectory,
+        skipMagpieProxied: Bool = false,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
@@ -28,6 +29,7 @@ final class OmpUsageCollector: PiUsageCollector {
             provider: .omp,
             sessionsDirectory: sessionsDirectory,
             store: store,
+            skipMagpieProxied: skipMagpieProxied,
             fileManager: fileManager,
             scheduler: scheduler,
             watcher: watcher,

@@ -75,7 +75,7 @@ final class AntigravityUsageCollectorTests: XCTestCase {
 
     private func plainGenerationData(responseID: String?, fixedInput: UInt64 = 100) -> Data {
         AntigravityTestProto.generation(
-            usage: AntigravityTestProto.usage(fixed: fixedInput, responseID: responseID),
+            usage: AntigravityTestProto.usage(input: fixedInput, responseID: responseID),
             responseModel: "gemini-3.8-flash"
         )
     }
@@ -186,14 +186,14 @@ final class AntigravityUsageCollectorTests: XCTestCase {
         XCTAssertEqual(bucket.key.provider, .antigravity)
         XCTAssertEqual(bucket.key.model, "gemini-3.8-flash")
         XCTAssertEqual(bucket.key.bucketStart.timeIntervalSince1970, 1_792_204_200, "UTC 半小时桶")
-        XCTAssertEqual(bucket.usage.inputTokens, 16_154)
+        XCTAssertEqual(bucket.usage.inputTokens, 14_836)
         XCTAssertEqual(bucket.usage.cachedInputTokens, 0)
         XCTAssertEqual(bucket.usage.cacheCreationInputTokens, 0)
         XCTAssertEqual(bucket.usage.outputTokens, 470)
         XCTAssertEqual(bucket.usage.reasoningOutputTokens, 91)
-        XCTAssertEqual(bucket.usage.totalTokens, 16_715)
+        XCTAssertEqual(bucket.usage.totalTokens, 15_397)
         XCTAssertEqual(bucket.conversationCount, 1)
-        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:session-1:\(sampleResponseID)"))
+        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:\(sampleResponseID)"))
     }
 
     func test_secondScan_skipsUnchangedFilesAndDoesNotDuplicate() throws {
@@ -207,7 +207,7 @@ final class AntigravityUsageCollectorTests: XCTestCase {
         scanOnce()
         pumpUntil { self.backfillStates.count == 2 }
         let firstTotal = store.totalTokens()
-        XCTAssertEqual(firstTotal, 16_715)
+        XCTAssertEqual(firstTotal, 15_397)
         XCTAssertEqual(collector.parsedFileCount, 1)
 
         rescan()
@@ -255,7 +255,7 @@ final class AntigravityUsageCollectorTests: XCTestCase {
             modificationDate: Date(timeIntervalSince1970: 1_700_000_000)
         )
         scanOnce()
-        XCTAssertEqual(store.totalTokens(), 16_715)
+        XCTAssertEqual(store.totalTokens(), 15_397)
 
         // 追加第二条生成（新 responseId / 不同半小时桶）后重写库文件。
         let newResponseID = "second-response-id"
@@ -276,13 +276,13 @@ final class AntigravityUsageCollectorTests: XCTestCase {
         pumpUntil { self.collector.scanCount == 2 }
 
         XCTAssertEqual(collector.parsedFileCount, 2, "文件变化后重新解析")
-        XCTAssertEqual(store.totalConversations(), 2, "只新增一条，旧行去重")
-        XCTAssertEqual(store.totalTokens(), 16_715 + 500)
+        XCTAssertEqual(store.totalConversations(), 1, "同一会话文件只计 1 次对话")
+        XCTAssertEqual(store.totalTokens(), 15_397 + 500)
         XCTAssertEqual(
             store.bucketsByKey.values.map(\.key.bucketStart.timeIntervalSince1970).sorted(),
             [1_792_204_200, 1_792_207_800]
         )
-        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:session-1:\(newResponseID)"))
+        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:\(newResponseID)"))
     }
 
     // MARK: - 空目录 / 坏库 / 缺表
@@ -317,7 +317,7 @@ final class AntigravityUsageCollectorTests: XCTestCase {
         // 只有 gen_metadata 表（steps/trajectory 缺失）：时间回退到文件 mtime，模型回退 unknown。
         try writeDatabase(
             named: "minimal-session",
-            generations: [(0, AntigravityTestProto.generation(usage: AntigravityTestProto.usage(fixed: 100)))],
+            generations: [(0, AntigravityTestProto.generation(usage: AntigravityTestProto.usage(input: 100)))],
             includeOptionalTables: false,
             modificationDate: Date(timeIntervalSince1970: 1_700_000_000)
         )
@@ -364,8 +364,50 @@ final class AntigravityUsageCollectorTests: XCTestCase {
         scanOnce()
         XCTAssertEqual(store.totalConversations(), 2, "CLI/IDE 各自独立计数")
         XCTAssertEqual(store.totalTokens(), 200)
-        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:same-session:shared-response"))
-        XCTAssertTrue(store.seenKeys.contains("antigravity:ide:same-session:shared-response"))
+        XCTAssertTrue(store.seenKeys.contains("antigravity:cli:shared-response"))
+        XCTAssertTrue(store.seenKeys.contains("antigravity:ide:shared-response"))
+    }
+
+    func test_crossDatabaseDuplicateResponseID_countedOnce() throws {
+        let generation = plainGenerationData(responseID: "forked-response", fixedInput: 250)
+        try writeDatabase(
+            named: "session-a",
+            in: ideDir,
+            generations: [(0, generation)],
+            modificationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        try writeDatabase(
+            named: "session-b",
+            in: ideDir,
+            generations: [(0, generation)],
+            modificationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        scanOnce()
+        XCTAssertEqual(store.totalTokens(), 250, "fork/复制会话共享 responseID 跨库只计一次")
+    }
+
+    func test_walSidecarChange_triggersRescan() throws {
+        let url = try writeDatabase(
+            named: "wal-session",
+            in: ideDir,
+            generations: [(0, plainGenerationData(responseID: "wal-r1", fixedInput: 100))],
+            modificationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        scanOnce()
+        XCTAssertEqual(collector.parsedFileCount, 1)
+
+        // 模拟 SQLite WAL 写入：主库 size/mtime 不变，仅 -wal 文件变化。
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        try Data("wal-change".utf8).write(to: walURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_700_000_500)],
+            ofItemAtPath: walURL.path
+        )
+
+        rescan()
+        pumpUntil { self.collector.scanCount == 2 }
+        XCTAssertEqual(collector.parsedFileCount, 2, "-wal 变化必须触发重新解析")
     }
 
     // MARK: - 调度生命周期

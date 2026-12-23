@@ -9,6 +9,8 @@ final class UsageAggregator {
     /// 从持久化读取既有累计（桶首次被触碰时调用一次）。
     private let seedLoader: (UsageBucketKey) -> UsageBucketState?
     private var buckets: [UsageBucketKey: UsageBucketState] = [:]
+    /// 本次累积的桶增量（供 ScanCommit.bucketDeltas 原子累加，避免跨采集器并发覆盖）。
+    private var deltas: [UsageBucketKey: UsageBucketState] = [:]
     /// 本次被触碰的桶（只写这些，参考 02 touchedBuckets）。
     private(set) var touched = Set<UsageBucketKey>()
 
@@ -20,6 +22,8 @@ final class UsageAggregator {
     func ingest(usage delta: TokenUsage, conversationDelta: Int, key: UsageBucketKey) {
         let current = buckets[key] ?? seedLoader(key) ?? .empty(key)
         buckets[key] = current.adding(usage: delta, conversations: conversationDelta)
+        let currentDelta = deltas[key] ?? .empty(key)
+        deltas[key] = currentDelta.adding(usage: delta, conversations: conversationDelta)
         touched.insert(key)
     }
 
@@ -27,6 +31,15 @@ final class UsageAggregator {
     func drainTouched() -> [UsageBucketState] {
         let states = touched.compactMap { buckets[$0] }
         touched.removeAll()
+        deltas.removeAll()
+        return states
+    }
+
+    /// 取出本次触碰桶的净增量（保留正负，供事务内原子累加），并清空 deltas 与 touched。
+    func drainDeltas() -> [UsageBucketState] {
+        let states = touched.compactMap { deltas[$0] }
+        touched.removeAll()
+        deltas.removeAll()
         return states
     }
 }

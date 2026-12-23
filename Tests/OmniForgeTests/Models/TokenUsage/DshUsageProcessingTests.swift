@@ -21,16 +21,22 @@ final class DshUsageProcessingTests: XCTestCase {
         XCTAssertEqual(tokens?.cacheCreationInputTokens, 5)
         XCTAssertEqual(tokens?.outputTokens, 30, "output 必须拆出 reasoning")
         XCTAssertEqual(tokens?.reasoningOutputTokens, 10)
-        XCTAssertEqual(tokens?.totalTokens, 140, "total 不含缓存读写")
+        XCTAssertEqual(tokens?.totalTokens, 1045, "total 含缓存读写六列正交求和")
     }
 
     func test_tokenUsage_zeroTotalsReturnsNil() {
-        let usage: [String: Any] = [
+        let cacheOnly: [String: Any] = [
             "inputTokens": 0,
             "outputTokens": 0,
             "cacheReadTokens": 100,
         ]
-        XCTAssertNil(DshUsageProcessing.tokenUsage(from: usage), "只有缓存不产生计数")
+        XCTAssertEqual(DshUsageProcessing.tokenUsage(from: cacheOnly)?.totalTokens, 100, "缓存读计入总量")
+        let allZero: [String: Any] = [
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "cacheReadTokens": 0,
+        ]
+        XCTAssertNil(DshUsageProcessing.tokenUsage(from: allZero), "全零不产生计数")
     }
 
     // MARK: - 事件 → 入桶事件
@@ -137,6 +143,27 @@ final class DshUsageProcessingTests: XCTestCase {
             fallbackProvider: nil
         )
         XCTAssertEqual(parsed?.model, "x-ai/grok-4.6")
+    }
+
+    func test_usageEvent_prefersReplayStateResponseIdForCrossSourceDedup() {
+        let event = event(type: "assistant/message", seq: 31, time: 1_792_205_216_000, data: [
+            "message": [
+                "id": "local-uuid-123",
+                "source": [
+                    "provider": "magpie",
+                    "model": "deepseek-v4.1-flash",
+                    "replayState": ["response": ["responseId": "upstream-resp-999"]],
+                ],
+            ],
+            "usage": ["inputTokens": 10, "outputTokens": 2],
+        ])
+        let parsed = DshUsageProcessing.usageEvent(
+            event,
+            sessionID: "session-a",
+            fallbackModel: nil,
+            fallbackProvider: nil
+        )
+        XCTAssertEqual(parsed?.responseID, "upstream-resp-999", "replayState.response.responseId 优先于本地 message.id")
     }
 
     func test_usageEvent_missingTimeReturnsNil() {
