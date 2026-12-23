@@ -11,9 +11,20 @@ enum PinnedScreenshotGeometry {
     static let minScale: CGFloat = 0.05
     static let maxScale: CGFloat = 8
     static let defaultScale: CGFloat = 1
+    /// 缩放比较容差，避免浮点尾差导致无意义的窗口重绘。
+    static let scaleEpsilon: CGFloat = 1e-6
+    /// 离散滚轮每格线性缩放步进（相对原始自然尺寸）。
+    static let discreteScrollScaleStep: CGFloat = 0.10
+    /// 连续像素输入（触控板 / Magic Mouse / 平滑滚动）每点线性缩放系数。
+    /// 1 / 400 = 0.0025：滑动 400pt 线性变化 100%；配合平滑滚动默认步长 40px/格，
+    /// 单格总变化恰好也是 10%。
+    static let preciseScrollScalePerPoint: CGFloat = 0.0025
     static let minOpacity: CGFloat = 0.15
     static let maxOpacity: CGFloat = 1
     static let defaultOpacity: CGFloat = 1
+    /// 窗口四周为外侧双层边框与柔和外阴影预留的对称透明边距（点）。
+    /// 图片显示尺寸、贴图原点与缩放锚点均以图片本体矩形为准。
+    static let shadowInset: CGFloat = 20
 
     /// 缩放锚点：滚轮缩放时固定一种可测策略。
     enum ScaleAnchor: Equatable, Sendable {
@@ -123,6 +134,111 @@ enum PinnedScreenshotGeometry {
         return CGSize(width: floor(naturalSize.width * ratio), height: floor(naturalSize.height * ratio))
     }
 
+    /// 由滚轮事件参数线性计算目标缩放比例。
+    /// - 惯性阶段或零位移返回 nil（手停即停）。
+    /// - 连续像素输入（触控板 / Magic Mouse / 平滑滚动合成事件）：与 `scrollingDeltaY` 线性成正比。
+    /// - 离散刻度输入（普通机械滚轮）：每格固定 ±`discreteScrollScaleStep`，并在跨越 100% 时吸附。
+    static func targetScaleAfterScroll(
+        currentScale: CGFloat,
+        scrollingDeltaY: CGFloat,
+        hasPreciseScrollingDeltas: Bool,
+        isMomentum: Bool
+    ) -> CGFloat? {
+        guard !isMomentum,
+              currentScale.isFinite, currentScale > 0,
+              scrollingDeltaY.isFinite, scrollingDeltaY != 0 else {
+            return nil
+        }
+
+        let rawNext: CGFloat
+        if hasPreciseScrollingDeltas {
+            // 保留浮点精度，避免触控板慢滑或平滑滚动微帧被四舍五入吞掉。
+            rawNext = currentScale + scrollingDeltaY * preciseScrollScalePerPoint
+        } else {
+            let direction: CGFloat = scrollingDeltaY > 0 ? 1 : -1
+            let stepped = ((currentScale + direction * discreteScrollScaleStep) * 100).rounded() / 100
+            // 非整 10% 比例（如超大图初始适应屏幕的 57%）跨过 100% 时精确停在原始尺寸。
+            if (currentScale < defaultScale && stepped > defaultScale)
+                || (currentScale > defaultScale && stepped < defaultScale) {
+                rawNext = defaultScale
+            } else {
+                rawNext = stepped
+            }
+        }
+
+        let clamped = clampedScale(rawNext)
+        guard abs(clamped - currentScale) >= scaleEpsilon else { return nil }
+        return clamped
+    }
+
+    /// 由触控板双指捏合增量线性计算目标缩放比例。
+    static func targetScaleAfterMagnify(
+        currentScale: CGFloat,
+        magnification: CGFloat
+    ) -> CGFloat? {
+        guard currentScale.isFinite, currentScale > 0,
+              magnification.isFinite, magnification != 0 else {
+            return nil
+        }
+        let clamped = clampedScale(currentScale + magnification)
+        guard abs(clamped - currentScale) >= scaleEpsilon else { return nil }
+        return clamped
+    }
+
+    /// 由原始自然尺寸与目标绝对比例计算新 frame 与实际生效比例。
+    /// 不以当前窗口尺寸递推，避免舍入漂移；受最小/最大边约束时返回实际生效比例，防止状态虚涨或虚降。
+    static func frameForScale(
+        naturalSize: CGSize,
+        currentFrame: CGRect,
+        targetScale: CGFloat,
+        anchor: ScaleAnchor = .windowCenter
+    ) -> (frame: CGRect, scale: CGFloat)? {
+        guard naturalSize.width.isFinite, naturalSize.height.isFinite,
+              naturalSize.width > 0, naturalSize.height > 0,
+              currentFrame.width.isFinite, currentFrame.height.isFinite,
+              currentFrame.width > 0, currentFrame.height > 0,
+              targetScale.isFinite, targetScale > 0 else {
+            return nil
+        }
+        let aspect = naturalSize.width / naturalSize.height
+        guard aspect.isFinite, aspect > 0 else { return nil }
+
+        let clampedTarget = clampedScale(targetScale)
+        var width = naturalSize.width * clampedTarget
+        var height = naturalSize.height * clampedTarget
+        var wasClampedByEdge = false
+
+        let maxEdge = max(width, height)
+        if maxEdge > maxDisplayEdgePoints {
+            let factor = maxDisplayEdgePoints / maxEdge
+            width *= factor
+            height *= factor
+            wasClampedByEdge = true
+        }
+
+        // 本身小于 minDisplayEdgePoints 的极小图允许缩到自身自然尺寸，避免缩小时反向爆大。
+        let effectiveMinEdge = min(minDisplayEdgePoints, min(naturalSize.width, naturalSize.height))
+        let minEdge = min(width, height)
+        if minEdge < effectiveMinEdge {
+            let factor = effectiveMinEdge / minEdge
+            width *= factor
+            height *= factor
+            wasClampedByEdge = true
+            let maxEdge2 = max(width, height)
+            if maxEdge2 > maxDisplayEdgePoints {
+                let factor2 = maxDisplayEdgePoints / maxEdge2
+                width *= factor2
+                height *= factor2
+            }
+        }
+
+        height = width / aspect
+        let size = CGSize(width: width, height: height)
+        let effectiveScale = wasClampedByEdge ? clampedScale(width / naturalSize.width) : clampedTarget
+        let frame = anchoredFrame(size: size, currentFrame: currentFrame, anchor: anchor)
+        return (frame, effectiveScale)
+    }
+
     /// 由当前 frame 与目标缩放倍率计算新 frame（保持宽高比，锚点策略固定）。
     /// `scaleFactor` 为相对当前尺寸的乘数（如 1.1 放大 10%）。
     static func scaledFrame(
@@ -139,7 +255,14 @@ enum PinnedScreenshotGeometry {
             height: currentFrame.height * scaleFactor
         )
         guard let clamped = clampedDisplaySize(proposed) else { return nil }
+        return anchoredFrame(size: clamped, currentFrame: currentFrame, anchor: anchor)
+    }
 
+    private static func anchoredFrame(
+        size: CGSize,
+        currentFrame: CGRect,
+        anchor: ScaleAnchor
+    ) -> CGRect {
         let anchorPoint: CGPoint
         switch anchor {
         case .windowCenter:
@@ -154,10 +277,10 @@ enum PinnedScreenshotGeometry {
         let relX = (anchorPoint.x - currentFrame.minX) / currentFrame.width
         let relY = (anchorPoint.y - currentFrame.minY) / currentFrame.height
         let newOrigin = CGPoint(
-            x: anchorPoint.x - clamped.width * relX,
-            y: anchorPoint.y - clamped.height * relY
+            x: anchorPoint.x - size.width * relX,
+            y: anchorPoint.y - size.height * relY
         )
-        return CGRect(origin: newOrigin, size: clamped)
+        return CGRect(origin: newOrigin, size: size)
     }
 
     /// 将窗口完整放入 `visibleFrame`；优先保持 `preferredOrigin`，必要时平移。
@@ -208,5 +331,23 @@ enum PinnedScreenshotGeometry {
             return nil
         }
         return clampedScale(displaySize.width / natural.width)
+    }
+
+    /// 由图片本体屏幕矩形外扩得到含透明阴影边距的窗口矩形。
+    static func panelFrame(
+        forImageFrame imageFrame: CGRect,
+        shadowInset: CGFloat = shadowInset
+    ) -> CGRect {
+        let inset = max(0, shadowInset.isFinite ? shadowInset : 0)
+        return imageFrame.insetBy(dx: -inset, dy: -inset)
+    }
+
+    /// 由含透明阴影边距的窗口矩形内缩还原图片本体屏幕矩形。
+    static func imageFrame(
+        forPanelFrame panelFrame: CGRect,
+        shadowInset: CGFloat = shadowInset
+    ) -> CGRect {
+        let inset = max(0, shadowInset.isFinite ? shadowInset : 0)
+        return panelFrame.insetBy(dx: inset, dy: inset)
     }
 }

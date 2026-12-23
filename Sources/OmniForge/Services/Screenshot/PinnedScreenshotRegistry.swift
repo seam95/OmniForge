@@ -93,8 +93,8 @@ final class PinnedScreenshotRegistry {
         controller.appearance = appearance
         try controller.present(preferredScreenFrame: preferredScreenFrame, preferredOrigin: preferredOrigin)
         controllers[id] = controller
-        // 新钉图默认选中，允许用户立即按 ESC 撤销本次贴图。
-        selectedId = id
+        // 新钉图默认选中，允许用户立即按 ESC 撤销本次贴图，并同步高亮选中边框。
+        setSelectedId(id)
         ensureEventMonitors()
         Self.logger.info("pinned screenshot id=\(id.uuidString, privacy: .public)")
         return controller.handle
@@ -161,26 +161,43 @@ final class PinnedScreenshotRegistry {
 
     // MARK: - ESC 关闭（选中钉图）
 
-    /// 标记用户刚交互的钉图，作为唯一的 ESC 关闭目标。
+    /// 标记用户刚交互的钉图，作为唯一的 ESC 关闭目标并同步视觉选中态。
     func markTouched(_ id: UUID) {
         guard controllers[id] != nil else { return }
-        selectedId = id
+        setSelectedId(id)
     }
 
     /// 取消当前选中状态。点击贴图以外的区域后调用，ESC 不再影响任何贴图。
     func clearSelectedPin() {
-        selectedId = nil
+        setSelectedId(nil)
     }
 
     /// 统一收尾：移除已关闭的 controller，清除对应选中状态，必要时卸载监听。
     private func handleControllerClosed(_ closedID: UUID) {
         controllers.removeValue(forKey: closedID)
         if selectedId == closedID {
-            selectedId = nil
+            setSelectedId(nil)
         }
         if controllers.isEmpty {
             removeEventMonitors()
         }
+    }
+
+    /// 单一真相源：更新 `selectedId` 时同步传导给旧/新钉图控制器，避免 ESC 目标与边框高亮漂移。
+    private func setSelectedId(_ newID: UUID?) {
+        guard selectedId != newID else { return }
+        if let previousID = selectedId {
+            controllers[previousID]?.setSelected(false)
+        }
+        selectedId = newID
+        if let newID {
+            controllers[newID]?.setSelected(true)
+        }
+    }
+
+    /// 测试用：查询某钉图当前是否处于视觉选中态。
+    func isSelectedForTesting(_ id: UUID) -> Bool {
+        controllers[id]?.isSelected == true
     }
 
     /// 关闭当前选中的钉图；返回值用于决定本地 ESC 是否需要被吞掉。

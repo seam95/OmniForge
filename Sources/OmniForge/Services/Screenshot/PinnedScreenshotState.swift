@@ -31,12 +31,17 @@ struct PinnedScreenshotState: Equatable, Sendable {
     /// 锁定时拒绝缩放；解锁返回夹取后的新 scale。
     /// 已在 min/max 且 factor 继续外扩时返回 nil，避免 frame 与 scale 不一致。
     func proposedScale(multiplying factor: CGFloat) -> CGFloat? {
-        guard !isLocked else { return nil }
         guard factor.isFinite, factor > 0 else { return nil }
-        let next = scale * factor
-        let clamped = PinnedScreenshotGeometry.clampedScale(next)
-        // 无有效变化（含已触顶/触底仍外扩）：调用方应 no-op，不改窗口 frame
-        if clamped == scale {
+        return proposedScale(to: scale * factor)
+    }
+
+    /// 锁定时拒绝缩放；解锁返回夹取后的绝对目标 scale。
+    /// 与当前 scale 无有效变化时返回 nil，避免无谓更新窗口 frame。
+    func proposedScale(to targetScale: CGFloat) -> CGFloat? {
+        guard !isLocked else { return nil }
+        guard targetScale.isFinite, targetScale > 0 else { return nil }
+        let clamped = PinnedScreenshotGeometry.clampedScale(targetScale)
+        if abs(clamped - scale) < PinnedScreenshotGeometry.scaleEpsilon {
             return nil
         }
         return clamped

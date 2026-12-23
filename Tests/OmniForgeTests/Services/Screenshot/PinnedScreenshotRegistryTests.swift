@@ -90,30 +90,41 @@ final class PinnedScreenshotRegistryTests: XCTestCase {
     func test_newPin_isSelectedAndCanBeClosedWithEscape() throws {
         let h = try registry.pin(result: try makeResult())
         XCTAssertEqual(registry.count, 1)
+        XCTAssertTrue(registry.isSelectedForTesting(h.id))
 
         XCTAssertTrue(registry.closeSelectedPin())
         XCTAssertEqual(registry.count, 0)
         XCTAssertNil(registry.handle(for: h.id))
+        XCTAssertFalse(registry.isSelectedForTesting(h.id))
     }
 
     func test_markTouched_switchesSelectedPin() throws {
         let h1 = try registry.pin(result: try makeResult())
         let h2 = try registry.pin(result: try makeResult())
         XCTAssertEqual(registry.count, 2)
+        XCTAssertFalse(registry.isSelectedForTesting(h1.id))
+        XCTAssertTrue(registry.isSelectedForTesting(h2.id))
 
         registry.markTouched(h1.id)
+        XCTAssertTrue(registry.isSelectedForTesting(h1.id))
+        XCTAssertFalse(registry.isSelectedForTesting(h2.id))
+
         XCTAssertTrue(registry.closeSelectedPin())
         XCTAssertEqual(registry.count, 1)
         XCTAssertNil(registry.handle(for: h1.id))
         XCTAssertNotNil(registry.handle(for: h2.id))
+        XCTAssertFalse(registry.isSelectedForTesting(h2.id))
     }
 
     func test_clearingSelection_keepsPinsWhenEscapeIsPressed() throws {
         let h1 = try registry.pin(result: try makeResult())
         let h2 = try registry.pin(result: try makeResult())
         XCTAssertEqual(registry.count, 2)
+        XCTAssertTrue(registry.isSelectedForTesting(h2.id))
 
         registry.clearSelectedPin()
+        XCTAssertFalse(registry.isSelectedForTesting(h1.id))
+        XCTAssertFalse(registry.isSelectedForTesting(h2.id))
         XCTAssertFalse(registry.closeSelectedPin())
         XCTAssertEqual(registry.count, 2)
         XCTAssertNotNil(registry.handle(for: h1.id))

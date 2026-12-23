@@ -956,6 +956,7 @@ struct Strings: Equatable {
     // Pin 上下文菜单（T15 L10n 收口，原硬编码中文）
     let screenshotPinMenuCopy: String
     let screenshotPinMenuSave: String
+    let screenshotPinMenuActualSize: String
     let screenshotPinMenuLock: String
     let screenshotPinMenuUnlock: String
     let screenshotPinMenuClickThrough: String

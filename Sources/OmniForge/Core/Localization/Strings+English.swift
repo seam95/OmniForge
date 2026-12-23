@@ -908,6 +908,7 @@ extension Strings {
         screenshotPresetInvalidInput: "Width and height must be positive integers.",
         screenshotPinMenuCopy: "Copy",
         screenshotPinMenuSave: "Save",
+        screenshotPinMenuActualSize: "Actual Size (100%)",
         screenshotPinMenuLock: "Lock",
         screenshotPinMenuUnlock: "Unlock",
         screenshotPinMenuClickThrough: "Click Through",

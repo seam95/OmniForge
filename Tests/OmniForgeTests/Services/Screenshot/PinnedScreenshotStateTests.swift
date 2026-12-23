@@ -47,6 +47,18 @@ final class PinnedScreenshotStateTests: XCTestCase {
         XCTAssertEqual(state.scale, 1.5, accuracy: 0.0001)
     }
 
+    func test_proposedScale_toAbsoluteTarget_respectsLockAndBounds() {
+        let unlocked = PinnedScreenshotState(scale: 1.0)
+        XCTAssertEqual(unlocked.proposedScale(to: 1.5)!, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(unlocked.proposedScale(to: 99)!, PinnedScreenshotGeometry.maxScale, accuracy: 0.0001)
+        XCTAssertNil(unlocked.proposedScale(to: 1.0))
+        XCTAssertNil(unlocked.proposedScale(to: 0))
+        XCTAssertNil(unlocked.proposedScale(to: .nan))
+
+        let locked = PinnedScreenshotState(scale: 1.0, isLocked: true)
+        XCTAssertNil(locked.proposedScale(to: 1.5))
+    }
+
     func test_lockAndClickThrough_areIndependent() {
         var state = PinnedScreenshotState()
         state.setLocked(true)

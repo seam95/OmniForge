@@ -908,6 +908,7 @@ extension Strings {
         screenshotPresetInvalidInput: "宽和高必须是正整数。",
         screenshotPinMenuCopy: "复制",
         screenshotPinMenuSave: "保存",
+        screenshotPinMenuActualSize: "实际大小（100%）",
         screenshotPinMenuLock: "锁定",
         screenshotPinMenuUnlock: "解锁",
         screenshotPinMenuClickThrough: "点击穿透",
