@@ -2,8 +2,8 @@ import SwiftUI
 
 struct TabPanelView: View {
     @ObservedObject var tabState: TabPanelState
-    let clipboardView: ClipboardHistoryView
-    let quickPhraseView: QuickPhraseView
+    let clipboardView: ClipboardHistoryView?
+    let quickPhraseView: QuickPhraseView?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -23,7 +23,7 @@ struct TabPanelView: View {
 
     private var tabHeader: some View {
         HStack(spacing: 4) {
-            ForEach(TabPanel.allCases) { tab in
+            ForEach(tabState.availableTabs) { tab in
                 TabButton(
                     title: tab.rawValue,
                     isSelected: tabState.selectedTab == tab,
@@ -54,15 +54,19 @@ struct TabPanelView: View {
         PageSwitchHost(
             requestedRoute: tabState.selectedTab,
             semantics: { from, to in
-                .lateral(from: from, to: to, order: TabPanel.allCases)
+                .lateral(from: from, to: to, order: tabState.availableTabs)
             },
             surface: { _ in .clear }
         ) { tab in
             switch tab {
             case .clipboard:
-                clipboardView
+                if let clipboardView {
+                    clipboardView
+                }
             case .quickPhrase:
-                quickPhraseView
+                if let quickPhraseView {
+                    quickPhraseView
+                }
             }
         }
     }

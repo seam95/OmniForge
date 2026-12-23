@@ -28,7 +28,7 @@ final class ControlCenterPanelWindow: NSPanel {
     /// sheet 关闭后 key 自动回归面板，无需干预。
     var shouldCloseOnFocusLoss: Bool { attachedSheet == nil }
 
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { !PanelKeySuppression.isActive }
     override var canBecomeMain: Bool { false }
 
     init(contentRect: NSRect) {

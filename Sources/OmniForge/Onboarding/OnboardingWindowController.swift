@@ -61,7 +61,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         let view = OnboardingView(coordinator: coordinator, l10n: l10n)
         let hostingController = NSHostingController(rootView: view)
 
-        let window = NSWindow(contentViewController: hostingController)
+        let window = SuppressibleKeyWindow(contentViewController: hostingController)
         window.title = ""
         window.styleMask = [.titled, .closable]
         window.titlebarAppearsTransparent = true
@@ -111,7 +111,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         )
         let hostingController = NSHostingController(rootView: view)
 
-        let window = NSWindow(contentViewController: hostingController)
+        let window = SuppressibleKeyWindow(contentViewController: hostingController)
         window.title = l10n.s.whatsNewTitle
         window.styleMask = [.titled, .closable]
         window.center()

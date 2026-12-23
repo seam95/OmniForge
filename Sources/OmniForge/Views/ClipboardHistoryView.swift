@@ -17,9 +17,22 @@ struct ClipboardHistoryView: View {
     @State private var scrollOffsetY: CGFloat = 0
     @State private var isListHovered: Bool = false
 
+    private struct SelectedTextDetail {
+        let entryID: UUID
+        let contentHash: Data?
+        let text: String?
+        let characterCount: Int
+        /// `nil` 表示长文本词数正在后台统计。
+        let wordCount: Int?
+    }
+
     // 派生数据缓存：避免每次 body 重算都重新过滤/分组（hover、选中变化等都会触发 body 重算）
     @State private var filteredCache: [ClipboardEntry]?
     @State private var groupedCache: [ClipboardHistoryGroup]?
+    /// 选中文本详情缓存：避免同一帧详情正文与字数统计重复同步查库和重复分词。
+    @State private var selectedTextDetailCache: SelectedTextDetail?
+    @State private var wordCountTask: Task<Void, Never>?
+    @State private var rowTapDetector = RowTapClickDetector()
     @FocusState private var isSearchFocused: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -42,10 +55,12 @@ struct ClipboardHistoryView: View {
     private static let initialLoadCount = 15
     private static let loadMoreBatchCount = 15
     private static let loadMoreTriggerDistance = 5
+    private static let syncWordCountLimit = 4_000
 
     private var filteredEntries: [ClipboardEntry] {
         if let filteredCache { return filteredCache }
-        return uiState.filteredEntries(from: history.entries)
+        let matchingIDs = history.matchingEntryIDs(for: uiState.searchText)
+        return uiState.filteredEntries(from: history.entries, matchingIDs: matchingIDs)
     }
 
     private var visibleEntries: [ClipboardEntry] {
@@ -88,17 +103,29 @@ struct ClipboardHistoryView: View {
             footer
         }
         .onAppear {
+            rowTapDetector.reset()
             rebuildDerivedState()
+            refreshSelectedTextDetail()
             focusSearchField()
+        }
+        .onDisappear {
+            wordCountTask?.cancel()
+            wordCountTask = nil
         }
         .onChange(of: history.entries) { _, _ in
             rebuildDerivedState()
+            refreshSelectedTextDetail()
         }
         .onChange(of: uiState.searchText) { _, _ in
             rebuildDerivedState()
+            refreshSelectedTextDetail()
         }
         .onChange(of: uiState.filter) { _, _ in
             rebuildDerivedState()
+            refreshSelectedTextDetail()
+        }
+        .onChange(of: uiState.selectedEntryID) { _, _ in
+            refreshSelectedTextDetail()
         }
         .onChange(of: loadedEntryCount) { _, _ in
             rebuildVisibleAndGroupedOnly()
@@ -320,9 +347,10 @@ struct ClipboardHistoryView: View {
                                             isSelected: uiState.selectedEntryID == entry.id,
                                             pasteActionTitle: l10n.s.clipboardActionPaste,
                                             onTap: {
-                                                uiState.selectedEntryID = entry.id
+                                                handleRowTap(for: entry)
                                             },
                                             onPaste: {
+                                                uiState.selectedEntryID = entry.id
                                                 pasteEntry(entry)
                                             },
                                             onAppear: {
@@ -376,6 +404,7 @@ struct ClipboardHistoryView: View {
                 scrollToTop(proxy: proxy, animated: false)
             }
             .onChange(of: uiState.sessionResetToken) { _, _ in
+                rowTapDetector.reset()
                 resetLoadedEntriesForNewSession()
                 updateSelectionIfNeeded()
                 scrollToTop(proxy: proxy, animated: false)
@@ -528,12 +557,20 @@ struct ClipboardHistoryView: View {
     private func metadataDescription(for entry: ClipboardEntry) -> String {
         switch entry.content {
         case .text:
-            guard let text = fullText(for: entry) else { return "-" }
-            let characters = text.count
-            let words = wordCount(for: text)
+            let characters: Int
+            let words: Int?
+            if let cached = cachedTextDetail(for: entry) {
+                guard cached.text != nil else { return "-" }
+                characters = cached.characterCount
+                words = cached.wordCount
+            } else {
+                guard let text = fullText(for: entry) else { return "-" }
+                characters = text.count
+                words = text.count <= Self.syncWordCountLimit ? Self.countWords(in: text) : nil
+            }
             let characterLabel = l10n.s.clipboardDetailCharactersCount
             let wordLabel = l10n.s.clipboardDetailWordsCount
-            if words > 0 {
+            if let words, words > 0 {
                 return "\(characters) \(characterLabel) · \(words) \(wordLabel)"
             } else {
                 return "\(characters) \(characterLabel)"
@@ -543,7 +580,88 @@ struct ClipboardHistoryView: View {
         }
     }
 
+    private func cachedTextDetail(for entry: ClipboardEntry) -> SelectedTextDetail? {
+        guard let cached = selectedTextDetailCache,
+              cached.entryID == entry.id,
+              cached.contentHash == entry.contentHash else {
+            return nil
+        }
+        return cached
+    }
+
+    private func refreshSelectedTextDetail() {
+        guard let entry = selectedEntry, case .text = entry.content else {
+            wordCountTask?.cancel()
+            wordCountTask = nil
+            selectedTextDetailCache = nil
+            return
+        }
+        if cachedTextDetail(for: entry) != nil {
+            return
+        }
+        wordCountTask?.cancel()
+        wordCountTask = nil
+        let text = loadFullText(for: entry)
+        guard let text else {
+            selectedTextDetailCache = SelectedTextDetail(
+                entryID: entry.id,
+                contentHash: entry.contentHash,
+                text: nil,
+                characterCount: 0,
+                wordCount: 0
+            )
+            return
+        }
+        let characterCount = text.count
+        if characterCount <= Self.syncWordCountLimit {
+            selectedTextDetailCache = SelectedTextDetail(
+                entryID: entry.id,
+                contentHash: entry.contentHash,
+                text: text,
+                characterCount: characterCount,
+                wordCount: Self.countWords(in: text)
+            )
+            return
+        }
+
+        // 长文本先展示正文和字符数，词数移至后台统计，避免双击的第一下单击卡主线程。
+        let entryID = entry.id
+        let contentHash = entry.contentHash
+        selectedTextDetailCache = SelectedTextDetail(
+            entryID: entryID,
+            contentHash: contentHash,
+            text: text,
+            characterCount: characterCount,
+            wordCount: nil
+        )
+        wordCountTask = Task.detached(priority: .userInitiated) {
+            let computedWords = Self.countWords(in: text)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let current = selectedTextDetailCache,
+                      current.entryID == entryID,
+                      current.contentHash == contentHash else {
+                    return
+                }
+                selectedTextDetailCache = SelectedTextDetail(
+                    entryID: entryID,
+                    contentHash: contentHash,
+                    text: current.text,
+                    characterCount: current.characterCount,
+                    wordCount: computedWords
+                )
+            }
+        }
+    }
+
     private func fullText(for entry: ClipboardEntry) -> String? {
+        if let cached = cachedTextDetail(for: entry) {
+            return cached.text
+        }
+        return loadFullText(for: entry)
+    }
+
+    private func loadFullText(for entry: ClipboardEntry) -> String? {
         if case .text(let text?) = entry.content {
             return text
         }
@@ -575,7 +693,7 @@ struct ClipboardHistoryView: View {
         }
     }
 
-    private func wordCount(for text: String) -> Int {
+    private static func countWords(in text: String) -> Int {
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.string = text
         var count = 0
@@ -599,7 +717,8 @@ struct ClipboardHistoryView: View {
     /// 重新计算派生数据（filtered → loadedEntryCount → grouped）
     /// 在 entries / searchText / filter 变化，或首次出现时调用
     private func rebuildDerivedState() {
-        let filtered = uiState.filteredEntries(from: history.entries)
+        let matchingIDs = history.matchingEntryIDs(for: uiState.searchText)
+        let filtered = uiState.filteredEntries(from: history.entries, matchingIDs: matchingIDs)
         filteredCache = filtered
 
         // clamp loadedEntryCount 到 [initialLoadCount, filtered.count]，并确保选中项在 loaded 范围内
@@ -671,6 +790,24 @@ struct ClipboardHistoryView: View {
         }
     }
 
+    private func handleRowTap(for entry: ClipboardEntry) {
+        let action = rowTapDetector.registerTap(
+            entryID: entry.id,
+            clickCount: NSApp.currentEvent?.clickCount ?? 1,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            doubleClickInterval: NSEvent.doubleClickInterval
+        )
+        switch action {
+        case .select:
+            uiState.selectedEntryID = entry.id
+        case .paste:
+            uiState.selectedEntryID = entry.id
+            pasteEntry(entry)
+        case .ignore:
+            break
+        }
+    }
+
     private func pasteEntry(_ entry: ClipboardEntry) {
         // blob 类型的条目可能 Data 为 nil（轻量模式），需要先从 DB 加载完整内容
         var entryToPaste = entry
@@ -722,10 +859,10 @@ private struct ClipboardHistoryRow: View {
             Spacer(minLength: 8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(rowBackground)
+        .contentShape(Rectangle())
         .contextMenu {
             Button(pasteActionTitle) {
                 onPaste()
@@ -734,11 +871,6 @@ private struct ClipboardHistoryRow: View {
         .onTapGesture {
             onTap()
         }
-        .simultaneousGesture(
-            TapGesture(count: 2).onEnded {
-                onPaste()
-            }
-        )
         .onHover { hovering in
             withAnimation(Theme.Animation.hover) {
                 isHovered = hovering

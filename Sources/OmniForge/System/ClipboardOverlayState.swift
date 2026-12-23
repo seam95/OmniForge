@@ -29,11 +29,37 @@ final class ClipboardOverlayState: ObservableObject {
     }
 
     func filteredEntries(from entries: [ClipboardEntry]) -> [ClipboardEntry] {
+        filteredEntries(from: entries, matchingIDs: nil)
+    }
+
+    func filteredEntries(
+        from entries: [ClipboardEntry],
+        matchingIDs: Set<UUID>?
+    ) -> [ClipboardEntry] {
         entries.filter { entry in
             filter.matches(entry.type)
         }.filter { entry in
             guard !searchText.isEmpty else { return true }
-            return entry.preview.localizedCaseInsensitiveContains(searchText)
+            if let matchingIDs {
+                return matchingIDs.contains(entry.id)
+                    || entry.preview.localizedCaseInsensitiveContains(searchText)
+            }
+            if entry.preview.localizedCaseInsensitiveContains(searchText) {
+                return true
+            }
+            switch entry.content {
+            case .text(let text?):
+                return text.localizedCaseInsensitiveContains(searchText)
+            case .url(let url):
+                return url.absoluteString.localizedCaseInsensitiveContains(searchText)
+            case .files(let urls):
+                return urls.contains {
+                    $0.lastPathComponent.localizedCaseInsensitiveContains(searchText)
+                        || $0.path.localizedCaseInsensitiveContains(searchText)
+                }
+            default:
+                return false
+            }
         }
     }
 

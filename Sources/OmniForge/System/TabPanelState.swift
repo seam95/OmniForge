@@ -11,21 +11,34 @@ enum TabPanel: String, CaseIterable, Identifiable {
 
 @MainActor
 final class TabPanelState: ObservableObject {
-    @Published var selectedTab: TabPanel = .clipboard
+    let availableTabs: [TabPanel]
+    @Published var selectedTab: TabPanel
+
+    init(availableTabs: [TabPanel] = TabPanel.allCases) {
+        let resolved = availableTabs.isEmpty ? TabPanel.allCases : availableTabs
+        self.availableTabs = resolved
+        self.selectedTab = resolved[0]
+    }
 
     func toggleTab() {
-        selectedTab = selectedTab == .clipboard ? .quickPhrase : .clipboard
+        selectNextTab()
     }
 
     func selectPreviousTab() {
-        let all = TabPanel.allCases
-        guard let index = all.firstIndex(where: { $0 == selectedTab }) else { return }
-        selectedTab = index > 0 ? all[index - 1] : all[all.count - 1]
+        guard availableTabs.count > 1 else { return }
+        guard let index = availableTabs.firstIndex(where: { $0 == selectedTab }) else {
+            selectedTab = availableTabs[0]
+            return
+        }
+        selectedTab = index > 0 ? availableTabs[index - 1] : availableTabs[availableTabs.count - 1]
     }
 
     func selectNextTab() {
-        let all = TabPanel.allCases
-        guard let index = all.firstIndex(where: { $0 == selectedTab }) else { return }
-        selectedTab = index < all.count - 1 ? all[index + 1] : all[0]
+        guard availableTabs.count > 1 else { return }
+        guard let index = availableTabs.firstIndex(where: { $0 == selectedTab }) else {
+            selectedTab = availableTabs[0]
+            return
+        }
+        selectedTab = index < availableTabs.count - 1 ? availableTabs[index + 1] : availableTabs[0]
     }
 }

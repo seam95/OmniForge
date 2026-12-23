@@ -22,6 +22,19 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         override var canBecomeMain: Bool { false }
     }
 
+    /// 粘贴目标决策：区分自家文本编辑窗口、第三方非激活悬浮进程与常规外部应用。
+    enum PasteTargetDecision: Equatable {
+        /// 光标在本应用的文本编辑窗口（如便签、翻译窗）
+        case selfTextWindow
+        /// 光标在第三方非激活悬浮进程（如 Spotlight / Raycast 等 `.accessory`/`.prohibited` 进程）：
+        /// 不可激活底层 frontmost 应用，否则会关闭悬浮窗，仅等待系统焦点自然回归该 PID。
+        case externalFloatingProcess(pid_t)
+        /// 光标在外部常规应用（需要激活并等待焦点回归）
+        case externalRegularApp(pid_t)
+        /// 无可用目标（兜底）
+        case none
+    }
+
     private let panel: NSPanel
     private var uiState: ClipboardOverlayState?
     private var quickPhraseState: QuickPhraseOverlayState?
@@ -31,6 +44,9 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
     /// nonactivating 面板持焦期间本 app 抢占系统键盘焦点，orderOut 后焦点可能
     /// 滞留自家其他 keyable 窗口（便签）而不回落，需在注入 Cmd+V 前交还原应用。
     private var appToReactivate: NSRunningApplication?
+    private weak var selfWindowToRestore: NSWindow?
+    private weak var selfResponderToRestore: NSResponder?
+    private var floatingFocusedPIDToRestore: pid_t?
     private var keyEventMonitor: Any?
     private var activeAppObserver: Any?
     private var lastNonSelfActiveApp: NSRunningApplication?
@@ -138,8 +154,11 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         // 重新挂 content 后 AppKit 可能再次改写 frame，装载后再校正一次。
         ensureValidVisibleFrame()
         guard let tabState else { return }
-        tabState.selectedTab = .clipboard
+        tabState.selectedTab = tabState.availableTabs.contains(.clipboard)
+            ? .clipboard
+            : (tabState.availableTabs.first ?? .clipboard)
         resetCurrentTabState()
+        selectInitialEntryForCurrentTab()
         updatePasteTargetName()
         requestSearchFocus()
         startKeyMonitor()
@@ -150,37 +169,53 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         // 粘贴时注入 Cmd+V 才能直接命中原输入框（对齐 Maccy 策略）。
     }
 
-    private func resetCurrentTabState() {
-        guard let tabState, let uiState, let quickPhraseState else { return }
+    private func selectInitialEntryForCurrentTab() {
+        guard let tabState else { return }
         switch tabState.selectedTab {
         case .clipboard:
-            uiState.resetForNewSession()
+            guard let uiState, let clipboardHistory else { return }
+            let entries = filteredClipboardEntries(uiState: uiState, history: clipboardHistory)
+            uiState.updateSelectionIfNeeded(in: entries)
         case .quickPhrase:
-            quickPhraseState.resetForNewSession()
+            guard let quickPhraseState, let quickPhrases else { return }
+            let phrases = quickPhrases.filtered(
+                searchText: quickPhraseState.searchText,
+                group: quickPhraseState.selectedGroup
+            )
+            quickPhraseState.selectedPhraseID = phrases.first?.id
+        }
+    }
+
+    private func resetCurrentTabState() {
+        guard let tabState else { return }
+        switch tabState.selectedTab {
+        case .clipboard:
+            uiState?.resetForNewSession()
+        case .quickPhrase:
+            quickPhraseState?.resetForNewSession()
         }
     }
 
     private func requestSearchFocus() {
-        guard let tabState, let uiState, let quickPhraseState else { return }
+        guard let tabState else { return }
         switch tabState.selectedTab {
         case .clipboard:
-            uiState.requestSearchFocus()
+            uiState?.requestSearchFocus()
         case .quickPhrase:
-            quickPhraseState.requestSearchFocus()
+            quickPhraseState?.requestSearchFocus()
         }
     }
 
     private func updatePasteTargetName() {
-        guard let uiState, let quickPhraseState else { return }
         let appName = pasteTargetDisplayName()
-        uiState.pasteTargetAppName = appName
-        quickPhraseState.updatePasteTargetName(appName)
+        uiState?.pasteTargetAppName = appName
+        quickPhraseState?.updatePasteTargetName(appName)
     }
 
     /// 「将粘贴到 XXX」显示名与实际注入目标保持一致：
-    /// 输入光标在本 app 文本输入（便签）时目标是本 app，否则是原前台应用。
+    /// 依据呼出面板时已经快照记录的目标返回，避免面板持焦后二次探测造成偏差。
     private func pasteTargetDisplayName() -> String? {
-        if selfHoldsKeyboardFocus() {
+        if selfWindowToRestore != nil {
             return NSRunningApplication.current.localizedName
         }
         return previousActiveApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName
@@ -214,20 +249,17 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
     func handleEscapeKey() {
         guard panel.isVisible else { return }
-        guard let tabState, let uiState, let quickPhraseState else { return }
+        guard let tabState else { return }
 
-        let hasSearchText: Bool
         switch tabState.selectedTab {
         case .clipboard:
-            hasSearchText = !uiState.searchText.isEmpty
-            if hasSearchText {
+            if let uiState, !uiState.searchText.isEmpty {
                 uiState.searchText = ""
                 uiState.requestSearchFocus()
                 return
             }
         case .quickPhrase:
-            hasSearchText = !quickPhraseState.searchText.isEmpty
-            if hasSearchText {
+            if let quickPhraseState, !quickPhraseState.searchText.isEmpty {
                 quickPhraseState.searchText = ""
                 quickPhraseState.requestSearchFocus()
                 return
@@ -238,42 +270,60 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
     }
 
     private func installView() {
-        guard let clipboardHistory, let quickPhrases else { return }
+        var availableTabs: [TabPanel] = []
+        let clipboardView: ClipboardHistoryView?
+        if let clipboardHistory {
+            let state = ClipboardOverlayState()
+            self.uiState = state
+            availableTabs.append(.clipboard)
+            clipboardView = ClipboardHistoryView(
+                history: clipboardHistory,
+                l10n: l10n,
+                uiState: state,
+                onRequestClose: { [weak self] in
+                    self?.hide()
+                },
+                onPasteEntry: { [weak self] entry in
+                    self?.pasteEntry(entry, origin: .history)
+                }
+            )
+        } else {
+            self.uiState = nil
+            clipboardView = nil
+        }
 
-        let uiState = ClipboardOverlayState()
-        let quickPhraseState = QuickPhraseOverlayState()
-        let tabState = TabPanelState()
-        self.uiState = uiState
-        self.quickPhraseState = quickPhraseState
+        let tabState = TabPanelState(availableTabs: availableTabs + (quickPhrases != nil ? [.quickPhrase] : []))
+        guard !tabState.availableTabs.isEmpty, clipboardHistory != nil || quickPhrases != nil else { return }
+
+        let quickPhraseView: QuickPhraseView?
+        if let quickPhrases {
+            let state = QuickPhraseOverlayState()
+            self.quickPhraseState = state
+            quickPhraseView = QuickPhraseView(
+                manager: quickPhrases,
+                uiState: state,
+                tabState: tabState,
+                l10n: l10n,
+                onRequestClose: { [weak self] in
+                    self?.hide()
+                },
+                onPasteEntry: { [weak self] entry in
+                    self?.pasteEntry(entry, origin: .quickPhrase)
+                }
+            )
+        } else {
+            self.quickPhraseState = nil
+            quickPhraseView = nil
+        }
+
         self.tabState = tabState
 
         // 直接挂 contentView（不经 NSHostingController）：拖动由 WindowDragHostingView 承担。
         panel.contentView = WindowDragHostingView(
             rootView: AnyView(TabPanelView(
                 tabState: tabState,
-                clipboardView: ClipboardHistoryView(
-                    history: clipboardHistory,
-                    l10n: l10n,
-                    uiState: uiState,
-                    onRequestClose: { [weak self] in
-                        self?.hide()
-                    },
-                    onPasteEntry: { [weak self] entry in
-                        self?.pasteEntry(entry, origin: .history)
-                    }
-                ),
-                quickPhraseView: QuickPhraseView(
-                    manager: quickPhrases,
-                    uiState: quickPhraseState,
-                    tabState: tabState,
-                    l10n: l10n,
-                    onRequestClose: { [weak self] in
-                        self?.hide()
-                    },
-                    onPasteEntry: { [weak self] entry in
-                        self?.pasteEntry(entry, origin: .quickPhrase)
-                    }
-                )
+                clipboardView: clipboardView,
+                quickPhraseView: quickPhraseView
             ))
         )
     }
@@ -285,36 +335,107 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         installView()
     }
 
+    /// 粘贴目标纯决策核心（可单测）。
+    nonisolated static func resolvePasteTarget(
+        selfHoldsTextFocus: Bool,
+        axFocusedPID: pid_t?,
+        axFocusedAppPolicy: NSApplication.ActivationPolicy?,
+        frontmostPID: pid_t?,
+        frontmostIsSelf: Bool,
+        lastNonSelfPID: pid_t?,
+        selfPID: pid_t
+    ) -> PasteTargetDecision {
+        if selfHoldsTextFocus {
+            return .selfTextWindow
+        }
+        if let axPID = axFocusedPID, axPID != selfPID {
+            if frontmostPID == nil || axPID != frontmostPID {
+                if let policy = axFocusedAppPolicy, policy != .regular {
+                    return .externalFloatingProcess(axPID)
+                }
+                if axFocusedAppPolicy == .regular {
+                    return .externalRegularApp(axPID)
+                }
+            }
+        }
+        if frontmostIsSelf {
+            if let lastNonSelfPID {
+                return .externalRegularApp(lastNonSelfPID)
+            }
+            return .none
+        }
+        if let frontmostPID {
+            return .externalRegularApp(frontmostPID)
+        }
+        return .none
+    }
+
     /// 记录呼出面板前的应用，仅用于「将粘贴到 XXX」的名称展示；
-    /// 同时决定粘贴后是否要把系统焦点交还原应用。
+    /// 同时决定粘贴后是否要把系统焦点交还原应用 / 自家编辑窗 / 第三方悬浮窗。
     private func rememberPreviousApp() {
+        let axPID = Self.axFocusedPID()
         let frontmost = NSWorkspace.shared.frontmostApplication
-        if selfHoldsKeyboardFocus() {
-            // 输入光标在本 app 的文本输入（便签编辑中）：粘贴目标即该输入，无需交还焦点。
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let activeSelfKeyWindow = (NSApp.keyWindow !== panel) ? NSApp.keyWindow : nil
+        let selfTextFocus = Self.holdsKeyboardFocus(
+            axFocusedPID: axPID,
+            keyWindow: activeSelfKeyWindow,
+            selfPID: selfPID
+        )
+        let axApp = axPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let decision = Self.resolvePasteTarget(
+            selfHoldsTextFocus: selfTextFocus,
+            axFocusedPID: axPID,
+            axFocusedAppPolicy: axApp?.activationPolicy,
+            frontmostPID: frontmost?.processIdentifier,
+            frontmostIsSelf: isSelfApp(frontmost),
+            lastNonSelfPID: lastNonSelfActiveApp?.processIdentifier,
+            selfPID: selfPID
+        )
+
+        switch decision {
+        case .selfTextWindow:
+            // 输入光标在本 app 的文本输入（便签/翻译编辑中）：记住目标窗口与控件以便关闭面板后精确恢复。
+            selfWindowToRestore = activeSelfKeyWindow
+            selfResponderToRestore = activeSelfKeyWindow?.firstResponder
+            floatingFocusedPIDToRestore = nil
             previousActiveApp = lastNonSelfActiveApp
             appToReactivate = nil
-        } else if isSelfApp(frontmost) {
-            previousActiveApp = lastNonSelfActiveApp
-            appToReactivate = lastNonSelfActiveApp
-        } else {
-            previousActiveApp = frontmost
-            appToReactivate = frontmost
+        case .externalFloatingProcess(let pid):
+            floatingFocusedPIDToRestore = pid
+            selfWindowToRestore = nil
+            selfResponderToRestore = nil
+            previousActiveApp = axApp ?? frontmost
+            appToReactivate = nil
+        case .externalRegularApp(let pid):
+            let resolvedApp: NSRunningApplication?
+            if frontmost?.processIdentifier == pid {
+                resolvedApp = frontmost
+            } else if axApp?.processIdentifier == pid {
+                resolvedApp = axApp
+            } else if lastNonSelfActiveApp?.processIdentifier == pid {
+                resolvedApp = lastNonSelfActiveApp
+            } else {
+                resolvedApp = NSRunningApplication(processIdentifier: pid)
+            }
+            selfWindowToRestore = nil
+            selfResponderToRestore = nil
+            floatingFocusedPIDToRestore = nil
+            previousActiveApp = resolvedApp
+            appToReactivate = resolvedApp
+        case .none:
+            selfWindowToRestore = nil
+            selfResponderToRestore = nil
+            floatingFocusedPIDToRestore = nil
+            previousActiveApp = nil
+            appToReactivate = nil
         }
     }
 
-    /// 系统键盘焦点是否落在本 app 的文本输入上（输入光标真实所在）。
+    /// 判断输入光标是否落在本应用文本输入上的纯函数核心（可单测）。
     /// 不能只看前台应用：便签是 nonactivating 面板，可持光标输入而前台仍是别家 app；
     /// 也不能只看 NSApp.keyWindow：后台 app 的 keyWindow 可能残留旧值（假阳性）。
     /// 双保险：AX 焦点应用是本 app 且 key window 的 first responder 是文本视图。
-    private func selfHoldsKeyboardFocus() -> Bool {
-        Self.holdsKeyboardFocus(
-            axFocusedPID: Self.axFocusedPID(),
-            keyWindow: NSApp.keyWindow,
-            selfPID: ProcessInfo.processInfo.processIdentifier
-        )
-    }
-
-    /// `selfHoldsKeyboardFocus` 的纯函数核心（可单测）。
     static func holdsKeyboardFocus(axFocusedPID: pid_t?, keyWindow: NSWindow?, selfPID: pid_t) -> Bool {
         guard axFocusedPID == selfPID else { return false }
         guard let keyWindow else { return false }
@@ -335,6 +456,9 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
         previousActiveApp = nil
         appToReactivate = nil
+        selfWindowToRestore = nil
+        selfResponderToRestore = nil
+        floatingFocusedPIDToRestore = nil
         isProgrammaticDismiss = false
     }
 
@@ -353,6 +477,9 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
     private func startActiveAppObserver() {
         guard activeAppObserver == nil else { return }
+        if let current = NSWorkspace.shared.frontmostApplication, !isSelfApp(current) {
+            self.lastNonSelfActiveApp = current
+        }
         activeAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -367,8 +494,13 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
     private func isSelfApp(_ app: NSRunningApplication?) -> Bool {
         guard let app else { return false }
-        guard let selfBundleID = Bundle.main.bundleIdentifier else { return false }
-        return app.bundleIdentifier == selfBundleID
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return true
+        }
+        if let selfBundleID = Bundle.main.bundleIdentifier, app.bundleIdentifier == selfBundleID {
+            return true
+        }
+        return false
     }
 
     private func saveWindowFrame() {
@@ -465,14 +597,53 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    /// 面板本地按键监听器是否应接管本次按键事件（纯函数，便于单测）。
+    /// 以下场景一律放行给系统/输入法/弹窗自行处理：
+    /// - 面板不可见、非 key window、或正在展示子弹窗（如快捷短语编辑器 Sheet）；
+    /// - 第一响应者处于输入法组词态（`hasMarkedText()` 为 true），避免拼音按回车/Esc/方向键被误截胡；
+    /// - 携带 Command/Control/Option 修饰键，或除 Shift+Tab 外的 Shift 组合键（保护文本选区快捷键）。
+    nonisolated static func shouldInterceptKeyEvent(
+        isPanelVisible: Bool,
+        isPanelKeyWindow: Bool,
+        hasAttachedSheet: Bool,
+        firstResponderHasMarkedText: Bool,
+        modifierFlags: NSEvent.ModifierFlags,
+        keyCode: UInt16
+    ) -> Bool {
+        guard isPanelVisible, isPanelKeyWindow, !hasAttachedSheet, !firstResponderHasMarkedText else {
+            return false
+        }
+        let blockingModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        guard modifierFlags.intersection(blockingModifiers).isEmpty else {
+            return false
+        }
+        if keyCode != UInt16(kVK_Tab), modifierFlags.contains(.shift) {
+            return false
+        }
+        return true
+    }
+
     private func startKeyMonitor() {
         guard keyEventMonitor == nil else { return }
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             guard let tabState = self.tabState else { return event }
 
-            // Tab 切换
+            let hasMarkedText = (self.panel.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
+            guard Self.shouldInterceptKeyEvent(
+                isPanelVisible: self.panel.isVisible,
+                isPanelKeyWindow: self.panel.isKeyWindow,
+                hasAttachedSheet: self.panel.attachedSheet != nil,
+                firstResponderHasMarkedText: hasMarkedText,
+                modifierFlags: event.modifierFlags,
+                keyCode: event.keyCode
+            ) else {
+                return event
+            }
+
+            // Tab 切换（仅多 Tab 可用时切换）
             if event.keyCode == UInt16(kVK_Tab) {
+                guard tabState.availableTabs.count > 1 else { return nil }
                 if event.modifierFlags.contains(.shift) {
                     tabState.selectPreviousTab()
                 } else {
@@ -535,33 +706,136 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
     private func navigateClipboard(direction: Int) {
         guard let uiState, let clipboardHistory else { return }
-        let entries = uiState.filteredEntries(from: clipboardHistory.entries)
+        let entries = filteredClipboardEntries(uiState: uiState, history: clipboardHistory)
         uiState.moveSelection(in: entries, direction: direction)
+    }
+
+    private func filteredClipboardEntries(
+        uiState: ClipboardOverlayState,
+        history: ClipboardHistoryManager
+    ) -> [ClipboardEntry] {
+        let matchingIDs = history.matchingEntryIDs(for: uiState.searchText)
+        return uiState.filteredEntries(from: history.entries, matchingIDs: matchingIDs)
+    }
+
+    /// 等待外部应用（常规应用或第三方悬浮进程）稳定承接键盘焦点后再允许注入 Cmd+V。
+    /// - `minSettleInterval`：强制最小退场稳定窗口，避免 0ms 同步发射导致 `orderOut` 未 flush 或目标应用吞键；
+    /// - `modifierWaitLimit`：若呼出快捷键的物理修饰键（Shift/Option/Control）尚未松开，最多等待至该上限。
+    nonisolated static func waitForExternalFocusHandoff(
+        targetPID: pid_t,
+        selfPID: pid_t,
+        timeout: TimeInterval = 0.35,
+        minSettleInterval: TimeInterval = 0.03,
+        modifierWaitLimit: TimeInterval = 0.12,
+        now: () -> Date = Date.init,
+        step: () -> Void = {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
+        },
+        currentAXFocusedPID: () -> pid_t? = { ClipboardWindowController.axFocusedPID() },
+        hasConflictingModifiers: () -> Bool = { ClipboardWindowController.hasConflictingPhysicalModifiers() }
+    ) -> Bool {
+        let start = now()
+        while true {
+            let elapsed = now().timeIntervalSince(start)
+            if elapsed >= timeout {
+                break
+            }
+            let currentPID = currentAXFocusedPID()
+            let settled = elapsed >= minSettleInterval
+            let modifiersReady = !hasConflictingModifiers() || elapsed >= modifierWaitLimit
+            if settled && modifiersReady && currentPID == targetPID {
+                return true
+            }
+            step()
+        }
+        return currentAXFocusedPID() != selfPID
+    }
+
+    /// 等待自家原编辑窗口（便签/翻译窗）重新成为 key window 并完成退场稳定后再注入 Cmd+V。
+    nonisolated static func waitForSelfWindowFocusRestore(
+        selfPID: pid_t,
+        timeout: TimeInterval = 0.2,
+        minSettleInterval: TimeInterval = 0.025,
+        modifierWaitLimit: TimeInterval = 0.12,
+        now: () -> Date = Date.init,
+        step: () -> Void = {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
+        },
+        isTargetWindowKey: () -> Bool,
+        currentAXFocusedPID: () -> pid_t? = { ClipboardWindowController.axFocusedPID() },
+        hasConflictingModifiers: () -> Bool = { ClipboardWindowController.hasConflictingPhysicalModifiers() }
+    ) -> Bool {
+        let start = now()
+        while true {
+            let elapsed = now().timeIntervalSince(start)
+            if elapsed >= timeout {
+                break
+            }
+            let settled = elapsed >= minSettleInterval
+            let modifiersReady = !hasConflictingModifiers() || elapsed >= modifierWaitLimit
+            let axPID = currentAXFocusedPID()
+            if settled && modifiersReady && isTargetWindowKey() && (axPID == nil || axPID == selfPID) {
+                return true
+            }
+            step()
+        }
+        return isTargetWindowKey()
+    }
+
+    nonisolated private static func hasConflictingPhysicalModifiers() -> Bool {
+        let flags = CGEventSource.flagsState(.hidSystemState)
+        let conflicting: CGEventFlags = [.maskShift, .maskAlternate, .maskControl]
+        return !flags.intersection(conflicting).isEmpty
     }
 
     /// 构造粘贴后的焦点交还动作：必须在 close（dismiss 会清空状态）之前捕获目标。
     ///
-    /// 面板 orderOut 后 AppKit 会在本 app 内解析新 key window（便签承接），
-    /// 系统焦点滞留便签会让注入的 Cmd+V 错投。做法：activate 原应用 + 轮询
-    /// AX 系统焦点直至确认落在目标应用，返回 true 并在**同一调用栈**内注入
-    /// （隔一个 runloop 事件焦点可能回弹）。超时后若焦点可确认仍在本 app
-    /// 则返回 false 跳过注入（剪贴板已写入，可手动粘贴），其余情况放行注入。
+    /// 面板 orderOut 后 AppKit 会在本 app 内解析新 key window（便签/翻译窗/设置窗承接），
+    /// 系统焦点滞留自家窗口会让注入的 Cmd+V 错投或被跳过。确认焦点归还且过完稳定窗口后，
+    /// 在**同一调用栈**内立即注入（隔一个 runloop 事件焦点可能回弹）。
     private func makePasteReactivate() -> (() -> Bool)? {
-        guard let app = appToReactivate else { return nil }
-        return {
-            app.activate(options: [])
-            let deadline = Date().addingTimeInterval(0.3)
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            while Date() < deadline {
-                if Self.axFocusedPID() == app.processIdentifier { return true }
-                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
+        if let app = appToReactivate {
+            return {
+                if #available(macOS 14.0, *), NSApp.isActive {
+                    NSApp.yieldActivation(to: app)
+                }
+                _ = app.activate(options: [.activateIgnoringOtherApps])
+                return Self.waitForExternalFocusHandoff(
+                    targetPID: app.processIdentifier,
+                    selfPID: ProcessInfo.processInfo.processIdentifier
+                )
             }
-            return Self.axFocusedPID() != myPID
         }
+        if let floatingPID = floatingFocusedPIDToRestore {
+            return {
+                Self.waitForExternalFocusHandoff(
+                    targetPID: floatingPID,
+                    selfPID: ProcessInfo.processInfo.processIdentifier
+                )
+            }
+        }
+        if let targetWindow = selfWindowToRestore {
+            weak var weakWindow = targetWindow
+            weak var weakResponder = selfResponderToRestore
+            return {
+                guard let targetWindow = weakWindow, targetWindow.isVisible else { return false }
+                targetWindow.makeKeyAndOrderFront(nil)
+                if let targetResponder = weakResponder,
+                   targetWindow.firstResponder !== targetResponder,
+                   targetResponder.acceptsFirstResponder {
+                    targetWindow.makeFirstResponder(targetResponder)
+                }
+                return Self.waitForSelfWindowFocusRestore(
+                    selfPID: ProcessInfo.processInfo.processIdentifier,
+                    isTargetWindowKey: { targetWindow.isVisible && targetWindow.isKeyWindow }
+                )
+            }
+        }
+        return nil
     }
 
     /// AX 系统键盘焦点所在应用的 pid；读不到（无权限/无焦点）返回 nil。
-    private static func axFocusedPID() -> pid_t? {
+    nonisolated private static func axFocusedPID() -> pid_t? {
         let systemWide = AXUIElementCreateSystemWide()
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &ref) == .success,
@@ -573,7 +847,6 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         return pid
     }
 
-    /// 统一粘贴链路（回车 / 双击共用）：blob 补全 + 写剪贴板 + 关面板 + 焦点交还 + 注入 Cmd+V。
     /// 统一粘贴链路（回车 / 双击 / 右键共用）：blob 补全 + 写剪贴板 + 关面板 + 焦点交还 + 注入 Cmd+V。
     /// 写入成功后按入口处置历史：本应用自己写回的变化不入库，从历史取的条目置顶。
     private func pasteEntry(_ entry: ClipboardEntry, origin: PasteOrigin) {
@@ -588,10 +861,11 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
             break
         }
 
+        let shouldSuppressSelfWindows = (selfWindowToRestore == nil)
         let reactivate = makePasteReactivate()
-        // 需要交还焦点时，同步抑制便签承接 key window（掐灭 orderOut 后的焦点回弹），
-        // 抑制自愈（0.5s），无焦点交还的路径（光标在自家便签）不抑制。
-        if reactivate != nil {
+        // 需要把焦点交还给外部常规应用或第三方悬浮进程时，同步抑制自家可持焦窗口承接 key window
+        // （掐灭 orderOut 后的焦点回弹），抑制窗口 0.5s 自愈；光标在自家便签/翻译窗时不抑制。
+        if shouldSuppressSelfWindows {
             PanelKeySuppression.begin()
         }
         // 暂停 → 写入 → 恢复必须包住写入本身：粘贴链路内部会先关面板，
@@ -617,13 +891,35 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 回车粘贴时的目标条目解析：优先匹配当前选中项；选中尚未同步或不在过滤列表中时回退首条。
+    nonisolated static func resolvedEntryToPaste(
+        selectedID: UUID?,
+        in entries: [ClipboardEntry]
+    ) -> ClipboardEntry? {
+        if let selectedID, let matched = entries.first(where: { $0.id == selectedID }) {
+            return matched
+        }
+        return entries.first
+    }
+
+    /// 快捷短语回车粘贴时的目标条目解析：优先匹配当前选中项；否则回退首条。
+    nonisolated static func resolvedPhraseToPaste(
+        selectedID: UUID?,
+        in phrases: [QuickPhraseEntry]
+    ) -> QuickPhraseEntry? {
+        if let selectedID, let matched = phrases.first(where: { $0.id == selectedID }) {
+            return matched
+        }
+        return phrases.first
+    }
+
     private func pasteSelectedClipboardEntry() {
         guard let uiState, let clipboardHistory else { return }
-        let entries = uiState.filteredEntries(from: clipboardHistory.entries)
-        guard let selectedID = uiState.selectedEntryID,
-              let entry = entries.first(where: { $0.id == selectedID }) else {
+        let entries = filteredClipboardEntries(uiState: uiState, history: clipboardHistory)
+        guard let entry = Self.resolvedEntryToPaste(selectedID: uiState.selectedEntryID, in: entries) else {
             return
         }
+        uiState.selectedEntryID = entry.id
         pasteEntry(entry, origin: .history)
     }
 
@@ -666,10 +962,12 @@ final class ClipboardWindowController: NSObject, NSWindowDelegate {
 
     private func pasteSelectedQuickPhrase() {
         guard let quickPhraseState else { return }
-        guard let selectedID = quickPhraseState.selectedPhraseID else { return }
         guard let quickPhrases else { return }
         let phrases = quickPhrases.filtered(searchText: quickPhraseState.searchText, group: quickPhraseState.selectedGroup)
-        guard let phrase = phrases.first(where: { $0.id == selectedID }) else { return }
+        guard let phrase = Self.resolvedPhraseToPaste(selectedID: quickPhraseState.selectedPhraseID, in: phrases) else {
+            return
+        }
+        quickPhraseState.selectedPhraseID = phrase.id
 
         let entry = ClipboardEntry(
             id: UUID(),

@@ -93,4 +93,40 @@ final class ClipboardHistoryGroupingTests: XCTestCase {
             "用过的条目排到「今天」分组第一位"
         )
     }
+
+    /// 跨年回归：1 月份查看去年 12 月仍在 30 天保留期内的记录，必须归入「更早」而不得丢弃。
+    func test_groupsCrossYearEntriesIntoEarlierWithoutDropping() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2027, month: 1, day: 20, hour: 12))
+        )
+        let janEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 20, hour: 10))),
+            type: .text,
+            preview: "今年1月记录",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("今年1月记录")
+        )
+        let decEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10))),
+            type: .text,
+            preview: "去年12月记录",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("去年12月记录")
+        )
+
+        let groups = ClipboardHistoryGrouper.groups(
+            entries: [janEntry, decEntry],
+            calendar: calendar,
+            now: now
+        )
+
+        XCTAssertEqual(groups.map(\.section), [.today, .earlier])
+        XCTAssertEqual(groups.flatMap(\.entries).map(\.id), [janEntry.id, decEntry.id], "跨年条目不得被静默丢弃")
+    }
 }

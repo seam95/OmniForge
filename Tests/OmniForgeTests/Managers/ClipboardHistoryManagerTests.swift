@@ -814,6 +814,220 @@ final class ClipboardHistoryManagerTests: XCTestCase {
         XCTAssertTrue(store.savedEntries.isEmpty)
     }
 
+    // MARK: - 严格 URL 判定（防自动百分号编码 / Punycode 改写原文）
+
+    func test_capture_preservesOriginalTextWithoutPercentOrPunycodeEncoding() {
+        let cases: [(text: String, expected: ClipboardContentType, note: String)] = [
+            ("https://example.com/docs\n请帮忙看下这个问题", .text, "链接加换行说明不得被编码"),
+            ("https://example.com/a 这是说明文字", .text, "链接加空格说明不得被编码"),
+            ("https://example.com（看这个）", .text, "链接紧跟中文标点不得被 Punycode 编码"),
+            ("https://a.com，https://b.com", .text, "中文逗号连接多个链接不得被破坏"),
+            ("https://zh.wikipedia.org/wiki/剪贴板", .text, "含中文路径的链接原样保留文字"),
+            ("file: Sources/App.swift:42 error: missing return", .text, "file: 开头的报错日志不得判为 URL"),
+            ("file:测试.md", .text, "缺少 file:// 的文本不得判为 URL"),
+            ("file://", .text, "空路径 file:// 不得判为 URL"),
+            ("file:///Users/seam/文档/测试.txt", .text, "含中文本地文件路径原样保存"),
+            ("mailto: 张三 <a@b.com>", .text, "mailto: 加空格说明不得被编码"),
+            ("mailto:负责人", .text, "无邮箱地址的 mailto 不得判为 URL"),
+            ("mailto:", .text, "空 mailto 不得判为 URL"),
+            ("https://example.com/search?q=hello%20world", .url, "纯 ASCII 合法链接仍归 URL"),
+            ("file:///tmp/x", .url, "纯 ASCII file:// 链接仍归 URL"),
+            ("mailto:a@b.c", .url, "合法 mailto 仍归 URL"),
+        ]
+
+        for testCase in cases {
+            let pasteboard = FakeHistoryPasteboardClient()
+            let store = FakeClipboardStore(entries: [])
+            let manager = ClipboardHistoryManager(
+                store: store,
+                userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_stricturl")!,
+                pasteboard: pasteboard
+            )
+
+            pasteboard.text = testCase.text
+            pasteboard.changeCountValue += 1
+            manager.pollPasteboard()
+
+            XCTAssertEqual(manager.entries.count, 1, "「\(testCase.text)」应被采集：\(testCase.note)")
+            XCTAssertEqual(manager.entries.first?.type, testCase.expected, "「\(testCase.text)」\(testCase.note)")
+
+            let saved = store.savedEntries.last?.content
+            switch testCase.expected {
+            case .text:
+                XCTAssertEqual(saved, .text(testCase.text), "「\(testCase.text)」必须原样保存，不得编码改写")
+            case .url:
+                guard case .url(let url) = saved else {
+                    return XCTFail("「\(testCase.text)」应归档为 URL")
+                }
+                XCTAssertEqual(url.absoluteString, testCase.text, "归档 URL 不得改写原始字符串")
+            default:
+                break
+            }
+        }
+    }
+
+    func test_capture_prefersPlainTextOverURLSlotWhenBothPresent() {
+        // 场景 1：带超链接的普通文字（纯文本是原文字，public.url 是编码过的链接）
+        do {
+            let pasteboard = FakeHistoryPasteboardClient()
+            pasteboard.declaredTypesValue = [.string, .URL]
+            pasteboard.text = "人工智能 - 维基百科"
+            pasteboard.urlString = "https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD"
+            let store = FakeClipboardStore(entries: [])
+            let manager = ClipboardHistoryManager(
+                store: store,
+                userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_textOverURL1")!,
+                pasteboard: pasteboard
+            )
+
+            pasteboard.changeCountValue += 1
+            manager.pollPasteboard()
+
+            XCTAssertEqual(manager.entries.first?.type, .text, "同时有纯文本和链接槽位时应保留原文字")
+            XCTAssertEqual(store.savedEntries.last?.content, .text("人工智能 - 维基百科"))
+            XCTAssertEqual(pasteboard.urlStringReadCount, 0, "纯文本已命中时无需读取 public.url")
+        }
+
+        // 场景 2：纯文本为未编码中文网址，public.url 为百分号编码网址
+        do {
+            let pasteboard = FakeHistoryPasteboardClient()
+            pasteboard.declaredTypesValue = [.string, .URL]
+            pasteboard.text = "https://zh.wikipedia.org/wiki/剪贴板"
+            pasteboard.urlString = "https://zh.wikipedia.org/wiki/%E5%89%AA%E8%B4%B4%E6%9D%BF"
+            let store = FakeClipboardStore(entries: [])
+            let manager = ClipboardHistoryManager(
+                store: store,
+                userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_textOverURL2")!,
+                pasteboard: pasteboard
+            )
+
+            pasteboard.changeCountValue += 1
+            manager.pollPasteboard()
+
+            XCTAssertEqual(manager.entries.first?.type, .text)
+            XCTAssertEqual(store.savedEntries.last?.content, .text("https://zh.wikipedia.org/wiki/剪贴板"))
+        }
+
+        // 场景 3：纯文本与链接槽位都是纯 ASCII 标准网址 → 仍归为 .url
+        do {
+            let pasteboard = FakeHistoryPasteboardClient()
+            pasteboard.declaredTypesValue = [.string, .URL]
+            pasteboard.text = "https://example.com/docs"
+            pasteboard.urlString = "https://example.com/docs"
+            let store = FakeClipboardStore(entries: [])
+            let manager = ClipboardHistoryManager(
+                store: store,
+                userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_textOverURL3")!,
+                pasteboard: pasteboard
+            )
+
+            pasteboard.changeCountValue += 1
+            manager.pollPasteboard()
+
+            XCTAssertEqual(manager.entries.first?.type, .url)
+            XCTAssertEqual(store.savedEntries.last?.content, .url(URL(string: "https://example.com/docs")!))
+        }
+    }
+
+    func test_capture_fallsBackToURLSlotWhenPlainTextIsEmpty() {
+        let pasteboard = FakeHistoryPasteboardClient()
+        pasteboard.declaredTypesValue = [.string, .URL]
+        pasteboard.text = ""
+        pasteboard.urlString = "https://example.com/only-url"
+        let store = FakeClipboardStore(entries: [])
+        let manager = ClipboardHistoryManager(
+            store: store,
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_emptyTextFallback")!,
+            pasteboard: pasteboard
+        )
+
+        pasteboard.changeCountValue += 1
+        manager.pollPasteboard()
+
+        XCTAssertEqual(manager.entries.first?.type, .url)
+        XCTAssertEqual(store.savedEntries.last?.content, .url(URL(string: "https://example.com/only-url")!))
+    }
+
+    func test_systemPasteboardClient_readTextFallsBackToPublicText() {
+        let pb = NSPasteboard(name: NSPasteboard.Name("omniforge.readtext.\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+
+        pb.clearContents()
+        pb.setString("仅 public.text 内容", forType: NSPasteboard.PasteboardType("public.text"))
+
+        let client = SystemPasteboardClient(pasteboard: pb)
+        XCTAssertEqual(client.readText(), "仅 public.text 内容")
+    }
+
+    // MARK: - 异步落库竞态保护（待落库缓冲）
+
+    func test_asyncPersist_fullContentAndImageLoaderHitPendingCacheBeforeDBWriteCompletes() {
+        let saveStarted = expectation(description: "save started")
+        let saveFinished = expectation(description: "save finished")
+        let releaseSave = DispatchSemaphore(value: 0)
+
+        let store = BlockingSaveClipboardStore(
+            onSaveStart: { saveStarted.fulfill() },
+            onSaveFinish: { saveFinished.fulfill() },
+            releaseSemaphore: releaseSave
+        )
+        let manager = ClipboardHistoryManager(
+            store: store,
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_pending")!,
+            persistSynchronously: false
+        )
+
+        let longText = String(repeating: "前缀占位内容", count: 25) + "尾部唯一关键词"
+        let entry = makeTextEntry(id: UUID(), text: longText)
+        manager.addEntry(entry)
+
+        wait(for: [saveStarted], timeout: 2.0)
+
+        // 此时后台写库被阻塞尚未完成，数据库中尚无记录；
+        // 主线程 fullContent、后台 loader 和全文搜索均必须命中待落库缓冲，不得返回 nil。
+        XCTAssertNil(store.loadFullContent(for: entry.id), "写库未完成前 DB 中尚无该条目")
+        XCTAssertEqual(manager.fullContent(for: entry.id), .text(longText))
+        XCTAssertEqual(manager.imagePayloadLoader()(entry.id), .text(longText))
+        XCTAssertEqual(manager.matchingEntryIDs(for: "尾部唯一关键词")?.contains(entry.id), true)
+
+        releaseSave.signal()
+        wait(for: [saveFinished], timeout: 2.0)
+
+        // 写库完成后，从 DB 仍能正常读到完整内容。
+        XCTAssertEqual(store.loadFullContent(for: entry.id), .text(longText))
+        XCTAssertEqual(manager.fullContent(for: entry.id), .text(longText))
+    }
+
+    func test_retryLoading_usesStoreRetryAndPrunesExpiredEntries() {
+        let now = Date()
+        let fresh = makeTextEntry(id: UUID(), text: "新鲜条目")
+        let expired = ClipboardEntry(
+            id: UUID(),
+            createdAt: now.addingTimeInterval(-30 * 24 * 60 * 60),
+            type: .text,
+            preview: "过期条目",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text("过期条目")
+        )
+        let store = FakeClipboardStore(entries: [])
+        store.storageErrorMessageValue = "init failed"
+        let manager = ClipboardHistoryManager(
+            store: store,
+            userDefaults: UserDefaults(suiteName: "ClipboardHistoryManagerTests_retry")!
+        )
+        XCTAssertEqual(manager.storageError, "init failed")
+
+        store.retryResultEntries = [fresh, expired]
+        store.storageErrorMessageValue = nil
+        manager.retryLoading()
+
+        XCTAssertEqual(store.retryCallCount, 1)
+        XCTAssertNil(manager.storageError)
+        XCTAssertEqual(manager.entries.map(\.id), [fresh.id], "重试加载后应同步按保留期裁剪")
+        XCTAssertTrue(store.deletedIDs.contains(expired.id))
+    }
+
     private func makeTextEntry(id: UUID, text: String) -> ClipboardEntry {
         ClipboardEntry(
             id: id,
@@ -910,15 +1124,26 @@ private final class FakeClipboardStore: ClipboardStore {
     private(set) var deletedIDs: Set<UUID> = []
     private(set) var releaseMemoryCallCount = 0
     private(set) var touchedEntryIDs: [UUID] = []
+    private(set) var retryCallCount = 0
+    var retryResultEntries: [ClipboardEntry]?
+    var storageErrorMessageValue: String?
 
     init(entries: [ClipboardEntry]) {
         self.entries = entries
     }
 
-    var storageErrorMessage: String? { nil }
+    var storageErrorMessage: String? { storageErrorMessageValue }
 
     func loadEntries() -> [ClipboardEntry] {
         entries
+    }
+
+    func retryLoading() -> [ClipboardEntry] {
+        retryCallCount += 1
+        if let retryResultEntries {
+            entries = retryResultEntries
+        }
+        return entries
     }
 
     func saveEntry(_ entry: ClipboardEntry) {
@@ -943,4 +1168,61 @@ private final class FakeClipboardStore: ClipboardStore {
     func releaseMemory() {
         releaseMemoryCallCount += 1
     }
+}
+
+/// 模拟慢写库的线程安全 Store，用于确定性验证异步落库竞态。
+private final class BlockingSaveClipboardStore: ClipboardStore {
+    private let lock = NSLock()
+    private var entries: [UUID: ClipboardEntry] = [:]
+    private let onSaveStart: () -> Void
+    private let onSaveFinish: () -> Void
+    private let releaseSemaphore: DispatchSemaphore
+
+    init(
+        onSaveStart: @escaping () -> Void,
+        onSaveFinish: @escaping () -> Void,
+        releaseSemaphore: DispatchSemaphore
+    ) {
+        self.onSaveStart = onSaveStart
+        self.onSaveFinish = onSaveFinish
+        self.releaseSemaphore = releaseSemaphore
+    }
+
+    var storageErrorMessage: String? { nil }
+
+    func loadEntries() -> [ClipboardEntry] {
+        lock.withLock { Array(entries.values) }
+    }
+
+    func saveEntry(_ entry: ClipboardEntry) {
+        onSaveStart()
+        _ = releaseSemaphore.wait(timeout: .now() + 5)
+        lock.withLock {
+            entries[entry.id] = entry
+        }
+        onSaveFinish()
+    }
+
+    func deleteEntries(ids: Set<UUID>) {
+        lock.withLock {
+            for id in ids { entries.removeValue(forKey: id) }
+        }
+    }
+
+    func loadFullContent(for entryID: UUID) -> ClipboardContent? {
+        lock.withLock { entries[entryID]?.content }
+    }
+
+    func searchEntryIDs(matching query: String) -> Set<UUID>? {
+        lock.withLock {
+            Set(entries.values.compactMap { entry in
+                if case .text(let text?) = entry.content, text.localizedCaseInsensitiveContains(query) {
+                    return entry.id
+                }
+                return nil
+            })
+        }
+    }
+
+    func releaseMemory() {}
 }

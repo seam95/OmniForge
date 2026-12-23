@@ -52,6 +52,11 @@ protocol KeyEventPosting {
 final class SystemKeyEventPoster: KeyEventPosting {
     /// 低位 0x8 为区分左/右修饰键的设备依赖标志位，部分应用要求其存在才响应合成 Cmd 组合键。
     private static let commandFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x000008)
+    private let keyUpDelayMicroseconds: useconds_t
+
+    init(keyUpDelayMicroseconds: useconds_t = 8_000) {
+        self.keyUpDelayMicroseconds = keyUpDelayMicroseconds
+    }
 
     func postCommandV() {
         postCommand(keyCode: CGKeyCode(kVK_ANSI_V))
@@ -75,6 +80,9 @@ final class SystemKeyEventPoster: KeyEventPosting {
         // 必须走 session tap：macOS 26 起 WindowServer 校验合成事件来源，
         // HID tap 注入的合成事件在部分分发路径被静默丢弃（需「辅助功能」权限，否则同样不生效）。
         keyDown?.post(tap: .cgSessionEventTap)
+        if keyUpDelayMicroseconds > 0 {
+            usleep(keyUpDelayMicroseconds)
+        }
         keyUp?.post(tap: .cgSessionEventTap)
     }
 }
@@ -164,9 +172,12 @@ final class ClipboardPasteService {
         case .text(let text?):
             writer.setString(text, forType: .string)
         case .url(let url):
-            writer.setString(url.absoluteString, forType: .string)
-            writer.setString(url.absoluteString, forType: .URL)
-            writer.writeObjects([url as NSURL])
+            // 单一 NSPasteboardItem 同时声明纯文本与 URL 槽位：
+            // 避免 setString + writeObjects 写出两个重复剪贴板项导致富文本目标重复粘贴。
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .string)
+            item.setString(url.absoluteString, forType: .URL)
+            writer.writeObjects([item])
         case .files(let urls):
             writer.writeObjects(urls as [NSURL])
         case .image(let data?):
@@ -176,7 +187,15 @@ final class ClipboardPasteService {
                 writer.setData(data, forType: .png)
             }
         case .rtf(let data?):
-            writer.setData(data, forType: .rtf)
+            if let plainText = NSAttributedString(rtf: data, documentAttributes: nil)?.string,
+               !plainText.isEmpty {
+                let item = NSPasteboardItem()
+                item.setData(data, forType: .rtf)
+                item.setString(plainText, forType: .string)
+                writer.writeObjects([item])
+            } else {
+                writer.setData(data, forType: .rtf)
+            }
         case .unknown(let data?):
             writer.setData(data, forType: NSPasteboard.PasteboardType("public.data"))
         case .text(nil), .image(nil), .rtf(nil), .unknown(nil):

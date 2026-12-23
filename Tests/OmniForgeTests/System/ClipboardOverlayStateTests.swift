@@ -54,6 +54,33 @@ final class ClipboardOverlayStateTests: XCTestCase {
         XCTAssertEqual(state.sessionResetToken, oldToken + 1)
     }
 
+    func test_filteredEntries_usesMatchingIDsForFullTextSearchBeyondPreview() {
+        let longEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: Date(),
+            type: .text,
+            preview: "前80字预览不包含关键词…",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text(nil)
+        )
+        let otherEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: Date(),
+            type: .text,
+            preview: "另一条无关内容",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text(nil)
+        )
+
+        let state = ClipboardOverlayState()
+        state.searchText = "末尾关键词"
+
+        let result = state.filteredEntries(from: [longEntry, otherEntry], matchingIDs: [longEntry.id])
+        XCTAssertEqual(result.map(\.id), [longEntry.id])
+    }
+
     private func makeEntries() -> [ClipboardEntry] {
         [
             ClipboardEntry(id: UUID(), createdAt: Date(), type: .text, preview: "1", sourceAppBundleID: nil, sourceAppName: nil, content: .text("1")),

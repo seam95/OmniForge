@@ -7,7 +7,15 @@ import os
 final class GRDBClipboardStore: ClipboardStore {
     private static let logger = Logger(subsystem: "com.omniforge.clipboard", category: "store")
 
-    private let databaseQueue: DatabaseQueue?
+    private let databaseURL: URL
+    private let fileManager: FileManager
+    private let legacyStoreDirectoryURL: URL?
+    private let removeLegacyStoreFiles: Bool
+    private let queueLock = OSAllocatedUnfairLock<DatabaseQueue?>(initialState: nil)
+    private var databaseQueue: DatabaseQueue? {
+        get { queueLock.withLock { $0 } }
+        set { queueLock.withLock { $0 = newValue } }
+    }
     private let errorLock = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// 最近一次存储层错误；nil = 健康。init 失败与读写 catch 都会更新，
     /// 由 Manager 透出为界面错误态（不再伪装空库静默丢写）。
@@ -22,14 +30,24 @@ final class GRDBClipboardStore: ClipboardStore {
         legacyStoreDirectoryURL: URL? = nil,
         removeLegacyStoreFiles: Bool = false
     ) {
+        self.databaseURL = databaseURL
+        self.fileManager = fileManager
+        self.legacyStoreDirectoryURL = legacyStoreDirectoryURL
+        self.removeLegacyStoreFiles = removeLegacyStoreFiles
+        openDatabase()
+    }
+
+    /// 尝试打开并初始化数据库；init 与错误态重试共用，允许故障恢复后重新建连。
+    private func openDatabase() {
         do {
             try Self.ensureParentDirectory(for: databaseURL, fileManager: fileManager)
 
             var configuration = Configuration()
             configuration.foreignKeysEnabled = true
 
+            let queue: DatabaseQueue
             do {
-                self.databaseQueue = try Self.setupDatabase(at: databaseURL, configuration: configuration)
+                queue = try Self.setupDatabase(at: databaseURL, configuration: configuration)
             } catch {
                 // 库文件损坏（如 SQLITE_NOTADB / SQLITE_CORRUPT）时，界面上的「重试」
                 // 永远走同一条失败路径，等于功能报废。这里把损坏文件改名保留现场，
@@ -43,13 +61,15 @@ final class GRDBClipboardStore: ClipboardStore {
                 Self.logger.error(
                     "clipboard database corrupted; moved aside to \(renamedURL.lastPathComponent, privacy: .public) and rebuilt an empty store"
                 )
-                self.databaseQueue = try Self.setupDatabase(at: databaseURL, configuration: configuration)
+                queue = try Self.setupDatabase(at: databaseURL, configuration: configuration)
             }
 
             if removeLegacyStoreFiles {
                 let legacyDirectoryURL = legacyStoreDirectoryURL ?? databaseURL.deletingLastPathComponent()
                 Self.removeLegacyStoreFiles(in: legacyDirectoryURL, fileManager: fileManager)
             }
+            self.databaseQueue = queue
+            self.storageErrorMessage = nil
         } catch {
             Self.logger.error("clipboard store init failed: \(error.localizedDescription, privacy: .public)")
             self.databaseQueue = nil
@@ -87,7 +107,7 @@ final class GRDBClipboardStore: ClipboardStore {
         }
 
         do {
-            return try databaseQueue.read { db in
+            let entries: [ClipboardEntry] = try databaseQueue.read { db in
                 let columns: [Column] = [
                     Column("id"), Column("createdAt"), Column("type"), Column("preview"),
                     Column("sourceAppBundleID"), Column("sourceAppName"),
@@ -103,11 +123,53 @@ final class GRDBClipboardStore: ClipboardStore {
                     .fetchAll(db)
                 return records.compactMap { $0.toLightweightClipboardEntry() }
             }
+            storageErrorMessage = nil
+            return entries
         } catch {
             Self.logger.error("loadEntries failed: \(error.localizedDescription, privacy: .public)")
             storageErrorMessage = error.localizedDescription
             return []
         }
+    }
+
+    func retryLoading() -> [ClipboardEntry] {
+        if databaseQueue == nil {
+            openDatabase()
+        }
+        return loadEntries()
+    }
+
+    func searchEntryIDs(matching query: String) -> Set<UUID>? {
+        guard !query.isEmpty, let databaseQueue else { return nil }
+        let escaped = Self.escapeLikePattern(query)
+        let pattern = "%\(escaped)%"
+
+        do {
+            return try databaseQueue.read { db in
+                let idStrings = try String.fetchAll(
+                    db,
+                    sql: #"""
+                        SELECT id FROM clipboard_entries
+                        WHERE preview LIKE ? ESCAPE '\'
+                           OR textValue LIKE ? ESCAPE '\'
+                           OR urlValue LIKE ? ESCAPE '\'
+                           OR filesJSON LIKE ? ESCAPE '\'
+                        """#,
+                    arguments: [pattern, pattern, pattern, pattern]
+                )
+                return Set(idStrings.compactMap(UUID.init(uuidString:)))
+            }
+        } catch {
+            Self.logger.error("searchEntryIDs failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func escapeLikePattern(_ query: String) -> String {
+        query
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
     }
 
     // MARK: - 增量方法

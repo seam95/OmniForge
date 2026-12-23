@@ -123,7 +123,19 @@ final class SystemPasteboardClient: PasteboardClient {
     }
 
     func readText() -> String? {
-        pasteboard.string(forType: .string)
+        if let string = pasteboard.string(forType: .string) {
+            return string
+        }
+        let fallbackTypes: [NSPasteboard.PasteboardType] = [
+            NSPasteboard.PasteboardType("public.text"),
+            NSPasteboard.PasteboardType("NSStringPboardType")
+        ]
+        for type in fallbackTypes {
+            if let string = pasteboard.string(forType: type) {
+                return string
+            }
+        }
+        return nil
     }
 
     func readRTFData() -> Data? {

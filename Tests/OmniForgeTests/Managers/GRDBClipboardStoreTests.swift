@@ -616,6 +616,70 @@ final class GRDBClipboardStoreTests: XCTestCase {
         )
     }
 
+    func test_retryLoading_recoversAfterTransientInitFailure() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_retry_\(UUID().uuidString)", isDirectory: true)
+        let blockerFile = baseDir.appendingPathComponent("blocked")
+        let dbURL = blockerFile.appendingPathComponent("entries.sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        // 用普通文件占住父目录路径，制造初始化建库失败（非数据库损坏，不可自动重建）。
+        try Data("blocker".utf8).write(to: blockerFile)
+
+        let store = GRDBClipboardStore(databaseURL: dbURL)
+        XCTAssertNotNil(store.storageErrorMessage, "父路径被普通文件占住时应进入错误态")
+        XCTAssertTrue(store.loadEntries().isEmpty)
+
+        // 故障解除后重试：必须重新建连并清除错误态。
+        try FileManager.default.removeItem(at: blockerFile)
+        _ = store.retryLoading()
+        XCTAssertNil(store.storageErrorMessage, "故障解除后重试必须重新建连并清除错误")
+
+        let entry = makeTextEntry(
+            id: UUID(uuidString: "12121212-1212-4212-8212-121212121212")!,
+            createdAt: Date(timeIntervalSince1970: 1_700_005_000),
+            text: "重试恢复后的新内容"
+        )
+        store.saveEntry(entry)
+        XCTAssertEqual(store.loadEntries().map(\.id), [entry.id])
+        XCTAssertEqual(store.loadFullContent(for: entry.id), .text("重试恢复后的新内容"))
+    }
+
+    func test_searchEntryIDs_matchesFullTextBeyondPreviewAndEscapesWildcards() {
+        let tempDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GRDBClipboardStoreTests_search_\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: tempDB)
+        }
+
+        let store = GRDBClipboardStore(databaseURL: tempDB)
+        let now = Date(timeIntervalSince1970: 1_700_006_000)
+
+        let longBody = String(repeating: "A", count: 120) + "隐藏在长文末尾的NeedleToken"
+        let longEntry = ClipboardEntry(
+            id: UUID(),
+            createdAt: now,
+            type: .text,
+            preview: String(longBody.prefix(80)) + "…",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .text(longBody)
+        )
+        let wildcardEntry = makeTextEntry(id: UUID(), createdAt: now.addingTimeInterval(1), text: "进度 100% 完成_测试")
+        let plainEntry = makeTextEntry(id: UUID(), createdAt: now.addingTimeInterval(2), text: "进度 1000 完成X测试")
+
+        store.saveEntry(longEntry)
+        store.saveEntry(wildcardEntry)
+        store.saveEntry(plainEntry)
+
+        XCTAssertEqual(store.searchEntryIDs(matching: "needletoken"), [longEntry.id], "应能搜到超过 80 字预览之外的完整正文")
+        XCTAssertEqual(store.searchEntryIDs(matching: "隐藏在长文末尾"), [longEntry.id])
+        XCTAssertEqual(store.searchEntryIDs(matching: "100%"), [wildcardEntry.id], "百分号通配符必须转义")
+        XCTAssertEqual(store.searchEntryIDs(matching: "完成_测试"), [wildcardEntry.id], "下划线通配符必须转义")
+    }
+
     private func makeTextEntry(id: UUID, createdAt: Date, text: String) -> ClipboardEntry {
         ClipboardEntry(
             id: id,

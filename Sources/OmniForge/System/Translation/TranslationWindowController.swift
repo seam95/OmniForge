@@ -32,8 +32,10 @@ final class TranslationWindowState: ObservableObject {
 @MainActor
 final class TranslationWindowController: NSObject, NSWindowDelegate, TranslationWindowPresenting {
     /// 可成为 key 的面板：翻译需要键盘输入（含中文输入法会话）。
+    /// 剪贴板面板粘贴关闭瞬间拒绝承接 key window（与 `PanelKeySuppression` 联动），
+    /// 避免系统键盘焦点滞留翻译浮窗导致注入的 Cmd+V 错投或被跳过。
     private final class KeyablePanel: NSPanel {
-        override var canBecomeKey: Bool { true }
+        override var canBecomeKey: Bool { !PanelKeySuppression.isActive }
         override var canBecomeMain: Bool { false }
     }
 

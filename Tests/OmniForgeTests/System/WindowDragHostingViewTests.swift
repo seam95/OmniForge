@@ -32,4 +32,37 @@ final class WindowDragHostingViewTests: XCTestCase {
             WindowDragHostingView.dragExceedsThreshold(from: start, to: NSPoint(x: 91, y: 100))
         )
     }
+
+    @MainActor
+    func test_shouldArmDrag_blocksDoubleClickScrollViewAndNonMovableControls() {
+        let hostingView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+
+        // 命中 hostingView 本体：单击允许起拖，双击绝不起拖
+        XCTAssertTrue(
+            WindowDragHostingView.shouldArmDrag(hitView: hostingView, hostingView: hostingView, clickCount: 1)
+        )
+        XCTAssertFalse(
+            WindowDragHostingView.shouldArmDrag(hitView: hostingView, hostingView: hostingView, clickCount: 2)
+        )
+
+        // 命中 NSScrollView 内部的 NSClipView 或子视图（如历史列表行）：单击也不允许拖窗
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        let rowContent = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        scrollView.documentView = rowContent
+        hostingView.addSubview(scrollView)
+
+        XCTAssertFalse(
+            WindowDragHostingView.shouldArmDrag(hitView: scrollView.contentView, hostingView: hostingView, clickCount: 1)
+        )
+        XCTAssertFalse(
+            WindowDragHostingView.shouldArmDrag(hitView: rowContent, hostingView: hostingView, clickCount: 1)
+        )
+
+        // 命中声明不可拖动的原生控件（如搜索框 NSTextField）：不起拖
+        let textField = NSTextField(frame: NSRect(x: 10, y: 240, width: 180, height: 24))
+        hostingView.addSubview(textField)
+        XCTAssertFalse(
+            WindowDragHostingView.shouldArmDrag(hitView: textField, hostingView: hostingView, clickCount: 1)
+        )
+    }
 }

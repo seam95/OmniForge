@@ -71,6 +71,7 @@ struct Strings: Equatable {
     let clipboardSectionLastWeek: String
     let clipboardSectionThisMonth: String
     let clipboardSectionThisYear: String
+    let clipboardSectionEarlier: String
     let clipboardDetail: String
     let clipboardDetailSource: String
     let clipboardDetailInformation: String

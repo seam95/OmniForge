@@ -174,17 +174,85 @@ final class ClipboardPasteServiceTests: XCTestCase {
         XCTAssertEqual(writer.lastString, "Hello")
     }
 
-    func test_pasteWritesURLAsPlainTextAndURLFormats() {
+    func test_pasteWritesURLAsSingleItemWithPlainTextAndURLFormats() throws {
         let writer = FakePasteboardWriter()
         let poster = FakeKeyEventPoster()
         let service = makeService(writer: writer, poster: poster)
 
         service.paste(entry: makeURLEntry(), close: nil)
 
-        XCTAssertEqual(writer.stringByType[.string], "https://example.com/docs?q=inputlock")
-        XCTAssertEqual(writer.stringByType[.URL], "https://example.com/docs?q=inputlock")
+        XCTAssertEqual(writer.stringByType.count, 0, "不得先 setString 再 writeObjects 产生两个剪贴板项")
         XCTAssertEqual(writer.writeObjectsCallCount, 1)
+        XCTAssertEqual(writer.lastWrittenObjects.count, 1)
+        let item = try XCTUnwrap(writer.lastWrittenObjects.first as? NSPasteboardItem)
+        XCTAssertEqual(item.string(forType: .string), "https://example.com/docs?q=inputlock")
+        XCTAssertEqual(item.string(forType: .URL), "https://example.com/docs?q=inputlock")
         XCTAssertEqual(poster.postCount, 1)
+    }
+
+    func test_systemPasteboardWriter_writesURLAsSinglePasteboardItem() {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("omniforge.paste.url.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let writer = SystemPasteboardWriter(pasteboard: pasteboard)
+        let poster = FakeKeyEventPoster()
+        let service = ClipboardPasteService(
+            writer: writer,
+            keyPoster: poster,
+            isAccessibilityGranted: { true }
+        )
+
+        service.paste(entry: makeURLEntry(), close: nil)
+
+        XCTAssertEqual(pasteboard.pasteboardItems?.count, 1, "系统剪贴板只应包含单个条目，避免重复粘贴")
+        XCTAssertEqual(pasteboard.string(forType: .string), "https://example.com/docs?q=inputlock")
+        XCTAssertEqual(pasteboard.string(forType: .URL), "https://example.com/docs?q=inputlock")
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]
+        XCTAssertEqual(urls?.map(\.absoluteString), ["https://example.com/docs?q=inputlock"])
+    }
+
+    func test_pasteWritesRTFWithPlainTextFallbackAsSingleItem() throws {
+        let attributed = NSAttributedString(string: "Formatted Hello")
+        let rtfData = try attributed.data(
+            from: NSRange(location: 0, length: attributed.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+        )
+        let entry = ClipboardEntry(
+            id: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_200),
+            type: .rtf,
+            preview: "Formatted Hello",
+            sourceAppBundleID: nil,
+            sourceAppName: nil,
+            content: .rtf(rtfData)
+        )
+
+        let writer = FakePasteboardWriter()
+        let poster = FakeKeyEventPoster()
+        let service = makeService(writer: writer, poster: poster)
+
+        service.paste(entry: entry, close: nil)
+
+        XCTAssertEqual(writer.writeObjectsCallCount, 1)
+        XCTAssertEqual(writer.lastWrittenObjects.count, 1)
+        let item = try XCTUnwrap(writer.lastWrittenObjects.first as? NSPasteboardItem)
+        XCTAssertEqual(item.data(forType: .rtf), rtfData)
+        XCTAssertEqual(item.string(forType: .string), "Formatted Hello")
+        XCTAssertEqual(poster.postCount, 1)
+
+        // 真实系统剪贴板往返验证
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("omniforge.paste.rtf.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let systemService = ClipboardPasteService(
+            writer: SystemPasteboardWriter(pasteboard: pasteboard),
+            keyPoster: FakeKeyEventPoster(),
+            isAccessibilityGranted: { true }
+        )
+        systemService.paste(entry: entry, close: nil)
+
+        XCTAssertEqual(pasteboard.pasteboardItems?.count, 1)
+        XCTAssertEqual(pasteboard.string(forType: .string), "Formatted Hello")
+        XCTAssertEqual(pasteboard.data(forType: .rtf), rtfData)
     }
 
     private func makeService(
@@ -228,6 +296,7 @@ private final class FakePasteboardWriter: PasteboardWriting {
     private(set) var lastString: String?
     private(set) var stringByType: [NSPasteboard.PasteboardType: String] = [:]
     private(set) var writeObjectsCallCount = 0
+    private(set) var lastWrittenObjects: [NSPasteboardWriting] = []
 
     func clearContents() {
         clearCount += 1
@@ -248,6 +317,7 @@ private final class FakePasteboardWriter: PasteboardWriting {
     @discardableResult
     func writeObjects(_ objects: [NSPasteboardWriting]) -> Bool {
         writeObjectsCallCount += 1
+        lastWrittenObjects = objects
         return true
     }
 }

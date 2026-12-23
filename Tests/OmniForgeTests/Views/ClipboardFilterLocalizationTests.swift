@@ -24,19 +24,22 @@ final class ClipboardFilterLocalizationTests: XCTestCase {
         XCTAssertEqual(ClipboardSection.today.title(in: s), "Today")
         XCTAssertEqual(ClipboardSection.yesterday.title(in: s), "Yesterday")
         XCTAssertEqual(ClipboardSection.thisYear.title(in: s), "This Year")
+        XCTAssertEqual(ClipboardSection.earlier.title(in: s), "Earlier")
     }
 
     func test_clipboardSection_title_inChinese() {
         let s = Strings.zhHans
         XCTAssertEqual(ClipboardSection.today.title(in: s), "今天")
         XCTAssertEqual(ClipboardSection.thisYear.title(in: s), "今年")
+        XCTAssertEqual(ClipboardSection.earlier.title(in: s), "更早")
     }
 
     func test_clipboardSection_sortOrder() {
         let order = ClipboardSection.sortOrder
-        XCTAssertEqual(order.count, 6)
+        XCTAssertEqual(order.count, 7)
         XCTAssertEqual(order[0], .today)
         XCTAssertEqual(order[5], .thisYear)
+        XCTAssertEqual(order[6], .earlier)
     }
 
     func test_settingsToolbarTab_title_inEnglish() {

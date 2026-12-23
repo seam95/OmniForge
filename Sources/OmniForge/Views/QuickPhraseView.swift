@@ -12,6 +12,7 @@ struct QuickPhraseView: View {
     @State private var hoveredPhraseID: UUID?
     @State private var showEditor = false
     @State private var editingPhrase: QuickPhraseEntry?
+    @State private var rowTapDetector = RowTapClickDetector()
     @FocusState private var isSearchFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
@@ -126,8 +127,7 @@ struct QuickPhraseView: View {
                             strings: l10n.s,
                             isSelected: uiState.selectedPhraseID == phrase.id,
                             isHovered: hoveredPhraseID == phrase.id,
-                            onTap: { uiState.selectedPhraseID = phrase.id },
-                            onDoubleTap: { paste(phrase) },
+                            onTap: { handleRowTap(for: phrase) },
                             onEdit: { editPhrase(phrase) },
                             onDelete: { deletePhrase(phrase) },
                             onHover: { hoveredPhraseID = $0 }
@@ -218,9 +218,28 @@ struct QuickPhraseView: View {
     }
 
     private func resetSession() {
+        rowTapDetector.reset()
         uiState.searchText = ""
         uiState.selectedGroup = nil
         uiState.selectedPhraseID = nil
+    }
+
+    private func handleRowTap(for phrase: QuickPhraseEntry) {
+        let action = rowTapDetector.registerTap(
+            entryID: phrase.id,
+            clickCount: NSApp.currentEvent?.clickCount ?? 1,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            doubleClickInterval: NSEvent.doubleClickInterval
+        )
+        switch action {
+        case .select:
+            uiState.selectedPhraseID = phrase.id
+        case .paste:
+            uiState.selectedPhraseID = phrase.id
+            paste(phrase)
+        case .ignore:
+            break
+        }
     }
 
     private func paste(_ phrase: QuickPhraseEntry) {
@@ -325,7 +344,6 @@ private struct PhraseRow: View {
     let isSelected: Bool
     let isHovered: Bool
     let onTap: () -> Void
-    let onDoubleTap: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
     let onHover: (UUID?) -> Void
@@ -391,10 +409,6 @@ private struct PhraseRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { onTap() }
-        .simultaneousGesture(
-            TapGesture(count: 2)
-                .onEnded { onDoubleTap() }
-        )
         .onHover { isHovered in
             onHover(isHovered ? phrase.id : nil)
         }

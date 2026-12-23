@@ -25,12 +25,32 @@ final class WindowDragHostingView: NSHostingView<AnyView> {
     /// 呼出面板后第一次按住即可起拖，不要求窗口先获焦。
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// 本次按下是否允许进入整窗拖动（独立纯函数，便于单测）。
+    /// - 双击/多击（`clickCount != 1`）绝不起拖，防止微移吞掉双击粘贴；
+    /// - 命中点位于滚动容器（`NSScrollView` 及其子视图，如 `NSClipView`）或
+    ///   声明不可拖动的原生控件（`mouseDownCanMoveWindow == false`）内时不起拖，
+    ///   避免列表行、文本预览区、搜索框内误拖窗口。
+    @MainActor
+    static func shouldArmDrag(hitView: NSView?, hostingView: NSView, clickCount: Int) -> Bool {
+        guard clickCount == 1 else { return false }
+        guard let hitView else { return true }
+        var cursor: NSView? = hitView
+        while let view = cursor, view !== hostingView {
+            if view is NSScrollView || !view.mouseDownCanMoveWindow {
+                return false
+            }
+            cursor = view.superview
+        }
+        return true
+    }
+
     override func mouseDown(with event: NSEvent) {
         let hit = hitTest(convert(event.locationInWindow, from: nil))
-        // 命中 hosting view 本体（SwiftUI 空白/按钮/列表行）→ 允许拖动；
-        // 命中更深的原生控件子视图 → 按控件声明的可拖性决定（文本框/滚动条为 false），
-        // 与旧版系统背景拖动机制的判定口径一致。
-        isDragArmed = hit == self || (hit?.mouseDownCanMoveWindow ?? false)
+        isDragArmed = Self.shouldArmDrag(
+            hitView: hit,
+            hostingView: self,
+            clickCount: event.clickCount
+        )
         mouseDownScreenLocation = NSEvent.mouseLocation
         didStartDragSession = false
         super.mouseDown(with: event)

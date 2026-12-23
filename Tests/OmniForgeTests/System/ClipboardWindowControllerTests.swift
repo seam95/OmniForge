@@ -1,5 +1,6 @@
-import XCTest
+import Carbon
 import Combine
+import XCTest
 @testable import OmniForge
 
 @MainActor
@@ -269,13 +270,364 @@ final class ClipboardWindowControllerTests: XCTestCase {
     func test_shouldPinEntryPasted_falseForQuickPhrase() {
         XCTAssertFalse(ClipboardWindowController.shouldPinEntryPasted(from: .quickPhrase))
     }
+
+    // MARK: - 按键拦截边界（输入法组词态 / Sheet 弹窗 / 修饰键）
+
+    func test_shouldInterceptKeyEvent_skipsWhenIMEMarkedTextOrSheetOrInactive() {
+        // 正常态无修饰的回车/方向键/Esc 应拦截
+        XCTAssertTrue(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: true,
+                hasAttachedSheet: false,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [],
+                keyCode: UInt16(kVK_Return)
+            )
+        )
+        // Shift+Tab 允许切回上一个 Tab
+        XCTAssertTrue(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: true,
+                hasAttachedSheet: false,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [.shift],
+                keyCode: UInt16(kVK_Tab)
+            )
+        )
+        // 中文输入法组词态：放行回车/Esc/方向键
+        for key in [kVK_Return, kVK_Escape, kVK_DownArrow, kVK_UpArrow] {
+            XCTAssertFalse(
+                ClipboardWindowController.shouldInterceptKeyEvent(
+                    isPanelVisible: true,
+                    isPanelKeyWindow: true,
+                    hasAttachedSheet: false,
+                    firstResponderHasMarkedText: true,
+                    modifierFlags: [],
+                    keyCode: UInt16(key)
+                ),
+                "输入法组词态不得截胡按键 keyCode=\(key)"
+            )
+        }
+        // 有编辑弹窗 Sheet 时放行
+        XCTAssertFalse(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: true,
+                hasAttachedSheet: true,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [],
+                keyCode: UInt16(kVK_Return)
+            )
+        )
+        // 面板不是 key window 或不可见时放行
+        XCTAssertFalse(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: false,
+                hasAttachedSheet: false,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [],
+                keyCode: UInt16(kVK_Return)
+            )
+        )
+        // Shift+方向键 / Cmd+方向键 放行给文本选区与光标跳转
+        XCTAssertFalse(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: true,
+                hasAttachedSheet: false,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [.shift],
+                keyCode: UInt16(kVK_DownArrow)
+            )
+        )
+        XCTAssertFalse(
+            ClipboardWindowController.shouldInterceptKeyEvent(
+                isPanelVisible: true,
+                isPanelKeyWindow: true,
+                hasAttachedSheet: false,
+                firstResponderHasMarkedText: false,
+                modifierFlags: [.command],
+                keyCode: UInt16(kVK_LeftArrow)
+            )
+        )
+    }
+
+    // MARK: - 单功能模式（仅启用剪贴板，未启用快捷短语）
+
+    func test_showWithOnlyClipboardEnabled_installsContentViewWithoutQuickPhrases() {
+        let state = makeClipboardOnlyState()
+        let controller = ClipboardWindowController(state: state)
+        let panel = tryUnwrapPanel(from: controller)
+
+        controller.show()
+        defer { controller.hide() }
+
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(panel.contentView is WindowDragHostingView, "仅启用剪贴板时也必须正常装载内容视图，不得弹空白窗")
+        XCTAssertTrue(hasUIState(controller))
+
+        controller.handleEscapeKey()
+        XCTAssertFalse(controller.isVisible, "单功能模式下 Esc 必须正常关闭面板")
+    }
+
+    // MARK: - 粘贴目标决策（自家编辑窗 / 第三方悬浮窗 / 外部常规应用）
+
+    func test_resolvePasteTarget_coversSelfFloatingRegularAndFallbackCases() {
+        let selfPID: pid_t = 100
+        let frontmostPID: pid_t = 200
+        let floatingPID: pid_t = 300
+        let otherRegularPID: pid_t = 400
+        let lastNonSelfPID: pid_t = 500
+
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: true,
+                axFocusedPID: selfPID,
+                axFocusedAppPolicy: .accessory,
+                frontmostPID: frontmostPID,
+                frontmostIsSelf: false,
+                lastNonSelfPID: lastNonSelfPID,
+                selfPID: selfPID
+            ),
+            .selfTextWindow
+        )
+        // 第三方非激活悬浮窗（如 Spotlight/Raycast）：不拉起底层 frontmost 应用
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: false,
+                axFocusedPID: floatingPID,
+                axFocusedAppPolicy: .accessory,
+                frontmostPID: frontmostPID,
+                frontmostIsSelf: false,
+                lastNonSelfPID: lastNonSelfPID,
+                selfPID: selfPID
+            ),
+            .externalFloatingProcess(floatingPID)
+        )
+        // AX 焦点在另一个常规应用：以实际持焦应用为准
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: false,
+                axFocusedPID: otherRegularPID,
+                axFocusedAppPolicy: .regular,
+                frontmostPID: frontmostPID,
+                frontmostIsSelf: false,
+                lastNonSelfPID: lastNonSelfPID,
+                selfPID: selfPID
+            ),
+            .externalRegularApp(otherRegularPID)
+        )
+        // 前台是本应用且非自家文本编辑：回退 lastNonSelfPID
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: false,
+                axFocusedPID: selfPID,
+                axFocusedAppPolicy: .accessory,
+                frontmostPID: selfPID,
+                frontmostIsSelf: true,
+                lastNonSelfPID: lastNonSelfPID,
+                selfPID: selfPID
+            ),
+            .externalRegularApp(lastNonSelfPID)
+        )
+        // 普通外部前台应用
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: false,
+                axFocusedPID: frontmostPID,
+                axFocusedAppPolicy: .regular,
+                frontmostPID: frontmostPID,
+                frontmostIsSelf: false,
+                lastNonSelfPID: lastNonSelfPID,
+                selfPID: selfPID
+            ),
+            .externalRegularApp(frontmostPID)
+        )
+        // 无任何可用目标
+        XCTAssertEqual(
+            ClipboardWindowController.resolvePasteTarget(
+                selfHoldsTextFocus: false,
+                axFocusedPID: nil,
+                axFocusedAppPolicy: nil,
+                frontmostPID: selfPID,
+                frontmostIsSelf: true,
+                lastNonSelfPID: nil,
+                selfPID: selfPID
+            ),
+            .none
+        )
+    }
+
+    // MARK: - 焦点交还与稳定等待窗口（虚拟时钟，无睡眠）
+
+    func test_waitForExternalFocusHandoff_respectsMinSettleInterval() {
+        let base = Date(timeIntervalSinceReferenceDate: 0)
+        var stepCount = 0
+
+        let allowed = ClipboardWindowController.waitForExternalFocusHandoff(
+            targetPID: 200,
+            selfPID: 100,
+            timeout: 0.35,
+            minSettleInterval: 0.03,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(Double(stepCount) * 0.01) },
+            step: {
+                stepCount += 1
+            },
+            currentAXFocusedPID: { 200 },
+            hasConflictingModifiers: { false }
+        )
+
+        XCTAssertTrue(allowed)
+        XCTAssertGreaterThanOrEqual(Double(stepCount) * 0.01, 0.03, "即使第 0ms AX 已指向目标，也必须等满退场稳定窗口")
+        XCTAssertEqual(stepCount, 3)
+    }
+
+    func test_waitForExternalFocusHandoff_waitsForConflictingModifiersUpToLimit() {
+        let base = Date(timeIntervalSince1970: 1_000)
+        var elapsed: TimeInterval = 0
+        let released = ClipboardWindowController.waitForExternalFocusHandoff(
+            targetPID: 200,
+            selfPID: 100,
+            timeout: 0.35,
+            minSettleInterval: 0.03,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.02 },
+            currentAXFocusedPID: { 200 },
+            hasConflictingModifiers: { elapsed < 0.08 }
+        )
+        XCTAssertTrue(released)
+        XCTAssertEqual(elapsed, 0.08, accuracy: 0.001)
+
+        // 若修饰键一直未松开，到达 modifierWaitLimit 后不再死等
+        elapsed = 0
+        let capped = ClipboardWindowController.waitForExternalFocusHandoff(
+            targetPID: 200,
+            selfPID: 100,
+            timeout: 0.35,
+            minSettleInterval: 0.03,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.02 },
+            currentAXFocusedPID: { 200 },
+            hasConflictingModifiers: { true }
+        )
+        XCTAssertTrue(capped)
+        XCTAssertEqual(elapsed, 0.12, accuracy: 0.001)
+    }
+
+    func test_waitForExternalFocusHandoff_timeoutOutcomeDependsOnSelfPID() {
+        let base = Date(timeIntervalSince1970: 1_000)
+        var elapsed: TimeInterval = 0
+
+        let stuckInSelf = ClipboardWindowController.waitForExternalFocusHandoff(
+            targetPID: 200,
+            selfPID: 100,
+            timeout: 0.1,
+            minSettleInterval: 0.03,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.02 },
+            currentAXFocusedPID: { 100 },
+            hasConflictingModifiers: { false }
+        )
+        XCTAssertFalse(stuckInSelf, "超时且确认焦点仍滞留本应用时必须放弃注入防错投")
+
+        elapsed = 0
+        let unreadableAX = ClipboardWindowController.waitForExternalFocusHandoff(
+            targetPID: 200,
+            selfPID: 100,
+            timeout: 0.1,
+            minSettleInterval: 0.03,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.02 },
+            currentAXFocusedPID: { nil },
+            hasConflictingModifiers: { false }
+        )
+        XCTAssertTrue(unreadableAX, "超时且 AX 读不到（非本应用）时放行注入")
+    }
+
+    func test_waitForSelfWindowFocusRestore_checksKeyWindowAndSettleInterval() {
+        let base = Date(timeIntervalSince1970: 1_000)
+        var elapsed: TimeInterval = 0
+
+        let restored = ClipboardWindowController.waitForSelfWindowFocusRestore(
+            selfPID: 100,
+            timeout: 0.2,
+            minSettleInterval: 0.025,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.01 },
+            isTargetWindowKey: { true },
+            currentAXFocusedPID: { 100 },
+            hasConflictingModifiers: { false }
+        )
+        XCTAssertTrue(restored)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.025)
+
+        elapsed = 0
+        let notKey = ClipboardWindowController.waitForSelfWindowFocusRestore(
+            selfPID: 100,
+            timeout: 0.06,
+            minSettleInterval: 0.025,
+            modifierWaitLimit: 0.12,
+            now: { base.addingTimeInterval(elapsed) },
+            step: { elapsed += 0.02 },
+            isTargetWindowKey: { false },
+            currentAXFocusedPID: { 100 },
+            hasConflictingModifiers: { false }
+        )
+        XCTAssertFalse(notKey, "自家原编辑窗未能恢复为 key 时不得注入 Cmd+V")
+    }
+
+    // MARK: - 回车即时默认选中与回退解析
+
+    func test_resolvedEntryToPaste_prefersSelectedOtherwiseFirst() {
+        let first = makeTextEntry()
+        let second = makeTextEntry()
+
+        XCTAssertEqual(
+            ClipboardWindowController.resolvedEntryToPaste(selectedID: second.id, in: [first, second])?.id,
+            second.id
+        )
+        XCTAssertEqual(
+            ClipboardWindowController.resolvedEntryToPaste(selectedID: nil, in: [first, second])?.id,
+            first.id
+        )
+        XCTAssertEqual(
+            ClipboardWindowController.resolvedEntryToPaste(selectedID: UUID(), in: [first, second])?.id,
+            first.id
+        )
+        XCTAssertNil(
+            ClipboardWindowController.resolvedEntryToPaste(selectedID: first.id, in: [])
+        )
+    }
+
+    func test_showSelectsFirstEntryImmediatelyBeforeViewAppearance() {
+        let now = Date()
+        let first = makeTextEntry(createdAt: now)
+        let second = makeTextEntry(createdAt: now.addingTimeInterval(-60))
+        let store = FakeClipboardStore(entries: [first, second])
+        let controller = ClipboardWindowController(state: makeState(clipboardStore: store))
+
+        controller.show()
+        defer { controller.hide() }
+
+        let uiState = mirrorValue(controller, label: "uiState") as? ClipboardOverlayState
+        XCTAssertEqual(uiState?.selectedEntryID, first.id)
+    }
 }
 
 @MainActor
-private func makeTextEntry() -> ClipboardEntry {
+private func makeTextEntry(createdAt: Date = Date()) -> ClipboardEntry {
     ClipboardEntry(
         id: UUID(),
-        createdAt: Date(),
+        createdAt: createdAt,
         type: .text,
         preview: "Hello",
         sourceAppBundleID: nil,
@@ -337,6 +689,27 @@ private func makeState(
 
             monitor: makeFakeMonitor(),
             monitorPreferences: MonitorPreferences(userDefaults: defaults),
+        userDefaults: defaults
+    )
+}
+
+@MainActor
+private func makeClipboardOnlyState(
+    clipboardStore: FakeClipboardStore = FakeClipboardStore(entries: [])
+) -> AppState {
+    let defaults = UserDefaults(suiteName: "ClipboardWindowControllerTests_onlyClipboard")!
+    defaults.removePersistentDomain(forName: "ClipboardWindowControllerTests_onlyClipboard")
+    return AppState(
+        l10n: L10n(userDefaults: defaults),
+        appearance: AppearanceSettings(userDefaults: defaults),
+        launchAtLogin: LaunchAtLoginManager(client: FakeLaunchAtLoginClient(), userDefaults: defaults),
+        inputMethods: nil,
+        lockState: nil,
+        clipboardHistory: ClipboardHistoryManager(store: clipboardStore, userDefaults: defaults),
+        clipboardHotkey: ClipboardHotkeyManager(userDefaults: defaults),
+        quickPhrases: nil,
+        monitor: nil,
+        monitorPreferences: nil,
         userDefaults: defaults
     )
 }

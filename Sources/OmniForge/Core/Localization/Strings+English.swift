@@ -67,6 +67,7 @@ extension Strings {
         clipboardSectionLastWeek: "Last Week",
         clipboardSectionThisMonth: "This Month",
         clipboardSectionThisYear: "This Year",
+        clipboardSectionEarlier: "Earlier",
         clipboardDetail: "Details",
         clipboardDetailSource: "Source",
         clipboardDetailInformation: "Information",

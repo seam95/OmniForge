@@ -67,6 +67,7 @@ extension Strings {
         clipboardSectionLastWeek: "上周",
         clipboardSectionThisMonth: "本月",
         clipboardSectionThisYear: "今年",
+        clipboardSectionEarlier: "更早",
         clipboardDetail: "详情",
         clipboardDetailSource: "来源",
         clipboardDetailInformation: "信息",

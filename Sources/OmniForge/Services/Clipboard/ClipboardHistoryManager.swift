@@ -60,11 +60,20 @@ final class ClipboardHistoryManager: ObservableObject {
     nonisolated private static let logger = Logger(subsystem: "com.omniforge.clipboard", category: "history")
     nonisolated private static let slowCaptureThresholdSeconds: TimeInterval = 0.5
 
+    private struct PendingContentState {
+        var nextSequence: UInt64 = 0
+        var entries: [UUID: (sequence: UInt64, content: ClipboardContent)] = [:]
+    }
+
     private let store: ClipboardStore
     private let userDefaults: UserDefaults
     private let pasteboard: PasteboardClient
     private let captureQueue = DispatchQueue(label: "com.omniforge.clipboard.capture", qos: .utility)
     private let persistenceQueue = DispatchQueue(label: "com.omniforge.clipboard.persistence", qos: .utility)
+    /// 异步落库期间的正文缓冲：避免新条目以 lightweight 入列后、后台写库尚未完成时，
+    /// 同步 `fullContent(for:)` 或详情图片加载读不到正文（写库完成后即刻释放）。
+    private let pendingContentLock = OSAllocatedUnfairLock<PendingContentState>(initialState: PendingContentState())
+    private let persistSynchronouslyOverride: Bool?
     private var pollTimer: Timer?
     private var lastChangeCount: Int?
     /// 防堆积标志：同一时刻最多允许一轮后台剪贴板采集在途。
@@ -144,11 +153,13 @@ final class ClipboardHistoryManager: ObservableObject {
     init(
         store: ClipboardStore = ClipboardHistoryManager.makeDefaultStore(),
         userDefaults: UserDefaults = .standard,
-        pasteboard: PasteboardClient = SystemPasteboardClient()
+        pasteboard: PasteboardClient = SystemPasteboardClient(),
+        persistSynchronously: Bool? = nil
     ) {
         self.store = store
         self.userDefaults = userDefaults
         self.pasteboard = pasteboard
+        self.persistSynchronouslyOverride = persistSynchronously
 
         let savedRetention = userDefaults.integer(forKey: UserDefaultsKeys.clipboardRetentionDays)
         let initialRetention = savedRetention > 0
@@ -179,10 +190,21 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
-    /// 存储错误态的重试入口：重新加载历史并刷新错误标记。
+    /// 存储错误态的重试入口：尝试重新建连并加载历史、按保留策略裁剪，同时刷新错误标记。
     func retryLoading() {
-        entries = store.loadEntries()
+        let loaded = store.retryLoading()
+        let pruned = ClipboardHistoryManager.pruneEntries(
+            loaded,
+            retentionDays: retentionDays,
+            maxEntries: maxEntries
+        )
+        entries = pruned
         storageError = store.storageErrorMessage
+
+        let removedIDs = Set(loaded.map(\.id)).subtracting(Set(pruned.map(\.id)))
+        if !removedIDs.isEmpty {
+            persistDeletions(removedIDs)
+        }
     }
 
     func startMonitoring(interval: TimeInterval = 0.4) {
@@ -324,10 +346,14 @@ final class ClipboardHistoryManager: ObservableObject {
         }
     }
 
-    /// 存储写入统一出口：单元测试同步执行保证确定性；生产环境在后台串行队列执行，
+    private var shouldPersistSynchronously: Bool {
+        persistSynchronouslyOverride ?? isRunningUnitTests
+    }
+
+    /// 存储写入统一出口：单元测试默认同步执行保证确定性；生产环境在后台串行队列执行，
     /// 主线程不等待数据库。写入后的错误经 storageError 透出。
     private func persist(_ write: @escaping @Sendable (any ClipboardStore) -> Void) {
-        if isRunningUnitTests {
+        if shouldPersistSynchronously {
             write(store)
             storageError = store.storageErrorMessage
             return
@@ -343,14 +369,43 @@ final class ClipboardHistoryManager: ObservableObject {
     }
 
     private func persistEntry(_ entry: ClipboardEntry) {
-        persist { $0.saveEntry(entry) }
+        if shouldPersistSynchronously {
+            store.saveEntry(entry)
+            storageError = store.storageErrorMessage
+            return
+        }
+        let sequence = pendingContentLock.withLock { state -> UInt64 in
+            state.nextSequence &+= 1
+            let seq = state.nextSequence
+            state.entries[entry.id] = (seq, entry.content)
+            return seq
+        }
+        let pendingLock = self.pendingContentLock
+        nonisolated(unsafe) let store = self.store
+        persistenceQueue.async { [weak self] in
+            store.saveEntry(entry)
+            pendingLock.withLock { state in
+                if state.entries[entry.id]?.sequence == sequence {
+                    state.entries.removeValue(forKey: entry.id)
+                }
+            }
+            let errorMessage = store.storageErrorMessage
+            Task { @MainActor [weak self] in
+                self?.storageError = errorMessage
+            }
+        }
     }
 
     private func persistDeletions(_ ids: Set<UUID>) {
+        pendingContentLock.withLock { state in
+            for id in ids {
+                state.entries.removeValue(forKey: id)
+            }
+        }
         persist { $0.deleteEntries(ids: ids) }
     }
 
-    /// 获取条目的完整内容（按需从 DB 加载 blob）
+    /// 获取条目的完整内容（按需从待落库缓冲或 DB 加载正文/blob）。
     func fullContent(for entryID: UUID) -> ClipboardContent? {
         // 已加载文本与 url/files 类型可直接返回。
         if let entry = entries.first(where: { $0.id == entryID }) {
@@ -363,17 +418,65 @@ final class ClipboardHistoryManager: ObservableObject {
                 break
             }
         }
+        if let pending = pendingContentLock.withLock({ $0.entries[entryID]?.content }) {
+            return pending
+        }
         return store.loadFullContent(for: entryID)
     }
 
     /// 后台图片加载通道（SPEC §9.3.2）：返回按 entry ID 的**只读**加载闭包，
     /// 视图不持有存储对象（含写能力的 `ClipboardStore` 不出 Services 层）。
-    /// 闭包非隔离，内部只做数据库读取（GRDB 串行队列实现线程安全），
-    /// 可直接在后台任务中调用。
+    /// 优先命中尚未落盘的内存缓冲，未命中再读取数据库（GRDB 串行队列保证线程安全）。
     func imagePayloadLoader() -> (UUID) -> ClipboardContent? {
         let store = self.store
+        let pendingLock = self.pendingContentLock
         return { entryID in
-            store.loadFullContent(for: entryID)
+            if let pending = pendingLock.withLock({ $0.entries[entryID]?.content }) {
+                return pending
+            }
+            return store.loadFullContent(for: entryID)
+        }
+    }
+
+    /// 检索命中关键字的条目 ID（覆盖完整文本、链接、文件名和待落库缓冲）。
+    /// query 为空或存储不支持全文检索时返回 nil，由调用方按内存预览兜底。
+    func matchingEntryIDs(for query: String) -> Set<UUID>? {
+        guard !query.isEmpty else { return nil }
+        guard var matched = store.searchEntryIDs(matching: query) else {
+            return nil
+        }
+
+        // 合并尚未落盘的待写缓冲，确保刚复制的长文本也能立即被搜到。
+        let pendingMatched = pendingContentLock.withLock { state -> [UUID] in
+            state.entries.compactMap { id, item in
+                Self.content(item.content, matches: query) ? id : nil
+            }
+        }
+        matched.formUnion(pendingMatched)
+
+        // 合并内存中可解码的多文件中文名（filesJSON 中非 ASCII 路径为百分号编码）。
+        for entry in entries where !matched.contains(entry.id) {
+            if entry.preview.localizedCaseInsensitiveContains(query)
+                || Self.content(entry.content, matches: query) {
+                matched.insert(entry.id)
+            }
+        }
+        return matched
+    }
+
+    nonisolated private static func content(_ content: ClipboardContent, matches query: String) -> Bool {
+        switch content {
+        case .text(let text?):
+            return text.localizedCaseInsensitiveContains(query)
+        case .url(let url):
+            return url.absoluteString.localizedCaseInsensitiveContains(query)
+        case .files(let urls):
+            return urls.contains {
+                $0.lastPathComponent.localizedCaseInsensitiveContains(query)
+                    || $0.path.localizedCaseInsensitiveContains(query)
+            }
+        default:
+            return false
         }
     }
 
@@ -511,28 +614,11 @@ final class ClipboardHistoryManager: ObservableObject {
             }
         }
 
-        // public.url 槽位同样要过白名单：源应用（如 Otty）会把「单词+冒号」的
-        // 普通文本塞进该槽位，URL(string:) 解析后自动百分号编码会破坏原文
-        // （"INFO: …" → "INFO:%20…"）。不过白名单时落回纯文本分支，保住原文。
-        // 缓存本次读取结果供后续兜底分支复用，避免同一槽位二次 XPC 往返。
-        var cachedURLString: String?
-        if hasURLType {
-            cachedURLString = pasteboard.readURLString()
-            if let urlString = cachedURLString,
-               let url = URL(string: urlString),
-               isWhitelistedURL(url) {
-                return makeEntry(
-                    type: .url,
-                    preview: urlString,
-                    content: .url(url),
-                    sourceAppBundleID: sourceAppBundleID,
-                    sourceAppName: sourceAppName
-                )
-            }
-        }
-
-        if hasTextType, let text = pasteboard.readText() {
-            if let url = URL(string: text), isWhitelistedURL(url) {
+        // 纯文本优先于 public.url：浏览器/文档工具复制带超链接的文字或中文网址时，
+        // 常同时写入纯文本（原文字/未编码中文）与 public.url（已百分号编码的链接）。
+        // 优先走纯文本分支可保住原文字，且纯 ASCII 标准网址仍会被识别为 .url。
+        if hasTextType, let text = pasteboard.readText(), !text.isEmpty {
+            if let url = parseWhitelistedURL(text) {
                 return makeEntry(
                     type: .url,
                     preview: text,
@@ -548,6 +634,24 @@ final class ClipboardHistoryManager: ObservableObject {
                 sourceAppBundleID: sourceAppBundleID,
                 sourceAppName: sourceAppName
             )
+        }
+
+        // 仅在无纯文本槽位（或纯文本为空）时读取 public.url，且同样过严格白名单校验：
+        // 源应用（如 Otty）可能把非标准内容塞进该槽位；缓存读取结果供后续兜底复用，
+        // 避免同一槽位二次 XPC 往返。
+        var cachedURLString: String?
+        if hasURLType {
+            cachedURLString = pasteboard.readURLString()
+            if let urlString = cachedURLString,
+               let url = parseWhitelistedURL(urlString) {
+                return makeEntry(
+                    type: .url,
+                    preview: urlString,
+                    content: .url(url),
+                    sourceAppBundleID: sourceAppBundleID,
+                    sourceAppName: sourceAppName
+                )
+            }
         }
 
         if hasRTFType, let rtfData = pasteboard.readRTFData() {
@@ -575,20 +679,45 @@ final class ClipboardHistoryManager: ObservableObject {
         return nil
     }
 
-    /// 文本 URL 分类白名单：仅常见 scheme（https/http/mailto/file）才按 URL 归档。
-    /// 坑：macOS 14 起 Foundation 的 URL(string:) 对含冒号的普通文本也能解析成功
-    /// 并自动百分号编码（"Re: Meeting tomorrow" → "Re:%20Meeting%20tomorrow"），
-    /// 因此不能只看 scheme != nil；https/http 还要求 host 非空（"http://" 残缺串按文本原样保存），
-    /// 其余 scheme（如自定义 myapp://）一律归 .text，保证粘贴回原文不被破坏。
-    nonisolated private static func isWhitelistedURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
+    /// 严格 URL 解析与白名单校验：仅无空白、无需转码、结构合法的白名单 URL 才按 .url 归档。
+    /// 坑：macOS 14 起 `URL(string:)` 默认开启 `encodingInvalidCharacters: true`，
+    /// 会把空格、换行、中文字符和中文标点自动转成 `%20`/`%0A`/`%E4%B8%AD` 或 Punycode（`xn--...`），
+    /// 导致原文在入库/展示/粘贴时变成编码串。这里显式关闭自动编码并断言 `absoluteString == raw`，
+    /// 凡是需要改写原文的串一律归 `.text` 原样保存。
+    nonisolated private static func parseWhitelistedURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty,
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: raw, encodingInvalidCharacters: false),
+              url.absoluteString == raw,
+              let scheme = url.scheme?.lowercased() else {
+            return nil
+        }
+
+        let lowered = raw.lowercased()
         switch scheme {
         case "https", "http":
-            return url.host != nil
-        case "mailto", "file":
-            return true
+            guard lowered.hasPrefix("\(scheme)://"),
+                  let host = url.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            return url
+        case "file":
+            guard lowered.hasPrefix("file://"),
+                  !url.path.isEmpty else {
+                return nil
+            }
+            return url
+        case "mailto":
+            let recipient = raw.dropFirst("mailto:".count)
+            guard let atIndex = recipient.firstIndex(of: "@"),
+                  atIndex > recipient.startIndex,
+                  recipient.index(after: atIndex) < recipient.endIndex else {
+                return nil
+            }
+            return url
         default:
-            return false
+            return nil
         }
     }
 

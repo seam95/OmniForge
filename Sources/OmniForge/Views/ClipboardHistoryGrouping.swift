@@ -8,9 +8,10 @@ enum ClipboardSection: String, CaseIterable, Hashable {
     case lastWeek
     case thisMonth
     case thisYear
+    case earlier
 
     static let sortOrder: [ClipboardSection] = [
-        .today, .yesterday, .thisWeek, .lastWeek, .thisMonth, .thisYear
+        .today, .yesterday, .thisWeek, .lastWeek, .thisMonth, .thisYear, .earlier
     ]
 
     func title(in strings: Strings) -> String {
@@ -21,6 +22,7 @@ enum ClipboardSection: String, CaseIterable, Hashable {
         case .lastWeek: return strings.clipboardSectionLastWeek
         case .thisMonth: return strings.clipboardSectionThisMonth
         case .thisYear: return strings.clipboardSectionThisYear
+        case .earlier: return strings.clipboardSectionEarlier
         }
     }
 }
@@ -44,9 +46,7 @@ enum ClipboardHistoryGrouper {
         var buckets: [ClipboardSection: [ClipboardEntry]] = [:]
         for entry in entries {
             // 分组依据与排序一致：以最近活动时间（复制与最近使用取较晚者）为准。
-            guard let section = section(for: entry.sortDate, calendar: calendar, now: now) else {
-                continue
-            }
+            let section = section(for: entry.sortDate, calendar: calendar, now: now)
             buckets[section, default: []].append(entry)
         }
 
@@ -60,7 +60,7 @@ enum ClipboardHistoryGrouper {
         for date: Date,
         calendar: Calendar,
         now: Date
-    ) -> ClipboardSection? {
+    ) -> ClipboardSection {
         if calendar.isDate(date, inSameDayAs: now) {
             return .today
         }
@@ -81,6 +81,7 @@ enum ClipboardHistoryGrouper {
         if calendar.isDate(date, equalTo: now, toGranularity: .year) {
             return .thisYear
         }
-        return nil
+        // 跨年（如 1 月看去年 12 月仍在保留期内的记录）落入「更早」，不得静默丢弃。
+        return .earlier
     }
 }
