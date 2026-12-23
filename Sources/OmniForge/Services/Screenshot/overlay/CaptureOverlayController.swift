@@ -290,10 +290,14 @@ final class CaptureOverlayController {
             let panels = screens.map { createOverlayPanel(for: $0) }
             overlayPanels.append(contentsOf: panels)
 
-            // 吸附排除粒度 = 遮罩面板窗口 ID（不是整进程）：
-            // 自家控制中心/剪贴板/钉图等窗口仍是合法吸附目标。
+            // 吸附排除粒度 = 遮罩面板 + 本进程透明/穿透/晾衣绳窗口（不是整进程）：
+            // 自家控制中心/剪贴板/便签/非穿透钉图等可见业务窗口仍是合法吸附目标，
+            // 但已收起的晾衣绳（整屏宽×210pt 穿透条）、动画窗与穿透贴图必须排除。
             let snapProvider = makeSnapProvider(
-                excludingWindowIDs: Set(panels.map { CGWindowID($0.windowNumber) })
+                excludingWindowIDs: Self.nonSnappableWindowIDs(
+                    overlayPanels: panels,
+                    appWindows: NSApp?.windows ?? []
+                )
             )
 
             for (screen, panel) in zip(screens, panels) {
@@ -302,9 +306,11 @@ final class CaptureOverlayController {
 
                 // 注入窗口吸附 provider（按权限选 AX 或 SC 降级）。
                 selectionView.snapProvider = snapProvider
-                // 屏 frame 来源：用 SelectionView 所在 panel 的 screen。
-                selectionView.screenFrameProvider = { [weak panel] in panel?.screen?.frame }
-                // visibleFrame 来源（已扣除菜单栏/Dock，用于边缘条带吸附）。
+                // 统一由 hoverMoveLocal/GlobalMonitor 经 routeHover 驱动，避免与视图 mouseMoved 双重查询。
+                selectionView.usesExternalHoverRouting = true
+                // 屏 frame 来源：优先所在 panel 的 screen，缺省退回 panel.frame。
+                selectionView.screenFrameProvider = { [weak panel] in panel?.screen?.frame ?? panel?.frame }
+                // visibleFrame 来源（已扣除菜单栏/Dock，用于区分工作区与 Dock 保留区）。
                 selectionView.visibleFrameProvider = { [weak panel] in panel?.screen?.visibleFrame }
                 // CG/AX 全局坐标以主屏高度为 Y 翻转基准（上下/不等高多屏必需）。
                 selectionView.primaryDisplayHeightProvider = {
@@ -606,15 +612,39 @@ final class CaptureOverlayController {
 
     // MARK: - 窗口吸附
 
+    /// 收集本进程不应参与吸附与遮挡的窗口 ID：
+    /// 1. 全部截图遮罩面板；
+    /// 2. 晾衣绳透明画布面板（无论收起或展开都不应作为整窗候选或顶边 210pt 遮挡）；
+    /// 3. 任何鼠标穿透（`ignoresMouseEvents`）、不可见或全透明（`alphaValue <= 0.01`）的自有窗口。
+    static func nonSnappableWindowIDs(
+        overlayPanels: [NSWindow],
+        appWindows: [NSWindow]
+    ) -> Set<CGWindowID> {
+        var ids = Set<CGWindowID>()
+        for panel in overlayPanels where panel.windowNumber > 0 {
+            ids.insert(CGWindowID(panel.windowNumber))
+        }
+        for window in appWindows where window.windowNumber > 0 {
+            let isNonSnappable = (window is ClotheslinePanel)
+                || window.ignoresMouseEvents
+                || !window.isVisible
+                || window.alphaValue <= 0.01
+            if isNonSnappable {
+                ids.insert(CGWindowID(window.windowNumber))
+            }
+        }
+        return ids
+    }
+
     /// 按权限选择窗口吸附 provider。
-    /// - AX 已授权 → AXWindowSnapProvider（窗口 + 元素级，自有窗口整窗直选）
+    /// - AX 已授权 → AXWindowSnapProvider（窗口 + 元素级，自有可见窗口整窗直选）
     /// - AX 未授权 → SCWindowSnapProvider（仅整窗，降级）
     private func makeSnapProvider(excludingWindowIDs: Set<CGWindowID>) -> WindowSnapProvider {
         if Permissions.shared.accessibility {
             return AXWindowSnapProvider(excludedWindowIDs: excludingWindowIDs)
         }
         Self.logger.info("[ScreenshotOverlay] AX 未授权，窗口吸附降级为整窗模式")
-        return SCWindowSnapProvider()
+        return SCWindowSnapProvider(excludedWindowIDs: excludingWindowIDs)
     }
 
     // MARK: - 坐标转换

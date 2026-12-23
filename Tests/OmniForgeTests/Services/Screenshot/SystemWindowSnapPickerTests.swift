@@ -65,4 +65,20 @@ final class SystemWindowSnapPickerTests: XCTestCase {
         let pick = SystemWindowSnapPicker.pick(at: pt, in: [menuBar, statusItem])
         XCTAssertEqual(pick?.windowID, 2)
     }
+
+    /// 屏幕中部的 statusBar 层业务浮窗（如剪贴板面板 720x460）不是菜单栏状态项，不得误吞。
+    func test_非菜单栏大浮窗不被状态项选择器误吞() {
+        let menuBar = window(id: 1, pid: 168, layer: menuBarLayer, CGRect(x: 0, y: 0, width: 1440, height: 24))
+        let clipboardPanel = window(id: 20, pid: 600, layer: statusLayer, CGRect(x: 300, y: 200, width: 720, height: 460))
+        let pt = CGPoint(x: 500, y: 400)
+        XCTAssertNil(SystemWindowSnapPicker.pick(at: pt, in: [menuBar, clipboardPanel]))
+    }
+
+    /// 屏幕中部的 statusBar 层细长提示条（如输入法候选框，不在菜单栏内）也不得误吞。
+    func test_不在菜单栏内的细长状态层浮条不被误吞() {
+        let menuBar = window(id: 1, pid: 168, layer: menuBarLayer, CGRect(x: 0, y: 0, width: 1440, height: 24))
+        let imeBar = window(id: 21, pid: 601, layer: statusLayer, CGRect(x: 400, y: 400, width: 220, height: 30))
+        let pt = CGPoint(x: 450, y: 415)
+        XCTAssertNil(SystemWindowSnapPicker.pick(at: pt, in: [menuBar, imeBar]))
+    }
 }

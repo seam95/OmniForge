@@ -75,6 +75,40 @@ final class SnapWindowListParserTests: XCTestCase {
         XCTAssertEqual(windows.map(\.windowID), [10, 30])
     }
 
+    func test_parse_excludesTransparentAndNegativeLayerWindows() {
+        let entries: [[String: Any]] = [
+            [
+                kCGWindowNumber as String: 1,
+                kCGWindowOwnerPID as String: pid_t(10),
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 0.0,
+                kCGWindowBounds as String: [
+                    "X": 0.0, "Y": 0.0, "Width": 300.0, "Height": 200.0,
+                ] as [String: CGFloat],
+            ],
+            [
+                kCGWindowNumber as String: 2,
+                kCGWindowOwnerPID as String: pid_t(11),
+                kCGWindowLayer as String: -2147483623,
+                kCGWindowAlpha as String: 1.0,
+                kCGWindowBounds as String: [
+                    "X": 0.0, "Y": 0.0, "Width": 1440.0, "Height": 900.0,
+                ] as [String: CGFloat],
+            ],
+            [
+                kCGWindowNumber as String: 3,
+                kCGWindowOwnerPID as String: pid_t(12),
+                kCGWindowLayer as String: 0,
+                kCGWindowAlpha as String: 0.95,
+                kCGWindowBounds as String: [
+                    "X": 10.0, "Y": 20.0, "Width": 400.0, "Height": 300.0,
+                ] as [String: CGFloat],
+            ],
+        ]
+        let windows = SnapWindowListParser.parse(entries, excludingWindowIDs: [])
+        XCTAssertEqual(windows.map(\.windowID), [3])
+    }
+
     private func windowEntry(id: Int, pid: pid_t, x: CGFloat) -> [String: Any] {
         [
             kCGWindowNumber as String: id,

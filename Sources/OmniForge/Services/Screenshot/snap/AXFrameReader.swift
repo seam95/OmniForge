@@ -18,6 +18,8 @@ enum AXFrameReader {
         var size = CGSize.zero
         guard AXValueGetValue((positionValue as! AXValue), .cgPoint, &position),
               AXValueGetValue((sizeValue as! AXValue), .cgSize, &size),
+              position.x.isFinite, position.y.isFinite,
+              size.width.isFinite, size.height.isFinite,
               size.width > 0, size.height > 0
         else { return nil }
         return CGRect(origin: position, size: size)

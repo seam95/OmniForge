@@ -62,6 +62,9 @@ class SelectionView: NSView {
 
     /// 窗口吸附 provider（nil 时禁用吸附）。
     var snapProvider: WindowSnapProvider?
+    /// 外部已通过多屏路由器统一派发 hover（生产环境由 `CaptureOverlayController` 置 true），
+    /// 视图自身 `mouseMoved` 直接跳过，避免同一次鼠标移动触发两次重复 AX 查询。
+    var usesExternalHoverRouting: Bool = false
     /// 视图所在屏 frame 来源（用于视图↔CG 全局坐标转换）。
     /// 生产用 `window?.screen?.frame`；测试可注入固定值。
     var screenFrameProvider: (() -> NSRect?)?
@@ -78,6 +81,8 @@ class SelectionView: NSView {
     var backingScaleProvider: (() -> CGFloat?)?
     /// 当前悬停高亮矩形（视图坐标，仅 idle 态有效）。
     private var hoverRect: NSRect?
+    /// 最近一次发起 hover 查询的点（用于过滤极小抖动/同一点重复触发）。
+    private var lastHoverQueryPoint: NSPoint?
     /// 当前悬停查询任务（取消前一个未完成的查询，避免并发竞态）。
     private var hoverTask: Task<Void, Never>?
     /// 跨屏非 key 窗口也要收 mouseMoved：靠 activeAlways trackingArea。
@@ -147,6 +152,7 @@ class SelectionView: NSView {
     override func mouseExited(with event: NSEvent) {
         if selectionLocked { return }
         hoverTask?.cancel()
+        lastHoverQueryPoint = nil
         clearHover()
         NSCursor.crosshair.set()
     }
@@ -426,6 +432,8 @@ class SelectionView: NSView {
     // MARK: - 鼠标事件
 
     override func mouseMoved(with event: NSEvent) {
+        // 生产由多屏路由器统一驱动，跳过视图自身 mouseMoved 避免双重查询。
+        if usesExternalHoverRouting { return }
         // 编辑器锁定后不做窗口吸附 hover。
         if selectionLocked { return }
         // hover 仅在 idle 态进行（参照 capcap）：一旦开始 drawing/selected 即停止。
@@ -454,18 +462,26 @@ class SelectionView: NSView {
     /// 路由器判定鼠标已离开本屏时清除本屏悬停。
     func clearHoverFromRouter() {
         hoverTask?.cancel()
+        lastHoverQueryPoint = nil
         clearHover()
     }
 
     /// 异步查询吸附候选并更新高亮。
     /// 每次发起查询前取消前一个未完成的 Task，避免乱序回填。
     private func updateHover(at point: NSPoint) {
+        if let last = lastHoverQueryPoint,
+           abs(last.x - point.x) < 0.5,
+           abs(last.y - point.y) < 0.5 {
+            return
+        }
         // 屏 frame 来源：优先注入的 provider，否则取 window 所在屏。
         guard let screenFrame = screenFrameProvider?() ?? self.window?.screen?.frame else {
+            lastHoverQueryPoint = nil
             clearHover()
             NSCursor.crosshair.set()
             return
         }
+        lastHoverQueryPoint = point
         // visibleFrame：无可见区信息时退化为整屏（边缘吸附不触发）。
         let visibleFrame = visibleFrameProvider?()
             ?? self.window?.screen?.visibleFrame
@@ -751,6 +767,7 @@ class SelectionView: NSView {
     /// 清除选区。
     func clearSelection() {
         hoverTask?.cancel()
+        lastHoverQueryPoint = nil
         hoverRect = nil
         pendingRect = nil
         selectionRect = nil

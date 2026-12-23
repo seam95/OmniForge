@@ -79,16 +79,18 @@ final class AXWindowSnapProviderSelfWindowTests: XCTestCase {
             bounds: CGRect(x: 0, y: 0, width: 100, height: 100),
             layer: 0
         )
-        // pid 99999 不存在：AX hit-test 必失败 → 无候选（单测环境无法覆盖真实 AX 命中）
-        let nonexistent = SnapWindowInfo(
+        // pid 99999 不支持 AX：实体普通窗口（layer 0）优雅降级为该第三方窗口整窗，绝不误吸自有窗口
+        let thirdParty = SnapWindowInfo(
             windowID: 2, ownerPID: 99999,
             bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
             layer: 0
         )
-        let provider = makeProvider(windows: [own, nonexistent])
+        let provider = makeProvider(windows: [own, thirdParty])
 
         let result = await candidate(provider, atViewPoint: 400, 300)
-        XCTAssertNil(result)
+        XCTAssertEqual(result?.windowID, 2)
+        // own(0,0,100,100) 位于 thirdParty(0,0,800,600) 前方，裁切后右侧全高可见区(100,0,700,600)面积最大
+        XCTAssertEqual(result?.rect, NSRect(x: 100, y: 0, width: 700, height: 600))
     }
 
     func test_自有窗口小于最小边长时丢弃() async {

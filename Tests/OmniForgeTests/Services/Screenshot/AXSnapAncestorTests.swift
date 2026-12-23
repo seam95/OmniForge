@@ -105,6 +105,120 @@ final class AXSnapAncestorTests: XCTestCase {
         XCTAssertNil(result)  // 无 frame,无窗口根 → nil
     }
 
+    func test_跳过不含鼠标点的偏移节点继续向上找有效祖先() {
+        // 叶子上报偏移 frame（不含点 120,120），父按钮包含点 → 应跳过偏移叶子命中父按钮
+        let chain: [String: StubNode] = [
+            "offsetLeaf": StubNode(frame: CGRect(x: 500, y: 500, width: 80, height: 30), role: "AXGroup", parent: "btn"),
+            "btn": StubNode(frame: CGRect(x: 100, y: 100, width: 100, height: 40), role: "AXButton", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 0, y: 0, width: 800, height: 600), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "offsetLeaf",
+            minSize: 20,
+            containing: CGPoint(x: 120, y: 120),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 100, y: 100, width: 100, height: 40))
+        XCTAssertEqual(result?.isWindowFallback, false)
+    }
+
+    func test_按钮内达标文字自动提升为完整按钮() {
+        let chain: [String: StubNode] = [
+            "label": StubNode(frame: CGRect(x: 110, y: 108, width: 60, height: 22), role: "AXStaticText", parent: "btn"),
+            "btn": StubNode(frame: CGRect(x: 100, y: 100, width: 100, height: 38), role: "AXButton", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 0, y: 0, width: 800, height: 600), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "label",
+            minSize: 20,
+            containing: CGPoint(x: 130, y: 118),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 100, y: 100, width: 100, height: 38))
+    }
+
+    func test_正文段落文字不误提升到普通容器Group() {
+        let chain: [String: StubNode] = [
+            "paragraph": StubNode(frame: CGRect(x: 100, y: 200, width: 400, height: 60), role: "AXStaticText", parent: "article"),
+            "article": StubNode(frame: CGRect(x: 50, y: 100, width: 700, height: 500), role: "AXGroup", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 0, y: 0, width: 800, height: 600), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "paragraph",
+            minSize: 20,
+            containing: CGPoint(x: 200, y: 220),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 100, y: 200, width: 400, height: 60))
+    }
+
+    func test_跳过纯布局噪声与未知角色() {
+        let chain: [String: StubNode] = [
+            "noise": StubNode(frame: CGRect(x: 100, y: 100, width: 200, height: 100), role: "AXLayoutArea", parent: "unknown"),
+            "unknown": StubNode(frame: CGRect(x: 100, y: 100, width: 200, height: 100), role: "AXUnknown", parent: "card"),
+            "card": StubNode(frame: CGRect(x: 90, y: 90, width: 220, height: 120), role: "AXGroup", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 0, y: 0, width: 800, height: 600), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "noise",
+            minSize: 20,
+            containing: CGPoint(x: 150, y: 150),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 90, y: 90, width: 220, height: 120))
+    }
+
+    func test_超出滚动区与窗口的逻辑内容尺寸被裁切到可见视口() {
+        // 长列表内容逻辑高度 3000 且顶边滚出到 y=-800，但 AXScrollArea 仅可见 y=120..520
+        let chain: [String: StubNode] = [
+            "longContent": StubNode(frame: CGRect(x: 80, y: -800, width: 600, height: 3000), role: "AXGroup", parent: "scroll"),
+            "scroll": StubNode(frame: CGRect(x: 100, y: 120, width: 500, height: 400), role: "AXScrollArea", parent: "win"),
+            "win": StubNode(frame: CGRect(x: 0, y: 50, width: 800, height: 600), role: "AXWindow", parent: nil)
+        ]
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "longContent",
+            minSize: 20,
+            containing: CGPoint(x: 200, y: 300),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 100, y: 120, width: 500, height: 400))
+    }
+
+    func test_超过20层的深层Web树可回溯到窗口根() {
+        var chain: [String: StubNode] = [:]
+        // 构造 30 层小节点链 → win
+        for i in 0..<30 {
+            let parent = (i == 29) ? "win" : "n\(i + 1)"
+            chain["n\(i)"] = StubNode(
+                frame: CGRect(x: 100, y: 100, width: 10, height: 10),
+                role: "AXGroup",
+                parent: parent
+            )
+        }
+        chain["win"] = StubNode(frame: CGRect(x: 0, y: 0, width: 800, height: 600), role: "AXWindow", parent: nil)
+
+        let result = AXSnapAncestor.smallestSnapAncestor(
+            of: "n0",
+            minSize: 20,
+            containing: CGPoint(x: 105, y: 105),
+            frameReader: { chain[$0]?.frame },
+            roleReader: { chain[$0]?.role },
+            parentReader: { chain[$0]?.parent }
+        )
+        XCTAssertEqual(result?.rect, CGRect(x: 0, y: 0, width: 800, height: 600))
+        XCTAssertEqual(result?.isWindowFallback, true)
+    }
+
     private struct StubNode {
         let frame: CGRect?
         let role: String?

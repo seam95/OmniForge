@@ -120,6 +120,24 @@ final class SelectionViewSnapTests: XCTestCase {
         XCTAssertNil(selectionView.hoverRectForTesting)
     }
 
+    func test_外部路由接管时mouseMoved不重复查询() async {
+        let provider = FakeSnapProvider()
+        provider.stubbedCandidate = SnapCandidate(
+            rect: NSRect(x: 100, y: 100, width: 200, height: 150),
+            windowID: nil
+        )
+        selectionView.snapProvider = provider
+        selectionView.usesExternalHoverRouting = true
+
+        // 外部路由调用 1 次 + 视图自身 mouseMoved 1 次 → 总查询次数应仅为 1
+        selectionView.updateHoverFromRouter(at: NSPoint(x: 150, y: 150))
+        fireMouseMoved(at: NSPoint(x: 150, y: 150))
+        await flushAsync()
+
+        XCTAssertEqual(provider.callCount, 1)
+        XCTAssertEqual(selectionView.hoverRectForTesting, NSRect(x: 100, y: 100, width: 200, height: 150))
+    }
+
     func test_编辑器模式禁用吸附() async {
         let provider = FakeSnapProvider()
         provider.stubbedCandidate = SnapCandidate(

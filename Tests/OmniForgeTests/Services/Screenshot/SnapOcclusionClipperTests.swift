@@ -105,4 +105,48 @@ final class SnapOcclusionClipperTests: XCTestCase {
         )
         XCTAssertNil(visible)
     }
+
+    /// 右侧远处漂浮一个小窗时，鼠标在左侧应保留完整左半全高可见区，
+    /// 不得被小窗上下边水平切出细长横条。
+    func test_clip_distantSmallFloatingWindow_keepsFullHeightLeftVisible() {
+        let candidate = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let point = CGPoint(x: 100, y: 330)
+        let floatingWindow = CGRect(x: 900, y: 300, width: 200, height: 60)
+        let visible = SnapOcclusionClipper.clip(
+            candidate: candidate,
+            containing: point,
+            occluders: [floatingWindow],
+            minSize: 20
+        )
+        XCTAssertEqual(visible, CGRect(x: 0, y: 0, width: 900, height: 800))
+    }
+
+    /// 前窗仅挡住右下角时，鼠标在左下方应保留完整左半全高可见区，不截断左上角。
+    func test_clip_bottomRightCornerOccluded_keepsFullHeightLeft() {
+        let candidate = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let point = CGPoint(x: 200, y: 600)
+        let frontCorner = CGRect(x: 500, y: 400, width: 500, height: 400)
+        let visible = SnapOcclusionClipper.clip(
+            candidate: candidate,
+            containing: point,
+            occluders: [frontCorner],
+            minSize: 20
+        )
+        XCTAssertEqual(visible, CGRect(x: 0, y: 0, width: 500, height: 800))
+    }
+
+    /// 前窗挡住右上角（宽 400 高 400）且点在左下时，在「左半全高(600x800)」与
+    /// 「下半全宽(1000x400)」之间应取面积更大的左半全高。
+    func test_clip_topRightCornerOccluded_picksLargerMaxVisibleRect() {
+        let candidate = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let point = CGPoint(x: 200, y: 600)
+        let frontCorner = CGRect(x: 600, y: 0, width: 400, height: 400)
+        let visible = SnapOcclusionClipper.clip(
+            candidate: candidate,
+            containing: point,
+            occluders: [frontCorner],
+            minSize: 20
+        )
+        XCTAssertEqual(visible, CGRect(x: 0, y: 0, width: 600, height: 800))
+    }
 }

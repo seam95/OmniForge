@@ -7,12 +7,66 @@ struct AncestorSnapResult: Equatable {
     let isWindowFallback: Bool
 }
 
-/// AX 元素向上回溯纯函数:从命中元素沿 parent 链找第一个 frame 达标的祖先;
-/// 全部不达标时回退到窗口根(role == kAXWindowRole)。
+/// AX 元素向上回溯纯函数：
+/// 1. 从命中元素沿 parent 链找第一个合法（有限坐标、包含鼠标点、非纯噪声角色、边长达标）的元素；
+/// 2. 命中文字/图标等展示叶子节点时，检查近邻父控件（1~3 层）若为紧凑交互控件（如按钮、标签页、菜单项）则提升；
+/// 3. 继续沿 parent 链向上直到 AXWindow，将候选矩形裁切到祖先滚动视口（AXScrollArea/AXWebArea）与窗口根内，
+///    避免长页面/滚动区逻辑尺寸溢出可见区域；
+/// 4. 若整条链无达标元素或裁切后过小，回退到窗口根（role == AXWindow）。
 enum AXSnapAncestor {
+    /// 不可作为独立吸附目标的非内容/纯布局噪声角色。
+    private static let ignoredRoles: Set<String> = [
+        "AXApplication",
+        "AXUnknown",
+        "AXLayoutArea",
+        "AXLayoutItem",
+        "AXGrowArea",
+        "AXSplitter",
+    ]
+
+    /// 展示叶子角色：位于紧凑交互控件内部时应提升到外层完整控件。
+    private static let promotableLeafRoles: Set<String> = [
+        "AXStaticText",
+        "AXImage",
+        "AXHeading",
+    ]
+
+    /// 紧凑交互控件角色（不含大范围表格行/单元格，避免误吞表格中的独立文本或图片）。
+    private static let interactiveControlRoles: Set<String> = [
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXMenuItem",
+        "AXTab",
+        "AXLink",
+        "AXTextField",
+        "AXComboBox",
+        "AXDisclosureTriangle",
+        "AXSlider",
+        "AXSegmentedControl",
+        "AXMenuBarItem",
+        "AXDockItem",
+    ]
+
+    /// 视口裁剪容器角色：子元素逻辑 frame 超出其边界时应裁齐到可见视口。
+    private static let clippingContainerRoles: Set<String> = [
+        "AXScrollArea",
+        "AXWebArea",
+        "AXWindow",
+    ]
+
+    /// 向上回溯深度上限（覆盖浏览器/Electron 深层 DOM 树，同时防异常循环）。
+    private static let maxDepth = 50
+    /// 叶子节点向上查找紧凑交互父控件的最大层数。
+    private static let maxPromotionHops = 3
+
     /// - Parameters:
     ///   - element: 起始元素。
     ///   - minSize: 最小边长阈值(pt)。
+    ///   - point: 鼠标点（CG 全局坐标）；非 nil 时要求候选与裁剪结果均包含该点，
+    ///     跳过上报坐标偏移/离屏的异常节点。
     ///   - frameReader: 读元素 frame。
     ///   - roleReader: 读元素 role。
     ///   - parentReader: 读元素 parent。
@@ -20,37 +74,105 @@ enum AXSnapAncestor {
     static func smallestSnapAncestor<Element>(
         of element: Element,
         minSize: CGFloat,
+        containing point: CGPoint? = nil,
         frameReader: (Element) -> CGRect?,
         roleReader: (Element) -> String?,
         parentReader: (Element) -> Element?
     ) -> AncestorSnapResult? {
         var current: Element? = element
         var windowRootFrame: CGRect?
-        let maxDepth = 20  // 深度上限,防异常循环
+        var chosenRect: CGRect?
+        var chosenIsPromotableLeaf = false
+        var stepsSinceChosen = 0
 
         for _ in 0..<maxDepth {
             guard let node = current else { break }
             let role = roleReader(node)
-            let frame = frameReader(node)
 
-            // 记录首次遇到的窗口根 frame
-            if windowRootFrame == nil, role == "AXWindow", let f = frame {
-                windowRootFrame = f
+            // 已经到达应用根，继续上溯无意义。
+            if role == "AXApplication" { break }
+
+            if var selected = chosenRect {
+                stepsSinceChosen += 1
+
+                // 展示叶子（文字/图标）向上检查近邻紧凑交互父控件，提升为完整按钮/菜单项等。
+                if chosenIsPromotableLeaf,
+                   stepsSinceChosen <= maxPromotionHops,
+                   let role, interactiveControlRoles.contains(role),
+                   let frame = frameReader(node),
+                   isValidFrame(frame, containing: point),
+                   frame.width >= minSize, frame.height >= minSize {
+                    selected = frame
+                    chosenRect = frame
+                    chosenIsPromotableLeaf = false
+                }
+
+                // 沿祖先视口容器（滚动区/网页区/窗口）裁切逻辑溢出的候选框。
+                if let role, clippingContainerRoles.contains(role) {
+                    if let containerFrame = frameReader(node),
+                       isValidFrame(containerFrame, containing: point) {
+                        if role == "AXWindow", windowRootFrame == nil {
+                            windowRootFrame = containerFrame
+                        }
+                        let clipped = selected.intersection(containerFrame)
+                        if !clipped.isNull, !clipped.isEmpty,
+                           point.map({ clipped.contains($0) }) ?? true {
+                            chosenRect = clipped
+                        }
+                    }
+                    if role == "AXWindow" { break }
+                }
+            } else {
+                // 窗口根(role == AXWindow)只作为兜底，并在此终止上溯。
+                if role == "AXWindow" {
+                    if let frame = frameReader(node), isValidFrame(frame, containing: point) {
+                        windowRootFrame = frame
+                    }
+                    break
+                }
+
+                // 跳过纯噪声/非视觉角色。
+                if let role, ignoredRoles.contains(role) {
+                    current = parentReader(node)
+                    continue
+                }
+
+                if let frame = frameReader(node),
+                   isValidFrame(frame, containing: point),
+                   frame.width >= minSize, frame.height >= minSize {
+                    chosenRect = frame
+                    chosenIsPromotableLeaf = role.map { promotableLeafRoles.contains($0) } ?? false
+                    stepsSinceChosen = 0
+                }
             }
-            // 达标且非窗口根 → 提前返回。
-            // 窗口根(role == AXWindow)只作为兜底:即使尺寸达标也不在此命中,
-            // 统一交由尾部兜底逻辑返回 isWindowFallback: true,
-            // 以区分"命中中间祖先"与"回退到窗口根"两种语义。
-            if role != "AXWindow", let frame, frame.width >= minSize, frame.height >= minSize {
-                return AncestorSnapResult(rect: frame, isWindowFallback: false)
-            }
+
             current = parentReader(node)
         }
 
-        // 兜底:窗口根 frame 也达标才用
-        if let root = windowRootFrame, root.width >= minSize, root.height >= minSize {
+        if let rect = chosenRect,
+           rect.width >= minSize, rect.height >= minSize,
+           point.map({ rect.contains($0) }) ?? true {
+            return AncestorSnapResult(rect: rect, isWindowFallback: false)
+        }
+
+        // 兜底：窗口根 frame 也达标才用。
+        if let root = windowRootFrame,
+           root.width >= minSize, root.height >= minSize,
+           point.map({ root.contains($0) }) ?? true {
             return AncestorSnapResult(rect: root, isWindowFallback: true)
         }
         return nil
+    }
+
+    private static func isValidFrame(_ rect: CGRect, containing point: CGPoint?) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0 else {
+            return false
+        }
+        if let point {
+            return rect.contains(point)
+        }
+        return true
     }
 }

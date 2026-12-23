@@ -61,10 +61,28 @@ final class SCWindowSnapProviderTests: XCTestCase {
         let hit = SCWindowPicker.topmostWindow(containing: CGPoint(x: 0, y: 0), in: [SCWindowLikeStub]())
         XCTAssertNil(hit)
     }
+
+    func test_全屏Dock事件窗不抢占普通窗口也不计入前方遮挡() {
+        let screenCG = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        let windows = [
+            SCWindowLikeStub(frame: screenCG, windowID: 15, windowLayer: dockLayer),
+            SCWindowLikeStub(frame: CGRect(x: 100, y: 100, width: 500, height: 400), windowID: 20, windowLayer: 0),
+        ]
+        let hit = SCWindowPicker.topmostWindow(
+            containing: CGPoint(x: 200, y: 200),
+            in: windows,
+            screenCGRect: screenCG
+        )
+        XCTAssertEqual(hit?.windowID, 20)
+        let occluders = SCWindowPicker.occluderBounds(inFrontOf: hit!, in: windows)
+        XCTAssertTrue(occluders.isEmpty)
+    }
 }
 
 /// 测试用 SCWindowLike 实现(因 SCWindow 无法在测试中构造)。
 private struct SCWindowLikeStub: SCWindowLike {
     let frame: CGRect
     let windowID: CGWindowID
+    var windowLayer: Int = 0
 }
