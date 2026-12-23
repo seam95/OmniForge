@@ -35,6 +35,10 @@ struct Strings: Equatable {
     let settingsVersionFormat: String
     let settingsSoftwareUpdateHint: String
     let settingsCheckForUpdates: String
+    let settingsUpdateAvailableHintFormat: String
+    let settingsViewUpdate: String
+    let updateAvailableBannerTitleFormat: String
+    let updateAvailableBannerAction: String
     let settingsClipboardSection: String
     let settingsClipboardHotkey: String
     let settingsClipboardHotkeyRecording: String

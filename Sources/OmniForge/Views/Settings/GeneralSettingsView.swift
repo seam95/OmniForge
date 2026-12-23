@@ -5,17 +5,20 @@ import SwiftUI
 struct GeneralSettingsView: View {
     let state: AppState
     @ObservedObject private var appearance: AppearanceSettings
+    @ObservedObject private var updateManager: UpdateManager
     let onCheckForUpdates: @MainActor () -> Void
 
     @MainActor
     init(
         state: AppState,
+        updateManager: UpdateManager = .shared,
         onCheckForUpdates: @escaping @MainActor () -> Void = {
             NSApp.activate(ignoringOtherApps: true)
             UpdateManager.shared.checkForUpdates()
         }
     ) {
         self.state = state
+        self.updateManager = updateManager
         self.onCheckForUpdates = onCheckForUpdates
         _appearance = ObservedObject(wrappedValue: state.appearance)
     }
@@ -109,14 +112,25 @@ struct GeneralSettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(currentVersionText)
                             .font(.body)
-                        Text(state.l10n.s.settingsSoftwareUpdateHint)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if let availableVersion = updateManager.availableUpdateVersion {
+                            Text(String(format: state.l10n.s.settingsUpdateAvailableHintFormat, availableVersion))
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        } else {
+                            Text(state.l10n.s.settingsSoftwareUpdateHint)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
-                    Button(state.l10n.s.settingsCheckForUpdates) {
+                    Button(
+                        updateManager.availableUpdateVersion != nil
+                            ? state.l10n.s.settingsViewUpdate
+                            : state.l10n.s.settingsCheckForUpdates
+                    ) {
                         onCheckForUpdates()
                     }
+                    .disabled(updateManager.isCheckInProgress)
                     .accessibilityIdentifier(SettingsAccessibilityID.generalCheckForUpdates.rawValue)
                 }
             }

@@ -39,9 +39,15 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>SUFeedURL</key>
 	<string>https://github.com/seam95/OmniForge/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>nVaLrgAik2nEbGOo6DsrkiypK0uHsR7KBaxFTvbKpzw=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 </dict>
 </plist>

@@ -16,6 +16,7 @@ enum ControlCenterContentMetrics {
 struct ControlCenterContainerView: View {
     @ObservedObject var state: AppState
     @ObservedObject private var runtime = FeatureRuntime.shared
+    @ObservedObject private var updateManager = UpdateManager.shared
     var onOpenSettings: (SettingsToolbarTab?) -> Void = { _ in }
     /// 子页需要前置外部窗口（如翻译浮窗）时收起面板；生产由 StatusBarController 注入。
     var onDismissControlCenter: () -> Void = {}
@@ -53,6 +54,17 @@ struct ControlCenterContainerView: View {
                     Task { @MainActor in
                         await state.clamshellRecoveryCoordinator?.retry()
                     }
+                }
+
+                UpdateAvailableBanner(
+                    model: .from(
+                        version: updateManager.availableUpdateVersion,
+                        strings: state.l10n.s
+                    )
+                ) {
+                    onDismissControlCenter()
+                    NSApp.activate(ignoringOtherApps: true)
+                    updateManager.checkForUpdates()
                 }
 
                 if !visiblePanels.isEmpty {

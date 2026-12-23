@@ -1,69 +1,182 @@
 import AppKit
+import Combine
 import Sparkle
+
+/// Sparkle 标准界面驱动代理：为 LSUIElement 菜单栏应用接入温和更新提醒。
+///
+/// - 声明 `supportsGentleScheduledUpdateReminders = true`，抑制后台弹窗警告。
+/// - `immediateFocus == true` 时交由 Sparkle 弹窗并前置激活应用，避免更新窗口垫在其他窗口后。
+/// - `immediateFocus == false` 时先透出可用版本号，由控制中心横幅与通用设置页持续提示。
+final class UpdateUserDriverDelegate: NSObject, SPUStandardUserDriverDelegate {
+    var onAvailableUpdateChanged: (@MainActor (String?) -> Void)?
+    var onActivateForImmediateUpdate: (@MainActor () -> Void)?
+
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func shouldHandleShowingScheduledUpdate(immediateFocus: Bool) -> Bool {
+        immediateFocus
+    }
+
+    @MainActor
+    func handleWillShowUpdate(
+        handleShowingUpdate: Bool,
+        displayVersion: String,
+        userInitiated: Bool
+    ) {
+        if !handleShowingUpdate {
+            onAvailableUpdateChanged?(displayVersion)
+        } else if !userInitiated {
+            onActivateForImmediateUpdate?()
+        }
+    }
+
+    @MainActor
+    func handleUserAttentionOrSessionEnd() {
+        onAvailableUpdateChanged?(nil)
+    }
+
+    func standardUserDriverShouldHandleShowingScheduledUpdate(
+        _ update: SUAppcastItem,
+        andInImmediateFocus immediateFocus: Bool
+    ) -> Bool {
+        shouldHandleShowingScheduledUpdate(immediateFocus: immediateFocus)
+    }
+
+    func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool,
+        forUpdate update: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        MainActor.assumeIsolated {
+            handleWillShowUpdate(
+                handleShowingUpdate: handleShowingUpdate,
+                displayVersion: update.displayVersionString,
+                userInitiated: state.userInitiated
+            )
+        }
+    }
+
+    func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        MainActor.assumeIsolated {
+            handleUserAttentionOrSessionEnd()
+        }
+    }
+
+    func standardUserDriverWillFinishUpdateSession() {
+        MainActor.assumeIsolated {
+            handleUserAttentionOrSessionEnd()
+        }
+    }
+}
 
 /// 自动更新管理器（Sparkle 2 接线）。
 ///
 /// 契约：
 /// - 非沙盒应用，用 `SPUStandardUpdaterController` 编程式接入标准更新 UI；
 ///   更新校验仅依赖 EdDSA 签名与代码签名一致性，与是否公证无关。
-/// - 首次接触 `shared` 时启动 updater；`start()` 幂等，用于启动完成后再触发周期检查，
-///   避免对 LSUIElement 菜单栏应用抢占焦点。
-/// - 检查更新入口（菜单）经 `checkForUpdates()` 转发，`canCheckForUpdates` 供菜单项启用校验。
+/// - 默认检查策略由 `Resources/Info.plist` 声明（`SUEnableAutomaticChecks = true`、
+///   `SUScheduledCheckInterval = 86400`、`SUAutomaticallyUpdate = false`），
+///   启动前先执行一次存量迁移，清理旧版强制写入的 `SUAutomaticallyUpdate = true`。
+/// - 强持有 `UpdateUserDriverDelegate`，为 LSUIElement 菜单栏应用接入温和提醒。
 /// - 单元测试进程**不启动** updater：测试宿主没有有效 appcast / 签名环境，
-///   `startingUpdater: true` 会立即发起检查并弹出「无法检查更新」错误框，阻塞测试。
+///   启动 updater 会立即发起检查并弹出「无法检查更新」错误框，阻塞测试。
 @MainActor
-final class UpdateManager: NSObject {
+final class UpdateManager: NSObject, ObservableObject {
 
-    /// 共享实例。`static let` 首次访问即构造 controller；生产进程此刻启动 updater。
+    static let sparkleAutomaticallyUpdateKey = "SUAutomaticallyUpdate"
+
+    /// 共享实例。构造函数不自动启动 updater，由 `start()` 在完成迁移后再启动。
     static let shared = UpdateManager()
 
-    /// 更新控制器；持有即驱动 Sparkle 生命周期。delegate 均为 nil（非沙盒、标准 UI）。
+    /// 强引用用户驱动代理：Sparkle 内部仅 weak 持有 delegate。
+    private let userDriverDelegate: UpdateUserDriverDelegate
+
+    /// 更新控制器；持有即驱动 Sparkle 生命周期。
     private let controller: SPUStandardUpdaterController
 
     /// 是否运行在单元测试进程。测试进程不启动 updater、不发起任何检查。
     private let isRunningUnitTests: Bool
 
+    /// 监听 Sparkle `canCheckForUpdates` 变化，驱动菜单栏与设置页按钮状态。
+    private var canCheckCancellable: AnyCancellable?
+
+    /// 是否已成功调用 `updater.start()`。
+    private(set) var hasStarted = false
+
     /// updater 快捷访问（测试与内部使用）。
     var updater: SPUUpdater { controller.updater }
 
-    /// 是否可发起检查（供菜单项 `validateMenuItem` 使用）。
-    var canCheckForUpdates: Bool { updater.canCheckForUpdates }
+    /// 是否可发起检查（供菜单项 `validateMenuItem` 与设置页按钮使用）。
+    @Published private(set) var canCheckForUpdates: Bool = false
+
+    /// 温和提醒阶段待用户查看的新版本号（为空表示无待处理温和提醒）。
+    @Published private(set) var availableUpdateVersion: String?
+
+    /// 是否正在执行检查/下载流程（仅在 updater 已启动后判断，避免测试态误标进行中）。
+    var isCheckInProgress: Bool { hasStarted && !canCheckForUpdates }
+
+    /// 清理旧版（3.11~4.5）每次启动强制写入的 `SUAutomaticallyUpdate = true`。
+    /// 仅执行一次：移除该持久化键使 Sparkle 回落至 Info.plist 默认值（false），
+    /// 同时不覆盖用户后续在 Sparkle 界面自主调整的偏好。
+    static func migrateLegacyAutoDownloadIfNeeded(in defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: UserDefaultsKeys.updateAutoDownloadMigratedV1) else { return }
+        defaults.removeObject(forKey: sparkleAutomaticallyUpdateKey)
+        defaults.set(true, forKey: UserDefaultsKeys.updateAutoDownloadMigratedV1)
+    }
 
     private override init() {
         let isUnitTest = Self.detectUnitTestProcess()
         isRunningUnitTests = isUnitTest
-        // 测试进程用 startingUpdater: false：只接线不启动，避免 Sparkle 检查更新并弹错误框。
+        let delegate = UpdateUserDriverDelegate()
+        userDriverDelegate = delegate
+        // 统一以 startingUpdater: false 构造：生产进程需在 start() 中先执行存量迁移再启动。
         controller = SPUStandardUpdaterController(
-            startingUpdater: !isUnitTest,
+            startingUpdater: false,
             updaterDelegate: nil,
-            userDriverDelegate: nil
+            userDriverDelegate: delegate
         )
         super.init()
 
-        guard !isUnitTest else { return }
+        delegate.onAvailableUpdateChanged = { [weak self] version in
+            self?.availableUpdateVersion = version
+        }
+        delegate.onActivateForImmediateUpdate = {
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
-        let updater = controller.updater
-        // 后台周期检查（24 小时一次）；发现新版本时按 Sparkle 标准 UI 提示。
-        updater.automaticallyChecksForUpdates = true
-        updater.updateCheckInterval = 86400
-        // 下载到本地后弹窗询问是否安装；不做完全静默安装，避免未公证场景下跳过用户确认。
-        updater.automaticallyDownloadsUpdates = true
+        canCheckForUpdates = controller.updater.canCheckForUpdates
+        canCheckCancellable = controller.updater
+            .publisher(for: \.canCheckForUpdates, options: [.new])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] canCheck in
+                self?.canCheckForUpdates = canCheck
+            }
     }
 
-    /// 启动 updater（幂等）。`shared` 已启动，此处用于在 `applicationDidFinishLaunching`
-    /// 之后再确认一次调度，保证周期检查不早于应用就绪。测试进程 no-op。
+    /// 启动 updater（幂等）。先完成旧版自动下载偏好的存量迁移，再启动调度。
+    /// 测试进程 no-op。
     func start() {
-        guard !isRunningUnitTests else { return }
-        // 幂等：重复 startUpdater 对已启动的 updater 无副作用。
-        _ = try? updater.start()
+        guard !isRunningUnitTests, !hasStarted else { return }
+        Self.migrateLegacyAutoDownloadIfNeeded()
+        if (try? updater.start()) != nil {
+            hasStarted = true
+            canCheckForUpdates = updater.canCheckForUpdates
+        }
     }
 
-    /// 菜单「检查更新…」入口。`canCheckForUpdates` 为 false 时直接返回（无会话/启动失败）。
-    /// 测试进程 no-op（不触碰 Sparkle 更新 UI）。
+    /// 菜单与设置页「检查更新…」入口。测试进程 no-op（不触碰 Sparkle 更新 UI）。
     func checkForUpdates() {
         guard !isRunningUnitTests else { return }
+        if !hasStarted {
+            start()
+        }
         guard updater.canCheckForUpdates else { return }
         updater.checkForUpdates()
+    }
+
+    /// 仅用于测试验证可用更新提示 UI。
+    func setAvailableUpdateVersionForTesting(_ version: String?) {
+        availableUpdateVersion = version
     }
 
     /// 测试进程判定：`swift test` 下 `XCTestConfigurationFilePath` 可能不存在，

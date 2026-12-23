@@ -24,4 +24,89 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertNotNil(manager.updater)
         XCTAssertFalse(manager.canCheckForUpdates, "重复 start 也不得在测试进程启动 updater")
     }
+
+    func test_migrateLegacyAutoDownload_clearsLegacyKeyOnceAndRespectsSubsequentChoice() {
+        let suite = "UpdateManagerTests_migrateLegacyAutoDownload"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(true, forKey: UpdateManager.sparkleAutomaticallyUpdateKey)
+
+        UpdateManager.migrateLegacyAutoDownloadIfNeeded(in: defaults)
+
+        XCTAssertNil(defaults.object(forKey: UpdateManager.sparkleAutomaticallyUpdateKey))
+        XCTAssertTrue(defaults.bool(forKey: UserDefaultsKeys.updateAutoDownloadMigratedV1))
+
+        defaults.set(true, forKey: UpdateManager.sparkleAutomaticallyUpdateKey)
+        UpdateManager.migrateLegacyAutoDownloadIfNeeded(in: defaults)
+
+        XCTAssertTrue(defaults.bool(forKey: UpdateManager.sparkleAutomaticallyUpdateKey))
+    }
+
+    func test_userDriverDelegate_supportsGentleRemindersAndTracksDeferredUpdate() {
+        let delegate = UpdateUserDriverDelegate()
+        var reportedVersions: [String?] = []
+        var activateCount = 0
+
+        delegate.onAvailableUpdateChanged = { version in
+            reportedVersions.append(version)
+        }
+        delegate.onActivateForImmediateUpdate = {
+            activateCount += 1
+        }
+
+        XCTAssertTrue(delegate.supportsGentleScheduledUpdateReminders)
+        XCTAssertFalse(delegate.shouldHandleShowingScheduledUpdate(immediateFocus: false))
+        XCTAssertTrue(delegate.shouldHandleShowingScheduledUpdate(immediateFocus: true))
+
+        delegate.handleWillShowUpdate(
+            handleShowingUpdate: false,
+            displayVersion: "4.6.0",
+            userInitiated: false
+        )
+        XCTAssertEqual(reportedVersions, ["4.6.0"])
+        XCTAssertEqual(activateCount, 0)
+
+        delegate.handleWillShowUpdate(
+            handleShowingUpdate: true,
+            displayVersion: "4.6.0",
+            userInitiated: false
+        )
+        XCTAssertEqual(activateCount, 1)
+
+        delegate.handleWillShowUpdate(
+            handleShowingUpdate: true,
+            displayVersion: "4.6.0",
+            userInitiated: true
+        )
+        XCTAssertEqual(activateCount, 1)
+
+        delegate.handleUserAttentionOrSessionEnd()
+        XCTAssertEqual(reportedVersions, ["4.6.0", nil])
+    }
+
+    func test_infoPlist_configuresSparkleDefaultsWithoutSilentAutoInstall() {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = repoRoot.appendingPathComponent("Resources/Info.plist")
+        guard let plist = NSDictionary(contentsOf: plistURL) else {
+            XCTFail("无法读取 \(plistURL.path)")
+            return
+        }
+
+        XCTAssertEqual(plist["SUEnableAutomaticChecks"] as? Bool, true)
+        XCTAssertEqual(plist["SUScheduledCheckInterval"] as? Int, 86400)
+        XCTAssertEqual(plist["SUAutomaticallyUpdate"] as? Bool, false)
+
+        let feedURL = plist["SUFeedURL"] as? String ?? ""
+        XCTAssertFalse(feedURL.isEmpty)
+        XCTAssertTrue(feedURL.hasSuffix("releases/latest/download/appcast.xml"))
+
+        let publicKey = plist["SUPublicEDKey"] as? String ?? ""
+        XCTAssertFalse(publicKey.isEmpty)
+    }
 }

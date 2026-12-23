@@ -106,6 +106,24 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertNotNil(ScreenshotHotkeyEntry.allInOne)
         XCTAssertNotNil(ScreenshotHotkeyEntry.fullscreen)
     }
+
+    func test_validateMenuItem_gatesCheckForUpdatesByUpdaterAvailability() {
+        let delegate = AppDelegate()
+        let updateItem = NSMenuItem(
+            title: Strings.en.menuCheckForUpdates,
+            action: #selector(AppDelegate.checkForUpdates),
+            keyEquivalent: ""
+        )
+        let settingsItem = NSMenuItem(
+            title: Strings.en.menuSettings,
+            action: #selector(MainMenuSettingsTarget.openSettings),
+            keyEquivalent: ","
+        )
+
+        XCTAssertEqual(delegate.validateMenuItem(updateItem), UpdateManager.shared.canCheckForUpdates)
+        XCTAssertFalse(delegate.validateMenuItem(updateItem))
+        XCTAssertTrue(delegate.validateMenuItem(settingsItem))
+    }
 }
 
 private final class AppDelegateNotificationCenterClient: NotificationCenterClient {

@@ -249,3 +249,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MainMenuSettingsTarget
             .store(in: &cancellables)
     }
 }
+
+extension AppDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(checkForUpdates) {
+            return UpdateManager.shared.canCheckForUpdates
+        }
+        return true
+    }
+}

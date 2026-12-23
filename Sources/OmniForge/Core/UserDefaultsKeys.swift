@@ -133,4 +133,8 @@ enum UserDefaultsKeys {
     static let translationHotkeyKeyCode = "translation.hotkey.keyCode"
     static let translationHotkeyModifiers = "translation.hotkey.modifiers"
     static let translationWindowFrame = "translation.windowFrame"
+    // 设置窗口位置与尺寸记忆
+    static let settingsWindowFrame = "settings.windowFrame"
+    // 软件更新：一次性迁移标记（清理旧版强行写入的 SUAutomaticallyUpdate = true）
+    static let updateAutoDownloadMigratedV1 = "update.autoDownloadDisabledMigratedV1"
 }
