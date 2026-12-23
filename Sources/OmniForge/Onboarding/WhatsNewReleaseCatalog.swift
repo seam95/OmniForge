@@ -11,6 +11,21 @@ enum WhatsNewReleaseCatalog {
     /// 历次版本的更新内容，新版本在前
     static let releases: [WhatsNewRelease] = [
         WhatsNewRelease(
+            version: "4.6.0",
+            entries: [
+                WhatsNewEntry(type: .added, text: "设置页侧栏收拢为「效率与文本 / 系统与操控 / AI 工具」三大类，顶部新增中英文搜索框并支持记忆窗口尺寸与位置"),
+                WhatsNewEntry(type: .added, text: "Token 用量接入 Magpie 转发网关日志并自动防跨源双计，按实际调用客户端归属用量并支持按会话计数"),
+                WhatsNewEntry(type: .added, text: "自动更新新增菜单栏温和提醒：检测到新版本后在控制中心顶部与通用设置中提示，不再静默等待退出安装"),
+                WhatsNewEntry(type: .changed, text: "首次启动新手引导精简为 3 步：按所选场景动态筛选系统权限与快捷键速览，支持全程跳过与重跑回显当前偏好"),
+                WhatsNewEntry(type: .changed, text: "Token 用量恢复含缓存总量口径并自动重建历史账本；打开菜单栏面板即预刷新限额与 DeepSeek 余额，关闭后暂停轮询"),
+                WhatsNewEntry(type: .fixed, text: "修复设置页语言切换弹回、快捷键录制冲突与失灵、步进器回滚、访达扩展状态误判与页签切换错位"),
+                WhatsNewEntry(type: .fixed, text: "修复剪贴板历史双击与回车偶发粘贴失效、非鼠标事件闪退与跨行误粘，补齐异步落库缓冲与故障重连"),
+                WhatsNewEntry(type: .fixed, text: "修复截图窗口吸附误吸透明/穿透窗、远处浮窗横切细长条带与溢出跳块，查询迁至后台队列消除卡顿"),
+                WhatsNewEntry(type: .fixed, text: "修复截图晾衣绳顶边/右边 1px 唤出死区、全屏完全屏蔽、菜单交互误收绳与总开关关闭后状态泄漏"),
+                WhatsNewEntry(type: .fixed, text: "修复多源 Token 用量采集偏差（ZCode、Antigravity、Pi、Codex、Qoder、DSH、Claude）及 DeepSeek 密钥竞态"),
+            ]
+        ),
+        WhatsNewRelease(
             version: "4.5.0",
             entries: [
                 WhatsNewEntry(type: .added, text: "桌面便签管理页列表新增创建时间标签，按今天 / 昨天 / 今年 / 跨年自动分段显示，悬停可查看完整时间"),
