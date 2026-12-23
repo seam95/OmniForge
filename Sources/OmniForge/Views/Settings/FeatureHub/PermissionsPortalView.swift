@@ -7,6 +7,10 @@ struct PermissionsPortalView: View {
     let strings: Strings
     /// 保持唤醒指针微动偏好；用于 accessibility 的 configured/inactive 展示。
     var mouseJiggleEnabled: Bool = false
+    /// 可选说明文字，置于顶部操作 Section 的 footer（避免嵌套 Section）。
+    var introFooter: String? = nil
+
+    @State private var diagnosticsExpanded = false
 
     var body: some View {
         Section {
@@ -15,15 +19,35 @@ struct PermissionsPortalView: View {
                     permissions.refresh()
                 }
                 Spacer()
-                Text("\(strings.featureHubPermSignature)：\(PermissionsPortalState.signatureDiagnostic(permissions.signatureSummary))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
             }
+        } footer: {
+            if let introFooter, !introFooter.isEmpty {
+                Text(introFooter)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear {
+            permissions.refresh()
         }
 
         ForEach(AppPermission.allCases, id: \.rawValue) { perm in
             permissionSection(perm)
+        }
+
+        Section {
+            DisclosureGroup(strings.featureHubPermDiagnosticsDisclosure, isExpanded: $diagnosticsExpanded) {
+                HStack {
+                    Text(strings.featureHubPermSignature)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(PermissionsPortalState.signatureDiagnostic(permissions.signatureSummary))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                .padding(.top, 4)
+            }
         }
     }
 

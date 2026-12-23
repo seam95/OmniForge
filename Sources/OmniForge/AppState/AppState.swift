@@ -117,6 +117,7 @@ final class AppState: ObservableObject {
         }
 
         updateDockIconVisibility()
+        forwardObjectWillChange(from: l10n)
         forwardObjectWillChange(from: launchAtLogin)
 
         if bindToRuntime {
@@ -201,6 +202,9 @@ final class AppState: ObservableObject {
         // 高频监控快照、Token 更新与快捷短语不转发——控制中心各页面
         // 直接观察自身管理器，菜单栏指标走 StatusBarController 直连 Combine 管线，
         // 功能安装/卸载的解包身份变化由 rebindFromRuntime 的 objectWillChange 覆盖。
+        if let inputMethods {
+            forwardObjectWillChange(from: inputMethods, storeIn: &featureCancellables)
+        }
         if let lockState {
             forwardObjectWillChange(from: lockState, storeIn: &featureCancellables)
         }
@@ -219,8 +223,10 @@ final class AppState: ObservableObject {
 
         if isClipboardFeatureEnabled, FeatureRuntime.shared.isAvailable(.clipboardHistory) {
             startClipboardMonitoring()
+            clipboardHotkey?.resumeListening()
         } else {
             stopClipboardMonitoring()
+            clipboardHotkey?.stopListening()
         }
 
         setupMonitorSubscriptions()

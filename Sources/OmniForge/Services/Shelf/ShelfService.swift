@@ -327,16 +327,11 @@ final class ShelfService: ObservableObject {
     }
 
     private func unregisterHotkey() {
-        // Match ClipboardHotkeyManager: keep the KeyboardShortcuts registration
-        // (so Settings recorder still shows the binding) but ignore callbacks
-        // via isHotkeyListening until preferences re-enable the shelf shortcut.
+        // 停用或关闭热键时必须真正注销系统全局快捷键，释放键位给其他应用；
+        // UserDefaults 中仍保留用户配置，重新启用或打开设置页仍可读取。
         isHotkeyListening = false
         registeredHotkey = nil
-        // Keep the recorder showing the configured binding even when disabled.
-        KeyboardShortcuts.setShortcut(
-            Self.loadShelfHotkey(from: userDefaults).keyboardShortcut,
-            for: .shelfHotkey
-        )
+        KeyboardShortcuts.setShortcut(nil, for: .shelfHotkey)
     }
 
     private static func loadShelfHotkey(from userDefaults: UserDefaults) -> HotkeyDefinition {

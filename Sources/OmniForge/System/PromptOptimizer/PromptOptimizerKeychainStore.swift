@@ -13,12 +13,20 @@ enum PromptOptimizerKeychain {
 
 /// 提示词优化 API Key 存取边界 — 读/写/删分离；write 为「add or update」幂等。
 protocol PromptOptimizerAPIKeyStoring: AnyObject {
+    /// 只探测条目存在性，不读取密码（避免触发钥匙串授权弹窗）。
+    func hasAPIKey() -> Bool
     /// 读取 API Key；条目不存在 → nil。
     func readAPIKey() throws -> String?
     /// 写入 API Key（幂等：不存在则新增，存在则更新）。
     func writeAPIKey(_ apiKey: String) throws
     /// 删除 API Key（幂等：条目不存在视为成功）。
     func deleteAPIKey() throws
+}
+
+extension PromptOptimizerAPIKeyStoring {
+    func hasAPIKey() -> Bool {
+        ((try? readAPIKey()) ?? nil)?.isEmpty == false
+    }
 }
 
 /// Keychain 操作失败；`errSecItemNotFound` 已按语义消化为「未配置」，不会抛此错。
@@ -43,6 +51,11 @@ final class PromptOptimizerKeychainAPIKeyStore: PromptOptimizerAPIKeyStoring {
         self.service = service
         self.account = account
         self.operations = operations
+    }
+
+    func hasAPIKey() -> Bool {
+        // 不传 kSecReturnData，仅检查条目是否存在，避免触发钥匙串授权弹窗。
+        operations.copyMatching(baseQuery).status == errSecSuccess
     }
 
     func readAPIKey() throws -> String? {

@@ -18,6 +18,7 @@ final class KeepAwakeHotkeyManager: ObservableObject {
     private var token: HotkeyRegistrationToken?
     private var isTearingDown = false
     private var isListening = false
+    private var recordingCancellable: AnyCancellable?
 
     init(
         registrar: CarbonHotkeyRegistering,
@@ -32,6 +33,11 @@ final class KeepAwakeHotkeyManager: ObservableObject {
         self.isHotkeyPreferenceEnabled = isHotkeyPreferenceEnabled
         self.canToggle = canToggle
         self.hotkey = Self.loadHotkey(from: userDefaults)
+        recordingCancellable = HotkeyRecordingCoordinator.shared.$isRecording
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.syncRegistrationWithGates()
+            }
     }
 
     deinit {
@@ -55,6 +61,7 @@ final class KeepAwakeHotkeyManager: ObservableObject {
         isTearingDown = true
         isListening = false
         onToggle = nil
+        recordingCancellable = nil
         uninstallRegistration()
         if let registrar = registrar as? CarbonHotkeyRegistrar {
             registrar.teardown()
@@ -86,6 +93,7 @@ final class KeepAwakeHotkeyManager: ObservableObject {
         uninstallRegistration()
         guard !isTearingDown else { return }
         guard isListening else { return }
+        guard !HotkeyRecordingCoordinator.shared.isRecording else { return }
         guard isFeatureAvailable() else {
             registrationError = .featureUnavailable
             isRegistered = false

@@ -128,6 +128,29 @@ final class KeepAwakeHotkeyRecorderStateTests: XCTestCase {
         XCTAssertEqual(lastArg, .defaultKeepAwake)
     }
 
+    func test_singleKeyOrShiftOnlyIsRejectedAndStaysRecording() {
+        var applied: [HotkeyDefinition] = []
+        let state = KeepAwakeHotkeyRecorderState(initial: .defaultKeepAwake) { applied.append($0) }
+
+        state.beginRecording()
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_ANSI_A), modifiers: [])))
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_Space), modifiers: [])))
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_ANSI_K), modifiers: [.shift])))
+        XCTAssertEqual(state.phase, .recording)
+        XCTAssertEqual(state.hotkey, .defaultKeepAwake)
+        XCTAssertTrue(applied.isEmpty)
+    }
+
+    func test_functionKeyWithoutModifiersIsAccepted() {
+        var applied: [HotkeyDefinition] = []
+        let state = KeepAwakeHotkeyRecorderState(initial: .defaultKeepAwake) { applied.append($0) }
+
+        state.beginRecording()
+        XCTAssertTrue(state.consume(makeEvent(keyCode: UInt16(kVK_F8), modifiers: [])))
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(applied, [HotkeyDefinition(keyCode: Int(kVK_F8), modifiers: [])])
+    }
+
     // MARK: - 辅助
 
     private func makeEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> NSEvent {

@@ -12,6 +12,5 @@ struct ShelfSettingsView: View {
             )
         }
         .settingsPageStyle()
-        .id(runtime.revision)
     }
 }

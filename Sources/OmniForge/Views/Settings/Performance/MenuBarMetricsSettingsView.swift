@@ -1,10 +1,10 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 struct MenuBarMetricsSettingsView: View {
     @ObservedObject var preferences: MonitorPreferences
-    /// 直接观察 monitor，确保采样 tick 时预览随 snapshot 刷新
-    @ObservedObject var monitor: SystemMonitorManager
+    /// 普通引用而非整页 @ObservedObject：仅预览行订阅 monitor 采样 tick，避免每秒重建整个表单。
+    let monitor: SystemMonitorManager
     let strings: Strings
     var isMonitorEnabled: Bool = true
 
@@ -22,10 +22,17 @@ struct MenuBarMetricsSettingsView: View {
                         preferences.update { config in
                             if enabled {
                                 if config.enabledMenuBarMetrics.isEmpty {
-                                    // 默认打开 CPU；用户可再勾选其它指标
-                                    config.enabledMenuBarMetrics = [.cpu]
+                                    // 优先恢复关闭前保存的选择；无历史记录时默认打开 CPU。
+                                    if let saved = config.savedMenuBarMetrics, !saved.isEmpty {
+                                        config.enabledMenuBarMetrics = saved
+                                    } else {
+                                        config.enabledMenuBarMetrics = [.cpu]
+                                    }
                                 }
                             } else {
+                                if !config.enabledMenuBarMetrics.isEmpty {
+                                    config.savedMenuBarMetrics = config.enabledMenuBarMetrics
+                                }
                                 config.enabledMenuBarMetrics = []
                             }
                         }
@@ -36,10 +43,14 @@ struct MenuBarMetricsSettingsView: View {
             }
 
             Section(strings.menubarSettingsPreview) {
-                previewImage
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .padding(.vertical, 4)
-                    .accessibilityIdentifier(SettingsAccessibilityID.menuBarPreview.rawValue)
+                MenuBarMetricsPreviewRow(
+                    preferences: preferences,
+                    monitor: monitor,
+                    isMenuBarEnabled: isMenuBarEnabled
+                )
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .padding(.vertical, 4)
+                .accessibilityIdentifier(SettingsAccessibilityID.menuBarPreview.rawValue)
             }
             .disabled(!isMenuBarEnabled)
 
@@ -59,19 +70,37 @@ struct MenuBarMetricsSettingsView: View {
                                     } else {
                                         config.enabledMenuBarMetrics.remove(metric)
                                     }
+                                    if !config.enabledMenuBarMetrics.isEmpty {
+                                        config.savedMenuBarMetrics = config.enabledMenuBarMetrics
+                                    }
                                 }
                             }
                         ))
                         .accessibilityIdentifier(SettingsAccessibilityID.menuBarMetricEnabled(metric))
                         Spacer()
-                        Button(strings.settingsMoveUp) {
-                            move(metric, delta: -1)
+                        HStack(spacing: 4) {
+                            Button {
+                                move(metric, delta: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .help(strings.settingsMoveUp)
+                            .accessibilityLabel(strings.settingsMoveUp)
+                            .disabled(!isMenuBarEnabled || preferences.configuration.menuBarMetricOrder.first == metric)
+
+                            Button {
+                                move(metric, delta: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .help(strings.settingsMoveDown)
+                            .accessibilityLabel(strings.settingsMoveDown)
+                            .disabled(!isMenuBarEnabled || preferences.configuration.menuBarMetricOrder.last == metric)
                         }
-                        .disabled(!isMenuBarEnabled || preferences.configuration.menuBarMetricOrder.first == metric)
-                        Button(strings.settingsMoveDown) {
-                            move(metric, delta: 1)
-                        }
-                        .disabled(!isMenuBarEnabled || preferences.configuration.menuBarMetricOrder.last == metric)
                     }
                 }
             }
@@ -142,10 +171,23 @@ struct MenuBarMetricsSettingsView: View {
         .settingsPageStyle()
     }
 
-    // MARK: - 预览
+    private func move(_ metric: MenuBarMetric, delta: Int) {
+        preferences.update { config in
+            guard let index = config.menuBarMetricOrder.firstIndex(of: metric) else { return }
+            let target = index + delta
+            guard config.menuBarMetricOrder.indices.contains(target) else { return }
+            config.menuBarMetricOrder.swapAt(index, target)
+        }
+    }
+}
 
-    @ViewBuilder
-    private var previewImage: some View {
+/// 独立预览行：隔离每秒采样 tick 的重绘范围。
+private struct MenuBarMetricsPreviewRow: View {
+    @ObservedObject var preferences: MonitorPreferences
+    @ObservedObject var monitor: SystemMonitorManager
+    let isMenuBarEnabled: Bool
+
+    var body: some View {
         let metrics = isMenuBarEnabled
             ? preferences.configuration.menuBarMetricOrder.filter {
                 preferences.configuration.enabledMenuBarMetrics.contains($0)
@@ -165,15 +207,6 @@ struct MenuBarMetricsSettingsView: View {
             Image(nsImage: MenuBarMetricRenderer.rasterize(title, backingScale: 2))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityHidden(true)
-        }
-    }
-
-    private func move(_ metric: MenuBarMetric, delta: Int) {
-        preferences.update { config in
-            guard let index = config.menuBarMetricOrder.firstIndex(of: metric) else { return }
-            let target = index + delta
-            guard config.menuBarMetricOrder.indices.contains(target) else { return }
-            config.menuBarMetricOrder.swapAt(index, target)
         }
     }
 }

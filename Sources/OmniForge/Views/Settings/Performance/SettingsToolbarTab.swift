@@ -1,5 +1,30 @@
 import SwiftUI
 
+/// 设置侧栏三大类分组（独立于 `FeatureGroup`，不改变功能中心的原有分类语义）。
+enum SettingsSidebarGroup: String, CaseIterable, Identifiable {
+    case productivity
+    case system
+    case ai
+
+    var id: String { rawValue }
+
+    func title(in strings: Strings) -> String {
+        switch self {
+        case .productivity: return strings.settingsGroupProductivity
+        case .system: return strings.settingsGroupSystem
+        case .ai: return strings.settingsGroupAI
+        }
+    }
+
+    var orderedTabs: [SettingsToolbarTab] {
+        switch self {
+        case .productivity: return [.clipboard, .shelf, .screenshot, .inputMethod]
+        case .system: return [.performance, .mouse, .rightClick, .keepAwake]
+        case .ai: return [.tokenUsage, .promptOptimizer, .translation]
+        }
+    }
+}
+
 /// 设置侧边栏导航项（顶层信息架构）。
 enum SettingsToolbarTab: String, CaseIterable, Identifiable {
     case general
@@ -48,9 +73,9 @@ enum SettingsToolbarTab: String, CaseIterable, Identifiable {
     }
 
     static func visibleSections(isAvailable: (AppFeature) -> Bool) -> [SettingsSidebarSection] {
-        let visibleTabs = visibleCases(isAvailable: isAvailable)
-        return FeatureGroup.allCases.compactMap { group in
-            let tabs = visibleTabs.filter { $0.sidebarGroup == group }
+        let visibleSet = Set(visibleCases(isAvailable: isAvailable))
+        return SettingsSidebarGroup.allCases.compactMap { group in
+            let tabs = group.orderedTabs.filter { visibleSet.contains($0) }
             guard !tabs.isEmpty else { return nil }
             return SettingsSidebarSection(group: group, tabs: tabs)
         }
@@ -67,28 +92,16 @@ enum SettingsToolbarTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var sidebarGroup: FeatureGroup? {
+    var sidebarGroup: SettingsSidebarGroup? {
         switch self {
         case .general, .features:
             return nil
-        case .inputMethod:
-            return .input
-        case .clipboard:
-            return .clipboard
-        case .shelf:
+        case .clipboard, .shelf, .screenshot, .inputMethod:
             return .productivity
-        case .screenshot:
-            return .capture
-        case .mouse, .rightClick:
-            return .mouse
-        case .performance, .tokenUsage:
-            return .monitor
-        case .keepAwake:
-            return .energy
-        case .promptOptimizer:
+        case .performance, .mouse, .rightClick, .keepAwake:
+            return .system
+        case .tokenUsage, .promptOptimizer, .translation:
             return .ai
-        case .translation:
-            return .productivity
         }
     }
 
@@ -149,18 +162,17 @@ enum SettingsToolbarTab: String, CaseIterable, Identifiable {
 }
 
 struct SettingsSidebarSection: Identifiable, Equatable {
-    let group: FeatureGroup
+    let group: SettingsSidebarGroup
     let tabs: [SettingsToolbarTab]
 
-    var id: FeatureGroup { group }
+    var id: SettingsSidebarGroup { group }
 
     func title(in strings: Strings) -> String {
-        group.hubTitle(in: strings)
+        group.title(in: strings)
     }
 }
 
 /// Token 用量设置页内部分段（通用 / 提供商 / 告警）。
-/// 4 家需凭证的提供商（DeepSeek / Trae CN / OpenCode / 方舟）配置入口并入「提供商」页展开卡。
 enum TokenUsageSettingsSection: String, CaseIterable, Identifiable {
     case general
     case providers

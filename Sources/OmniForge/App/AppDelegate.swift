@@ -51,6 +51,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MainMenuSettingsTarget
             self.compositionRoot = root
 
             MainMenuInstaller.install(target: self, strings: root.appState.l10n.s)
+            root.appState.l10n.$language
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak root] _ in
+                    guard let self, let root else { return }
+                    MainMenuInstaller.install(target: self, strings: root.appState.l10n.s)
+                }
+                .store(in: &self.cancellables)
             self.setupSettingsManager()
             self.setupPermissionSubscriptions()
             // 自动更新：应用就绪后再确认启动 updater（LSUIElement 菜单栏应用，周期检查延迟于启动）。

@@ -3,7 +3,8 @@ import SwiftUI
 /// 提示词优化设置页（第 14 个 tab）：模型配置（baseURL / 模型名 / API Key→Keychain）、
 /// 行为（自动替换选中文本）、快捷键录键。API Key 凭证行复用 TokenCredentialRow。
 struct PromptOptimizerSettingsView: View {
-    let state: AppState
+    @ObservedObject var state: AppState
+    @AppStorage(UserDefaultsKeys.promptOptimizerAutoReplace) private var autoReplace = false
 
     @State private var apiKeyInput = ""
     @State private var hasStoredKey = false
@@ -40,6 +41,10 @@ struct PromptOptimizerSettingsView: View {
             reloadKeychainState()
             baseURLText = UserDefaults.standard.string(forKey: UserDefaultsKeys.promptOptimizerBaseURL) ?? ""
             modelText = UserDefaults.standard.string(forKey: UserDefaultsKeys.promptOptimizerModel) ?? ""
+        }
+        .onDisappear {
+            commitBaseURL()
+            commitModel()
         }
     }
 
@@ -170,14 +175,7 @@ struct PromptOptimizerSettingsView: View {
 
     private var behaviorSection: some View {
         Section(strings.promptOptimizerBehaviorSection) {
-            Toggle(isOn: Binding(
-                get: {
-                    UserDefaults.standard.object(forKey: UserDefaultsKeys.promptOptimizerAutoReplace) != nil
-                        ? UserDefaults.standard.bool(forKey: UserDefaultsKeys.promptOptimizerAutoReplace)
-                        : false
-                },
-                set: { UserDefaults.standard.set($0, forKey: UserDefaultsKeys.promptOptimizerAutoReplace) }
-            )) {
+            Toggle(isOn: $autoReplace) {
                 InfoHintLabel(strings.promptOptimizerAutoReplace, hint: strings.promptOptimizerAutoReplaceHint)
             }
         }
@@ -188,17 +186,7 @@ struct PromptOptimizerSettingsView: View {
     private var hotkeySection: some View {
         Section(strings.promptOptimizerHotkeySection) {
             if let manager = FeatureRuntime.shared.manager(for: .promptOptimizer, as: PromptOptimizerManager.self) {
-                HStack {
-                    Text(strings.promptOptimizerHotkey)
-                    Spacer()
-                    HotkeyRecorderView(
-                        displayText: manager.hotkey.displayString,
-                        onShortcutChanged: { shortcut in
-                            manager.handleRecorderChange(shortcut)
-                        },
-                        l10n: state.l10n
-                    )
-                }
+                PromptOptimizerHotkeyRow(manager: manager, l10n: state.l10n)
             }
         }
     }
@@ -206,8 +194,8 @@ struct PromptOptimizerSettingsView: View {
     // MARK: - 私有
 
     private func reloadKeychainState() {
-        let stored = (try? keychain.readAPIKey()) ?? ""
-        hasStoredKey = !stored.isEmpty
+        // 仅探测存在性，不读取明文，避免触发钥匙串授权弹窗。
+        hasStoredKey = keychain.hasAPIKey()
     }
 
     private func save() {
@@ -215,9 +203,8 @@ struct PromptOptimizerSettingsView: View {
         guard !cleaned.isEmpty else { return }
         do {
             try keychain.writeAPIKey(cleaned)
-            // 保存成功后回显已保存的 key（SecureField 以掩码圆点显示）并主动失焦：
-            // 内容不空白证明已落盘，退出聚焦态避免"仍在输入"的观感。
-            apiKeyInput = cleaned
+            // 统一不回显策略：保存成功后清空输入并失焦，靠已保存占位与状态文案提示。
+            apiKeyInput = ""
             apiKeyFieldFocused = false
             saveFailed = false
             hasStoredKey = true
@@ -243,5 +230,31 @@ struct PromptOptimizerSettingsView: View {
         let trimmed = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
         modelText = trimmed
         UserDefaults.standard.set(trimmed, forKey: UserDefaultsKeys.promptOptimizerModel)
+    }
+}
+
+private struct PromptOptimizerHotkeyRow: View {
+    @ObservedObject var manager: PromptOptimizerManager
+    @ObservedObject var l10n: L10n
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(l10n.s.promptOptimizerHotkey)
+                Spacer()
+                HotkeyRecorderView(
+                    displayText: manager.hotkey.displayString,
+                    onShortcutChanged: { shortcut in
+                        manager.handleRecorderChange(shortcut)
+                    },
+                    l10n: l10n
+                )
+            }
+            if let error = manager.lastHotkeyError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
     }
 }

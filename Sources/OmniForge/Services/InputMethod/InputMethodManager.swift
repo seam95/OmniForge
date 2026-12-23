@@ -1,7 +1,8 @@
 import Carbon
+import Combine
 import Foundation
 
-final class InputMethodManager {
+final class InputMethodManager: ObservableObject {
     private let tis: TISClient
     private let scheduler: Scheduler
     private let notifications: NotificationCenterClient
@@ -16,7 +17,7 @@ final class InputMethodManager {
 
     /// 最近一次纠正重试耗尽后的错误描述；
     /// 纠正成功或当前已恢复与锁定一致时清除，供 UI 暴露锁定失效。
-    private(set) var lastCorrectionError: String?
+    @Published private(set) var lastCorrectionError: String?
 
     init(
         tis: TISClient,
@@ -55,13 +56,18 @@ final class InputMethodManager {
         inputSourceObserver = notifications.addObserver(forName: .tisSelectedKeyboardInputSourceChanged) {
             onChange()
         }
+        objectWillChange.send()
     }
 
     func stopObservingInputSourceChanges() {
+        let hadObserver = inputSourceObserver != nil
         if let inputSourceObserver {
             notifications.removeObserver(inputSourceObserver)
         }
         inputSourceObserver = nil
+        if hadObserver {
+            objectWillChange.send()
+        }
     }
 
     func correctIfNeeded(isLocked: Bool, lockedID: String?) {

@@ -1600,4 +1600,22 @@ struct Strings: Equatable {
     let translationIdentifierSplitFormat: String
     let translationLanguageAutoDetectedFormat: String
     let translationTargetAutoResolvedFormat: String
+
+    // MARK: - 设置页三阶段优化新增文案
+    let settingsGroupProductivity: String
+    let settingsGroupSystem: String
+    let settingsGroupAI: String
+    let settingsSearchPlaceholder: String
+    let settingsSearchEmpty: String
+    let settingsSearchMatchedPrefix: String
+    let featureHubUninstallAllConfirmTitle: String
+    let featureHubUninstallAllConfirmMessage: String
+    let featureHubUninstallAllConfirmAction: String
+    let featureHubGoToInstall: String
+    let featureHubPermDiagnosticsDisclosure: String
+    let rightClickAddDirectoryPrompt: String
+    let rightClickExtensionRefresh: String
+    let translationSettingsAIOptionalDisclosure: String
+    let settingsFeatureUnavailableFallback: String
+    let tokenSettingsSetupGuide: String
 }

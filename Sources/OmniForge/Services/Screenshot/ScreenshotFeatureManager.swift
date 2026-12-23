@@ -123,7 +123,7 @@ final class ScreenshotFeatureManager: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var lastMenuError: String?
 
-    private var hotkeys: [ScreenshotHotkeyEntry: HotkeyDefinition] = [:]
+    @Published private(set) var hotkeys: [ScreenshotHotkeyEntry: HotkeyDefinition] = [:]
     private var registeredEntries = Set<ScreenshotHotkeyEntry>()
     private var registeredClotheslineEntries = Set<ClotheslineHotkeyEntry>()
     private var isSessionRunning = false
@@ -495,11 +495,13 @@ final class ScreenshotFeatureManager: ObservableObject {
             userDefaults.removeObject(forKey: entry.keyCodeDefaultsKey)
             userDefaults.removeObject(forKey: entry.modifiersDefaultsKey)
             applyClotheslineHotkey(entry)
+            objectWillChange.send()
             return
         }
         userDefaults.set(definition.keyCode, forKey: entry.keyCodeDefaultsKey)
         userDefaults.set(definition.modifiers.rawValue, forKey: entry.modifiersDefaultsKey)
         applyClotheslineHotkey(entry)
+        objectWillChange.send()
     }
 
     private func applyClotheslineHotkey(_ entry: ClotheslineHotkeyEntry) {

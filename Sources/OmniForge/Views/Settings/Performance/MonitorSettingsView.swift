@@ -15,6 +15,7 @@ struct MonitorSettingsView: View {
                 get: { preferences.configuration.isEnabled },
                 set: { enabled in preferences.update { $0.isEnabled = enabled } }
             ))
+            .accessibilityIdentifier(SettingsAccessibilityID.performanceMonitorEnabled.rawValue)
         }
 
         Section(strings.monitorSettingsTitle) {

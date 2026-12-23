@@ -111,11 +111,11 @@ final class TranslationFeatureIntegrationTests: XCTestCase {
     func test_settingsTabExposesTranslationInProductivityGroup() {
         let tabs = SettingsToolbarTab.visibleCases(isAvailable: { $0 == .translation })
         XCTAssertTrue(tabs.contains(.translation))
-        XCTAssertEqual(SettingsToolbarTab.translation.sidebarGroup, .productivity)
+        XCTAssertEqual(SettingsToolbarTab.translation.sidebarGroup, .ai)
         XCTAssertFalse(SettingsToolbarTab.translation.title(in: .en).isEmpty)
         XCTAssertFalse(SettingsToolbarTab.translation.title(in: .zhHans).isEmpty)
 
         let sections = SettingsToolbarTab.visibleSections(isAvailable: { $0 == .translation })
-        XCTAssertEqual(sections, [SettingsSidebarSection(group: .productivity, tabs: [.translation])])
+        XCTAssertEqual(sections, [SettingsSidebarSection(group: .ai, tabs: [.translation])])
     }
 }

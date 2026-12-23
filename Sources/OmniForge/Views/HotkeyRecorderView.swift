@@ -57,6 +57,11 @@ final class HotkeyRecorderState: ObservableObject {
             return false
         }
 
+        let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+        guard HotkeyDefinition.isValidGlobalShortcut(keyCode: keyCode, modifiers: modifiers) else {
+            return false
+        }
+
         guard let shortcut = KeyboardShortcuts.Shortcut(event: event) else {
             return false
         }
@@ -119,9 +124,24 @@ struct HotkeyRecorderView: View {
             }
         }
         .accessibilityLabel(l10n.s.settingsClipboardHotkeyRecording)
-        .background(HotkeyLocalKeyMonitor(isActive: state.phase == .recording) { event in
-            _ = state.consume(event)
-        })
+        .background(
+            HotkeyLocalKeyMonitor(
+                isActive: state.phase == .recording,
+                onKey: { event in
+                    let consumed = state.consume(event)
+                    if consumed {
+                        // 业务方因冲突拒绝保存时外部 displayText 不会变化；
+                        // 下一拍强制回对齐外部真实值，消除“按钮挂着假键位”的 Bug。
+                        DispatchQueue.main.async {
+                            state.syncDisplayText(displayText)
+                        }
+                    }
+                },
+                onCancel: {
+                    state.cancel()
+                }
+            )
+        )
         .onChange(of: displayText) { _, nextValue in
             state.syncDisplayText(nextValue)
         }
@@ -185,15 +205,18 @@ struct HotkeyRecorderView: View {
 private struct HotkeyLocalKeyMonitor: NSViewRepresentable {
     let isActive: Bool
     let onKey: (NSEvent) -> Void
+    let onCancel: () -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         context.coordinator.parent = self
+        context.coordinator.hostView = view
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.hostView = nsView
         context.coordinator.setActive(isActive)
     }
 
@@ -201,30 +224,91 @@ private struct HotkeyLocalKeyMonitor: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
+    @MainActor
     final class Coordinator {
         var parent: HotkeyLocalKeyMonitor
-        private var monitor: Any?
+        weak var hostView: NSView?
+        private var keyMonitor: Any?
+        private var clickMonitor: Any?
+        private var resignObserver: NSObjectProtocol?
+        private var registeredRecording = false
 
         init(parent: HotkeyLocalKeyMonitor) {
             self.parent = parent
         }
 
         deinit {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+            }
+            if let clickMonitor {
+                NSEvent.removeMonitor(clickMonitor)
+            }
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+            }
+            if registeredRecording {
+                Task { @MainActor in
+                    HotkeyRecordingCoordinator.shared.endRecording()
+                }
             }
         }
 
         func setActive(_ active: Bool) {
             if active {
-                guard monitor == nil else { return }
-                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    self?.parent.onKey(event)
-                    return nil
+                if !registeredRecording {
+                    registeredRecording = true
+                    HotkeyRecordingCoordinator.shared.beginRecording()
                 }
-            } else if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
+                if keyMonitor == nil {
+                    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        self?.parent.onKey(event)
+                        return nil
+                    }
+                }
+                if clickMonitor == nil {
+                    clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                        guard let self else { return event }
+                        if let view = self.hostView,
+                           let window = view.window,
+                           event.window === window {
+                            let point = view.convert(event.locationInWindow, from: nil)
+                            if view.bounds.contains(point) {
+                                return event
+                            }
+                        }
+                        self.parent.onCancel()
+                        return event
+                    }
+                }
+                if resignObserver == nil {
+                    resignObserver = NotificationCenter.default.addObserver(
+                        forName: NSWindow.didResignKeyNotification,
+                        object: hostView?.window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.parent.onCancel()
+                        }
+                    }
+                }
+            } else {
+                if let keyMonitor {
+                    NSEvent.removeMonitor(keyMonitor)
+                    self.keyMonitor = nil
+                }
+                if let clickMonitor {
+                    NSEvent.removeMonitor(clickMonitor)
+                    self.clickMonitor = nil
+                }
+                if let resignObserver {
+                    NotificationCenter.default.removeObserver(resignObserver)
+                    self.resignObserver = nil
+                }
+                if registeredRecording {
+                    registeredRecording = false
+                    HotkeyRecordingCoordinator.shared.endRecording()
+                }
             }
         }
     }

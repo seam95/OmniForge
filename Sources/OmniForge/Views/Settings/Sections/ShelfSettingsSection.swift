@@ -38,8 +38,15 @@ private struct ShelfRegisteredSettingsSection: View {
     @AppStorage(UserDefaultsKeys.shelfRemoveAfterDrop) private var removeAfterDrop = true
 
     @State private var showingAppPicker = false
+    @State private var resolvedExclusions: [ResolvedExclusionApp] = []
 
     private var strings: Strings { state.l10n.s }
+
+    private struct ResolvedExclusionApp: Identifiable {
+        let id: String
+        let name: String
+        let icon: NSImage
+    }
 
     var body: some View {
         Section {
@@ -84,20 +91,20 @@ private struct ShelfRegisteredSettingsSection: View {
         }
 
         Section {
-            if sortedExclusions.isEmpty {
+            if shelf.automaticExclusions.isEmpty {
                 Text(strings.shelfExclusionsEmpty)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(sortedExclusions, id: \.self) { bundleID in
+                ForEach(resolvedExclusions) { app in
                     HStack(spacing: 9) {
-                        Image(nsImage: InstalledApps.icon(for: bundleID))
+                        Image(nsImage: app.icon)
                             .resizable()
                             .frame(width: 20, height: 20)
-                        Text(InstalledApps.name(for: bundleID))
+                        Text(app.name)
                         Spacer()
                         Button {
-                            shelf.removeAutomaticExclusion(bundleID)
+                            shelf.removeAutomaticExclusion(app.id)
                         } label: {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -118,14 +125,26 @@ private struct ShelfRegisteredSettingsSection: View {
                 InfoHintButton(text: strings.shelfExclusionsCaption)
             }
         }
-        .sheet(isPresented: $showingAppPicker) { appPickerSheet }
-    }
-
-    private var sortedExclusions: [String] {
-        shelf.automaticExclusions.sorted {
-            InstalledApps.name(for: $0)
-                .localizedCaseInsensitiveCompare(InstalledApps.name(for: $1)) == .orderedAscending
+        .task(id: shelf.automaticExclusions) {
+            let bundleIDs = shelf.automaticExclusions
+            let sortedPairs = await Task.detached(priority: .utility) {
+                bundleIDs.map { id in
+                    (id: id, name: InstalledApps.name(for: id))
+                }
+                .sorted {
+                    $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            resolvedExclusions = sortedPairs.map { pair in
+                ResolvedExclusionApp(
+                    id: pair.id,
+                    name: pair.name,
+                    icon: InstalledApps.icon(for: pair.id)
+                )
+            }
         }
+        .sheet(isPresented: $showingAppPicker) { appPickerSheet }
     }
 
     private var appPickerSheet: some View {

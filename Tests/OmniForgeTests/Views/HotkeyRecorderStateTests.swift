@@ -88,6 +88,30 @@ final class HotkeyRecorderStateTests: XCTestCase {
         XCTAssertEqual(state.displayText, "⌃⌥⌘D")
     }
 
+    func test_singleKeyOrShiftOnlyIsRejectedAndStaysRecording() {
+        var applied: [KeyboardShortcuts.Shortcut?] = []
+        let state = HotkeyRecorderState(initialDisplayText: "⌥⌘J") { applied.append($0) }
+
+        state.beginRecording()
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_ANSI_A), modifiers: [])))
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_Space), modifiers: [])))
+        XCTAssertFalse(state.consume(makeEvent(keyCode: UInt16(kVK_ANSI_A), modifiers: [.shift])))
+        XCTAssertEqual(state.phase, .recording)
+        XCTAssertEqual(state.displayText, "⌥⌘J")
+        XCTAssertTrue(applied.isEmpty)
+    }
+
+    func test_functionKeyWithoutModifiersIsAccepted() {
+        var applied: [KeyboardShortcuts.Shortcut?] = []
+        let state = HotkeyRecorderState(initialDisplayText: "⌥⌘J") { applied.append($0) }
+
+        state.beginRecording()
+        XCTAssertTrue(state.consume(makeEvent(keyCode: UInt16(kVK_F5), modifiers: [])))
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(applied.count, 1)
+        XCTAssertEqual(applied[0]?.carbonKeyCode, Int(kVK_F5))
+    }
+
     private func makeEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> NSEvent {
         NSEvent.keyEvent(
             with: .keyDown,

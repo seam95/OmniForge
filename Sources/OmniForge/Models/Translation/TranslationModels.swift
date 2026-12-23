@@ -179,10 +179,18 @@ protocol TranslationHistoryStoring: AnyObject {
 
 /// 本功能独立 API Key 存取边界。
 protocol TranslationAPIKeyStoring: AnyObject {
+    /// 只探测存在性，不读取明文密码。
+    func hasAPIKey() -> Bool
     /// 条目不存在返回 nil；Keychain 不可读时抛错。
     func readAPIKey() throws -> String?
     func writeAPIKey(_ value: String) throws
     func deleteAPIKey() throws
+}
+
+extension TranslationAPIKeyStoring {
+    func hasAPIKey() -> Bool {
+        ((try? readAPIKey()) ?? nil)?.isEmpty == false
+    }
 }
 
 // MARK: - 窗口协议

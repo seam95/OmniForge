@@ -25,6 +25,8 @@ struct MonitorConfiguration: Equatable, Codable {
     var panelSectionOrder: [MonitorSection] = Array(MonitorSection.allCases)
     var visiblePanelMetrics = Set(MonitorMetric.allCases)
     var enabledMenuBarMetrics = Set<MenuBarMetric>()
+    /// 关闭菜单栏指标总开关时保留的用户选择，重新开启时优先恢复。
+    var savedMenuBarMetrics: Set<MenuBarMetric>? = nil
     var menuBarMetricOrder = MenuBarMetric.defaultOrder
     var menuBarPreset = MenuBarPreset.dense
     var menuBarSpacing = MenuBarMetricSpacing.compact
@@ -46,6 +48,7 @@ struct MonitorConfiguration: Equatable, Codable {
         case panelSectionOrder
         case visiblePanelMetrics
         case enabledMenuBarMetrics
+        case savedMenuBarMetrics
         case menuBarMetricOrder
         case menuBarPreset
         case menuBarSpacing
@@ -86,6 +89,12 @@ struct MonitorConfiguration: Equatable, Codable {
         // （磁盘/电源/日期）会让 Set/数组整体解码失败，导致全部监控偏好回退默认
         let enabledRaw = try container.decodeIfPresent([String].self, forKey: .enabledMenuBarMetrics) ?? []
         enabledMenuBarMetrics = Set(enabledRaw.compactMap { MenuBarMetric(rawValue: $0) })
+        if let savedRaw = try container.decodeIfPresent([String].self, forKey: .savedMenuBarMetrics) {
+            let saved = Set(savedRaw.compactMap { MenuBarMetric(rawValue: $0) })
+            savedMenuBarMetrics = saved.isEmpty ? nil : saved
+        } else {
+            savedMenuBarMetrics = nil
+        }
         let orderRaw = try container.decodeIfPresent([String].self, forKey: .menuBarMetricOrder) ?? []
         let order = orderRaw.compactMap { MenuBarMetric(rawValue: $0) }
         menuBarMetricOrder = order.isEmpty ? MenuBarMetric.defaultOrder : order
@@ -107,6 +116,7 @@ struct MonitorConfiguration: Equatable, Codable {
         try container.encode(panelSectionOrder, forKey: .panelSectionOrder)
         try container.encode(visiblePanelMetrics, forKey: .visiblePanelMetrics)
         try container.encode(enabledMenuBarMetrics, forKey: .enabledMenuBarMetrics)
+        try container.encodeIfPresent(savedMenuBarMetrics, forKey: .savedMenuBarMetrics)
         try container.encode(menuBarMetricOrder, forKey: .menuBarMetricOrder)
         try container.encode(menuBarPreset, forKey: .menuBarPreset)
         try container.encode(menuBarSpacing, forKey: .menuBarSpacing)

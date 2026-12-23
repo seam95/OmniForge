@@ -274,16 +274,18 @@ final class FeatureRuntime: ObservableObject {
         .inputLock: {},
         .clipboardHistory: {
             let manager = shared.manager(for: .clipboardHistory, as: ClipboardHistoryManager.self)
-            guard let manager else { return }
+            let hotkey = shared.manager(for: .clipboardHistory, as: ClipboardHotkeyManager.self)
             let isAvailable = shared.isAvailable(.clipboardHistory)
             let defaults = shared.defaults
             let isEnabled = defaults.object(forKey: UserDefaultsKeys.clipboardFeatureEnabled) != nil
                 ? defaults.bool(forKey: UserDefaultsKeys.clipboardFeatureEnabled)
                 : true
             if isAvailable && isEnabled {
-                manager.startMonitoring()
+                manager?.startMonitoring()
+                hotkey?.resumeListening()
             } else {
-                manager.stopMonitoring()
+                manager?.stopMonitoring()
+                hotkey?.stopListening()
             }
         },
         .quickPhrase: {},

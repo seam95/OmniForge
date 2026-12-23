@@ -2,40 +2,15 @@ import AppKit
 import KeyboardShortcuts
 import SwiftUI
 
-/// 截图设置分段（task-1 最小可编译版本，task-6 重新分区）。
+/// 截图设置分段（通过子视图直接观察 `ScreenshotFeatureManager`，确保热键与错误即时刷新）。
 struct ScreenshotSettingsSection: View {
     @ObservedObject var state: AppState
     let manager: ScreenshotFeatureManager?
 
     @ObservedObject private var permissions = Permissions.shared
     @AppStorage(UserDefaultsKeys.screenshotEnabled) private var enabled = false
-    @AppStorage(UserDefaultsKeys.screenshotSaveDirectoryPath) private var saveDirectoryPath =
-        ScreenshotOutputConfiguration.defaultDirectoryPath
-    @AppStorage(UserDefaultsKeys.screenshotFileNamePrefix) private var fileNamePrefix =
-        ScreenshotOutputConfiguration.defaultPrefix
-    @AppStorage(UserDefaultsKeys.recordingSaveDirectoryPath) private var recordingSaveDirectoryPath =
-        RecordingOutputConfiguration.defaultDirectoryPath
-    @AppStorage(UserDefaultsKeys.recordingSavePreference) private var recordingSavePreferenceRaw =
-        RecordingOutputConfiguration.defaultSavePreference.rawValue
-    @AppStorage(UserDefaultsKeys.screenshotScrollMaxHeight) private var scrollMaxHeight = 30_000
-    @AppStorage(UserDefaultsKeys.screenshotScrollFrozenDetection) private var scrollFrozenDetection = true
-    @AppStorage(UserDefaultsKeys.screenshotClotheslineEnabled) private var clotheslineEnabled = true
-    @AppStorage(UserDefaultsKeys.screenshotClotheslineInboxEnabled) private var clotheslineInboxEnabled = false
-    @AppStorage(UserDefaultsKeys.screenshotClotheslineSoundOn) private var clotheslineSoundOn = false
-    @AppStorage(UserDefaultsKeys.screenshotClotheslineCapacity) private var clotheslineCapacity = 12
-    @AppStorage(UserDefaultsKeys.screenshotClotheslineEditorConfirmHang) private var clotheslineEditorConfirmHang = true
 
     private var strings: Strings { state.l10n.s }
-
-    private var recordingSavePreference: Binding<RecordingSavePreference> {
-        Binding(
-            get: {
-                RecordingSavePreference(rawValue: recordingSavePreferenceRaw)
-                    ?? RecordingOutputConfiguration.defaultSavePreference
-            },
-            set: { recordingSavePreferenceRaw = $0.rawValue }
-        )
-    }
 
     var body: some View {
         Section(strings.featureHubNameScreenshot) {
@@ -50,23 +25,11 @@ struct ScreenshotSettingsSection: View {
         permissionSection
 
         if let manager {
-            hotkeysSection(manager)
-                .disabled(!enabled)
-            outputSection
-                .disabled(!enabled)
-            recordingSection
-                .disabled(!enabled)
-            scrollCaptureSection
-                .disabled(!enabled)
-            clotheslineSection
-                .disabled(!enabled)
-            if let lastError = manager.lastError, !lastError.isEmpty {
-                Section {
-                    Text(lastError)
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                }
-            }
+            ScreenshotConfiguredSettingsSection(
+                state: state,
+                manager: manager,
+                enabled: enabled
+            )
         }
     }
 
@@ -97,8 +60,66 @@ struct ScreenshotSettingsSection: View {
             }
         }
     }
+}
 
-    private func hotkeysSection(_ manager: ScreenshotFeatureManager) -> some View {
+private struct ScreenshotConfiguredSettingsSection: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var manager: ScreenshotFeatureManager
+    let enabled: Bool
+
+    @AppStorage(UserDefaultsKeys.screenshotSaveDirectoryPath) private var saveDirectoryPath =
+        ScreenshotOutputConfiguration.defaultDirectoryPath
+    @AppStorage(UserDefaultsKeys.screenshotFileNamePrefix) private var fileNamePrefix =
+        ScreenshotOutputConfiguration.defaultPrefix
+    @AppStorage(UserDefaultsKeys.recordingSaveDirectoryPath) private var recordingSaveDirectoryPath =
+        RecordingOutputConfiguration.defaultDirectoryPath
+    @AppStorage(UserDefaultsKeys.recordingSavePreference) private var recordingSavePreferenceRaw =
+        RecordingOutputConfiguration.defaultSavePreference.rawValue
+    @AppStorage(UserDefaultsKeys.screenshotScrollMaxHeight) private var scrollMaxHeight = 30_000
+    @AppStorage(UserDefaultsKeys.screenshotScrollFrozenDetection) private var scrollFrozenDetection = true
+    @AppStorage(UserDefaultsKeys.screenshotClotheslineEnabled) private var clotheslineEnabled = true
+    @AppStorage(UserDefaultsKeys.screenshotClotheslineInboxEnabled) private var clotheslineInboxEnabled = false
+    @AppStorage(UserDefaultsKeys.screenshotClotheslineSoundOn) private var clotheslineSoundOn = false
+    @AppStorage(UserDefaultsKeys.screenshotClotheslineCapacity) private var clotheslineCapacity = 12
+    @AppStorage(UserDefaultsKeys.screenshotClotheslineEditorConfirmHang) private var clotheslineEditorConfirmHang = true
+
+    @State private var fileNamePrefixDraft = ""
+    @State private var prefixInitialized = false
+    @FocusState private var prefixFieldFocused: Bool
+
+    private var strings: Strings { state.l10n.s }
+
+    private var recordingSavePreference: Binding<RecordingSavePreference> {
+        Binding(
+            get: {
+                RecordingSavePreference(rawValue: recordingSavePreferenceRaw)
+                    ?? RecordingOutputConfiguration.defaultSavePreference
+            },
+            set: { recordingSavePreferenceRaw = $0.rawValue }
+        )
+    }
+
+    var body: some View {
+        hotkeysSection
+            .disabled(!enabled)
+        outputSection
+            .disabled(!enabled)
+        recordingSection
+            .disabled(!enabled)
+        scrollCaptureSection
+            .disabled(!enabled)
+        clotheslineSection
+            .disabled(!enabled)
+        if let lastError = manager.lastError, !lastError.isEmpty {
+            Section {
+                Text(lastError)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var hotkeysSection: some View {
         Section(strings.screenshotHotkeysSection) {
             ForEach(ScreenshotHotkeyEntry.allCases, id: \.rawValue) { entry in
                 HStack {
@@ -125,17 +146,35 @@ struct ScreenshotSettingsSection: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Button(strings.screenshotChooseDirectory) {
-                    chooseDirectory(bindingPath: $saveDirectoryPath, prompt: strings.screenshotChooseDirectory)
+                    SettingsDirectoryPicker.chooseDirectory(
+                        initialPath: saveDirectoryPath,
+                        prompt: strings.screenshotChooseDirectory
+                    ) { url in
+                        saveDirectoryPath = url.path
+                    }
                 }
             }
             // 用 LabeledContent + 无标题 TextField，避免 Form 把 title 再渲染成一行「文件名前缀」。
             LabeledContent {
-                TextField("", text: $fileNamePrefix)
+                TextField("", text: $fileNamePrefixDraft)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
                     .frame(maxWidth: 220)
-                    .onSubmit {
-                        fileNamePrefix = validatedPrefixOnSubmit(fileNamePrefix)
+                    .focused($prefixFieldFocused)
+                    .onSubmit { commitFileNamePrefix() }
+                    .onChange(of: prefixFieldFocused) { _, focused in
+                        if !focused { commitFileNamePrefix() }
+                    }
+                    .onAppear {
+                        if !prefixInitialized {
+                            fileNamePrefixDraft = fileNamePrefix
+                            prefixInitialized = true
+                        }
+                    }
+                    .onDisappear {
+                        if prefixInitialized {
+                            commitFileNamePrefix()
+                        }
                     }
             } label: {
                 InfoHintLabel(
@@ -145,9 +184,9 @@ struct ScreenshotSettingsSection: View {
             }
         }
         // 保存目录变化 → 重挂监听 + 重写 Inbox 接管；挂在整段一次，
-        // 统一覆盖 NSOpenPanel 等全部写入来源，勿在子控件重复挂。
+        // 统一覆盖 sheet 选择等全部写入来源，勿在子控件重复挂。
         .onChange(of: saveDirectoryPath) { _, _ in
-            manager?.clothesline?.syncWithPreferences()
+            manager.clothesline?.syncWithPreferences()
         }
     }
 
@@ -183,7 +222,7 @@ struct ScreenshotSettingsSection: View {
                 InfoHintLabel(strings.clotheslineEnabled, hint: strings.clotheslineEnabledCaption)
             }
             .onChange(of: clotheslineEnabled) { _, _ in
-                manager?.clothesline?.syncWithPreferences()
+                manager.clothesline?.syncWithPreferences()
             }
             Toggle(isOn: $clotheslineSoundOn) {
                 InfoHintLabel(strings.clotheslineSound, hint: strings.clotheslineSoundCaption)
@@ -192,7 +231,7 @@ struct ScreenshotSettingsSection: View {
                 Text("\(strings.clotheslineCapacity): \(clotheslineCapacity)")
             }
             .onChange(of: clotheslineCapacity) { _, _ in
-                manager?.clothesline?.applyCapacity()
+                manager.clothesline?.applyCapacity()
             }
             Toggle(isOn: $clotheslineEditorConfirmHang) {
                 InfoHintLabel(strings.clotheslineEditorConfirmHang,
@@ -202,7 +241,7 @@ struct ScreenshotSettingsSection: View {
                 InfoHintLabel(strings.clotheslineInbox, hint: strings.clotheslineInboxCaption)
             }
             .onChange(of: clotheslineInboxEnabled) { _, on in
-                manager?.clothesline?.setInboxEnabled(on)
+                manager.clothesline?.setInboxEnabled(on)
             }
             .disabled(!isClotheslineInboxAvailable)
             if !isClotheslineInboxAvailable {
@@ -217,9 +256,9 @@ struct ScreenshotSettingsSection: View {
                 Text(strings.clotheslineToggleHotkey)
                 Spacer()
                 HotkeyRecorderView(
-                    displayText: manager?.clotheslineHotkey(for: .toggle)?.displayString ?? "–",
+                    displayText: manager.clotheslineHotkey(for: .toggle)?.displayString ?? "–",
                     onShortcutChanged: { shortcut in
-                        manager?.handleClotheslineRecorderChange(.toggle, shortcut: shortcut)
+                        manager.handleClotheslineRecorderChange(.toggle, shortcut: shortcut)
                     },
                     l10n: state.l10n
                 )
@@ -228,9 +267,9 @@ struct ScreenshotSettingsSection: View {
                 Text(strings.clotheslineHangHotkey)
                 Spacer()
                 HotkeyRecorderView(
-                    displayText: manager?.clotheslineHotkey(for: .hang)?.displayString ?? "–",
+                    displayText: manager.clotheslineHotkey(for: .hang)?.displayString ?? "–",
                     onShortcutChanged: { shortcut in
-                        manager?.handleClotheslineRecorderChange(.hang, shortcut: shortcut)
+                        manager.handleClotheslineRecorderChange(.hang, shortcut: shortcut)
                     },
                     l10n: state.l10n
                 )
@@ -247,10 +286,12 @@ struct ScreenshotSettingsSection: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Button(strings.recordingChooseDirectory) {
-                    chooseDirectory(
-                        bindingPath: $recordingSaveDirectoryPath,
+                    SettingsDirectoryPicker.chooseDirectory(
+                        initialPath: recordingSaveDirectoryPath,
                         prompt: strings.recordingChooseDirectory
-                    )
+                    ) { url in
+                        recordingSaveDirectoryPath = url.path
+                    }
                 }
             }
             Picker(strings.recordingFormatPreference, selection: recordingSavePreference) {
@@ -261,25 +302,14 @@ struct ScreenshotSettingsSection: View {
         }
     }
 
-    private func chooseDirectory(bindingPath: Binding<String>, prompt: String) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: bindingPath.wrappedValue, isDirectory: true)
-        panel.prompt = prompt
-        if panel.runModal() == .OK, let url = panel.url {
-            bindingPath.wrappedValue = url.path
+    /// 提交（回车 / 失焦 / 离页）时校验前缀：非法（空/含分隔符）回退默认并提示错误。
+    private func commitFileNamePrefix() {
+        let trimmed = fileNamePrefixDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validated = ScreenshotOutputConfiguration.validatedPrefix(fileNamePrefixDraft)
+        if validated != trimmed {
+            manager.recordMenuError(strings.screenshotFileNamePrefixInvalid)
         }
-    }
-
-    /// 提交时校验前缀：非法（空/含分隔符）回退默认。
-    private func validatedPrefixOnSubmit(_ raw: String) -> String {
-        let validated = ScreenshotOutputConfiguration.validatedPrefix(raw)
-        if validated != raw.trimmingCharacters(in: .whitespacesAndNewlines) {
-            manager?.recordMenuError(strings.screenshotFileNamePrefixInvalid)
-        }
-        return validated
+        fileNamePrefix = validated
+        fileNamePrefixDraft = validated
     }
 }

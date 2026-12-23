@@ -12,7 +12,7 @@ struct TranslationSettingsView: View {
     @ObservedObject var preferences: TranslationPreferences
     @ObservedObject var manager: TranslationManager
     let keychain: TranslationAPIKeyStoring
-    let strings: Strings
+    @ObservedObject var l10n: L10n
     /// 录键冲突检测与注册；nil 时降级为直接写偏好（无冲突检测）。
     var hotkeyManager: TranslationHotkeyManager?
     /// 连接测试注入点：nil 时使用内置 AITranslationService；由 Lead 接线可替换。
@@ -27,6 +27,7 @@ struct TranslationSettingsView: View {
     @State private var isTestingConnection = false
     @State private var testResult: ConnectionTestResult?
     @State private var hotkeyError: String?
+    @State private var aiSectionExpanded = false
     @FocusState private var baseURLFocused: Bool
     @FocusState private var modelFocused: Bool
     @FocusState private var apiKeyFocused: Bool
@@ -37,20 +38,20 @@ struct TranslationSettingsView: View {
         let isFailure: Bool
     }
 
-    private var l10n: L10n { L10n(userDefaults: .standard) }
+    private var strings: Strings { l10n.s }
 
     init(
         preferences: TranslationPreferences,
         manager: TranslationManager,
         keychain: TranslationAPIKeyStoring,
-        strings: Strings,
+        l10n: L10n,
         hotkeyManager: TranslationHotkeyManager? = nil,
         testConnection: (() async throws -> String)? = nil
     ) {
         self.preferences = preferences
         self.manager = manager
         self.keychain = keychain
-        self.strings = strings
+        self.l10n = l10n
         self.hotkeyManager = hotkeyManager
         self.testConnection = testConnection
     }
@@ -67,6 +68,10 @@ struct TranslationSettingsView: View {
             reloadKeychainState()
             baseURLText = preferences.baseURL
             modelText = preferences.model
+        }
+        .onDisappear {
+            commitBaseURL()
+            commitModel()
         }
     }
 
@@ -120,42 +125,23 @@ struct TranslationSettingsView: View {
 
     // MARK: - AI 接口
 
+    private var shouldCollapseAISection: Bool {
+        preferences.engine == .system && !preferences.isSystemPreferenceDowngraded()
+    }
+
     private var modelSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(strings.translationSettingsBaseURL)
-                // grouped Form 会把 TextField 首参提升为行 label，须置空并走 prompt，
-                // 否则占位文案泄漏到左列、与输入框内实际值重复显示。
-                TextField(
-                    "",
-                    text: $baseURLText,
-                    prompt: Text(strings.translationSettingsBaseURLPlaceholder)
-                )
-                .textFieldStyle(.roundedBorder)
-                .focused($baseURLFocused)
-                .onSubmit { commitBaseURL() }
-                .onChange(of: baseURLFocused) { _, focused in
-                    if !focused { commitBaseURL() }
+            if shouldCollapseAISection {
+                DisclosureGroup(
+                    strings.translationSettingsAIOptionalDisclosure,
+                    isExpanded: $aiSectionExpanded
+                ) {
+                    aiConfigurationFields
+                        .padding(.top, 6)
                 }
+            } else {
+                aiConfigurationFields
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(strings.translationSettingsModel)
-                TextField(
-                    "",
-                    text: $modelText,
-                    prompt: Text(strings.translationSettingsModelPlaceholder)
-                )
-                .textFieldStyle(.roundedBorder)
-                .focused($modelFocused)
-                .onSubmit { commitModel() }
-                .onChange(of: modelFocused) { _, focused in
-                    if !focused { commitModel() }
-                }
-            }
-
-            apiKeyRow
-            connectionTestRow
         } header: {
             HStack(spacing: 5) {
                 Text(strings.translationSettingsModelSection)
@@ -164,56 +150,62 @@ struct TranslationSettingsView: View {
         }
     }
 
-    /// API Key 行：Key 为可选；已存 Key 只显示状态，不回显内容。
-    private var apiKeyRow: some View {
+    @ViewBuilder
+    private var aiConfigurationFields: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(strings.translationSettingsAPIKey)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            SecureField(
+            Text(strings.translationSettingsBaseURL)
+            // grouped Form 会把 TextField 首参提升为行 label，须置空并走 prompt，
+            // 否则占位文案泄漏到左列、与输入框内实际值重复显示。
+            TextField(
                 "",
-                text: $apiKeyInput,
-                prompt: Text(
-                    hasStoredKey
-                        ? strings.translationSettingsKeySavedPlaceholder
-                        : strings.translationSettingsAPIKeyPlaceholder
-                )
+                text: $baseURLText,
+                prompt: Text(strings.translationSettingsBaseURLPlaceholder)
             )
             .textFieldStyle(.roundedBorder)
-            .focused($apiKeyFocused)
-            .onChange(of: apiKeyInput) { _, _ in
-                keySaveFailed = false
+            .focused($baseURLFocused)
+            .onSubmit { commitBaseURL() }
+            .onChange(of: baseURLFocused) { _, focused in
+                if !focused { commitBaseURL() }
             }
+        }
 
-            HStack(spacing: 8) {
-                Text(hasStoredKey ? strings.translationSettingsKeySaved : strings.translationSettingsKeyMissing)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Button(strings.translationSettingsSave) {
-                    saveKey()
-                }
-                .disabled(cleanedAPIKey.isEmpty)
-
-                if hasStoredKey {
-                    Button(strings.translationSettingsClear, role: .destructive) {
-                        clearKey()
-                    }
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            Text(strings.translationSettingsModel)
+            TextField(
+                "",
+                text: $modelText,
+                prompt: Text(strings.translationSettingsModelPlaceholder)
+            )
+            .textFieldStyle(.roundedBorder)
+            .focused($modelFocused)
+            .onSubmit { commitModel() }
+            .onChange(of: modelFocused) { _, focused in
+                if !focused { commitModel() }
             }
+        }
 
-            if keySaveFailed {
-                Text(strings.translationSettingsKeySaveFailed)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
+        apiKeyRow
+        connectionTestRow
+    }
 
-            Text(strings.translationSettingsPrivacyHint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    /// API Key 行：复用共享 TokenCredentialRow，仅探测存在性，不回显已存 Key。
+    private var apiKeyRow: some View {
+        TokenCredentialRow(
+            title: strings.translationSettingsAPIKey,
+            placeholder: strings.translationSettingsAPIKeyPlaceholder,
+            savedPlaceholder: strings.translationSettingsKeySavedPlaceholder,
+            text: $apiKeyInput,
+            hasStoredValue: hasStoredKey,
+            caption: strings.translationSettingsPrivacyHint,
+            canSave: !cleanedAPIKey.isEmpty,
+            feedback: keySaveFailed ? .error(strings.translationSettingsKeySaveFailed) : .none,
+            onSave: saveKey,
+            onClear: clearKey,
+            focus: $apiKeyFocused,
+            strings: strings
+        )
+        .onChange(of: apiKeyInput) { _, _ in
+            keySaveFailed = false
         }
     }
 
@@ -338,8 +330,8 @@ struct TranslationSettingsView: View {
     // MARK: - Keychain
 
     private func reloadKeychainState() {
-        // 读取失败按「未配置」展示，不阻塞设置页；真正的读取错误由翻译失败路径提示。
-        hasStoredKey = (try? keychain.readAPIKey()) != nil
+        // 仅探测存在性，避免读取明文触发钥匙串授权弹窗。
+        hasStoredKey = keychain.hasAPIKey()
     }
 
     /// 已输入且未保存的 Key 优先用于当次连接测试；否则读钥匙串。

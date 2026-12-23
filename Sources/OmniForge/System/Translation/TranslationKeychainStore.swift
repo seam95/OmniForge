@@ -49,6 +49,10 @@ final class TranslationKeychainStore: TranslationAPIKeyStoring {
         )
     }
 
+    func hasAPIKey() -> Bool {
+        store.hasItem()
+    }
+
     func readAPIKey() throws -> String? {
         try store.read()
     }

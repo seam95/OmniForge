@@ -59,6 +59,7 @@ final class PromptOptimizerManager: ObservableObject {
     private let conflictProvider: (HotkeyDefinition) -> HotkeyDefinition?
 
     @Published private(set) var isListening = false
+    @Published private(set) var lastHotkeyError: String?
     private var registeredHandler = false
 
     init(
@@ -144,19 +145,20 @@ final class PromptOptimizerManager: ObservableObject {
             return
         }
         // 冲突检测（排除自身当前键位后比较）：重录同一键位视为确认，不判冲突；
-        // 撞上其他功能键位时不写 UserDefaults、不注册，并经 HUD 提示用户换键。
+        // 撞上其他功能键位时不写 UserDefaults、不注册，并经 HUD 与设置页行内错误提示用户换键。
         if definition != hotkey, let conflict = conflictProvider(definition) {
-            hud.showOutcome(
-                String(format: stringsProvider().translationHotkeyConflictFormat, conflict.displayString),
-                isFailure: true
-            )
+            let message = String(format: stringsProvider().translationHotkeyConflictFormat, conflict.displayString)
+            lastHotkeyError = message
+            hud.showOutcome(message, isFailure: true)
             if isListening {
                 keyboardShortcuts.setShortcut(hotkey.keyboardShortcut, for: .promptOptimizer)
             }
             return
         }
+        lastHotkeyError = nil
         userDefaults.set(definition.keyCode, forKey: UserDefaultsKeys.promptOptimizerHotkeyKeyCode)
         userDefaults.set(definition.modifiers.rawValue, forKey: UserDefaultsKeys.promptOptimizerHotkeyModifiers)
+        objectWillChange.send()
         if isListening {
             keyboardShortcuts.setShortcut(definition.keyboardShortcut, for: .promptOptimizer)
         }

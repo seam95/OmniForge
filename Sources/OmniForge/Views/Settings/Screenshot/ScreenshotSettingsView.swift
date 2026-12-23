@@ -13,6 +13,5 @@ struct ScreenshotSettingsView: View {
             )
         }
         .settingsPageStyle()
-        .id(runtime.revision)
     }
 }

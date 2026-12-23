@@ -7,7 +7,23 @@ import SwiftUI
 struct TokenUsageSettingsView: View {
     @ObservedObject var state: AppState
     @ObservedObject private var runtime = FeatureRuntime.shared
-    @State private var section: TokenUsageSettingsSection = .general
+    @State private var localSection: TokenUsageSettingsSection = .general
+    private let externalSection: Binding<TokenUsageSettingsSection>?
+    private let onOpenFeatures: (() -> Void)?
+
+    private var sectionBinding: Binding<TokenUsageSettingsSection> {
+        externalSection ?? $localSection
+    }
+
+    init(
+        state: AppState,
+        selectedSection: Binding<TokenUsageSettingsSection>? = nil,
+        onOpenFeatures: (() -> Void)? = nil
+    ) {
+        self.state = state
+        self.externalSection = selectedSection
+        self.onOpenFeatures = onOpenFeatures
+    }
 
     private var isInstalled: Bool {
         runtime.isAvailable(.tokenUsage)
@@ -19,7 +35,7 @@ struct TokenUsageSettingsView: View {
                 uninstalledContent
             } else if let preferences = state.tokenUsagePreferences,
                       let manager = state.tokenUsageManager {
-                Picker("", selection: $section) {
+                Picker("", selection: sectionBinding) {
                     ForEach(TokenUsageSettingsSection.allCases) { item in
                         Text(item.title(in: state.l10n.s)).tag(item)
                     }
@@ -34,7 +50,7 @@ struct TokenUsageSettingsView: View {
                 Divider()
 
                 Group {
-                    switch section {
+                    switch sectionBinding.wrappedValue {
                     case .general:
                         TokenUsageGeneralSettingsView(
                             preferences: preferences,
@@ -65,15 +81,18 @@ struct TokenUsageSettingsView: View {
     private var uninstalledContent: some View {
         Form {
             Section {
-                Toggle(state.l10n.s.featureHubNameTokenUsage, isOn: Binding(
-                    get: { false },
-                    set: { newValue in
-                        Task { @MainActor in
-                            _ = await runtime.setAvailableAsync(.tokenUsage, newValue)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(state.l10n.s.settingsFeatureUnavailableFallback)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if let onOpenFeatures {
+                        Button(state.l10n.s.featureHubGoToInstall) {
+                            onOpenFeatures()
                         }
+                        .accessibilityIdentifier(SettingsAccessibilityID.tokenUsageEnabled.rawValue)
                     }
-                ))
-                .accessibilityIdentifier(SettingsAccessibilityID.tokenUsageEnabled.rawValue)
+                }
+                .padding(.vertical, 4)
             } footer: {
                 Text(state.l10n.s.tokenSettingsCaption)
                     .fixedSize(horizontal: false, vertical: true)
@@ -252,8 +271,11 @@ struct TokenUsageProvidersSettingsView: View {
                 true
             )
         } else {
-            // 非凭证类提供商：未配置时给「如何配置 ›」展开引导。
+            // 非凭证类提供商：未拉取快照时也允许展开查看配置说明，避免一片不可点的空白行。
             let limits = manager.limits[provider]
+            if limits == nil {
+                return (strings.tokenSettingsSetupGuide, true)
+            }
             return (
                 TokenUsageProviderStatusBuilder.statusText(limits: limits, strings: strings),
                 TokenUsageProviderStatusBuilder.showsConfigureGuide(limits)
@@ -340,6 +362,7 @@ struct TokenUsageProvidersSettingsView: View {
         case .traeCN:
             TraeCnSettingsCard(
                 preferences: preferences,
+                onCredentialsChanged: reloadCredentialStates,
                 strings: strings
             )
         case .opencode:
@@ -692,15 +715,15 @@ struct DeepSeekBalanceSettingsCard: View {
     }
 }
 
-/// trae-cn 配置卡（提供商行内展开）：opt-in 开关（默认关，SPEC R1）+ Cloud-IDE-JWT 手动输入（钥匙串）。
+/// trae-cn 配置卡（提供商行内展开）：opt-in 开关（默认关，SPEC R1）+ Cloud-IDE-JWT 手动输入（钥匙串，不回显）。
 struct TraeCnSettingsCard: View {
     @ObservedObject var preferences: TokenUsagePreferences
+    var onCredentialsChanged: () -> Void = {}
     let strings: Strings
 
     @State private var jwtInput = ""
     @State private var saveFailed = false
-    @State private var saveSuccess = false
-    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，渲染期不直接读 keychain）。
+    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，仅探测存在性，不触发授权弹窗）。
     @State private var hasStoredKey = false
 
     private let keychain = TraeCnKeychainStore()
@@ -711,52 +734,39 @@ struct TraeCnSettingsCard: View {
                 get: { preferences.configuration.traeCnEnabled },
                 set: { enabled in preferences.setTraeCnEnabled(enabled) }
             ))
-            SecureField(strings.tokenSettingsTraeCnJwtPlaceholder, text: $jwtInput)
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: jwtInput) { _, _ in
-                    saveSuccess = false
-                }
-            HStack {
-                Button(strings.deepSeekSettingsSaveKey) {
-                    save()
-                }
-                .disabled(DeepSeekSettingsValidation.sanitizedAPIKey(jwtInput).isEmpty)
-                Button(strings.deepSeekSettingsClearKey) {
-                    clearKey()
-                }
-                .disabled(jwtInput.isEmpty && !hasStoredKey)
+            TokenCredentialRow(
+                placeholder: strings.tokenSettingsTraeCnJwtPlaceholder,
+                text: $jwtInput,
+                hasStoredValue: hasStoredKey,
+                caption: strings.tokenSettingsConfigureHintTraeCn,
+                canSave: !DeepSeekSettingsValidation.sanitizedAPIKey(jwtInput).isEmpty,
+                feedback: saveFailed ? .error(strings.tokenErrorTransient) : .none,
+                onSave: save,
+                onClear: clearKey,
+                strings: strings
+            )
+            .onChange(of: jwtInput) { _, _ in
+                saveFailed = false
             }
-            if saveFailed {
-                Text(strings.tokenErrorTransient)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            } else if saveSuccess {
-                Text(strings.deepSeekSettingsKeySaved)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Text(strings.tokenSettingsConfigureHintTraeCn)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .onAppear { reloadKeychainState() }
     }
 
     private func reloadKeychainState() {
-        let stored = (try? keychain.readJWT()) ?? ""
-        jwtInput = stored
-        hasStoredKey = !stored.isEmpty
+        hasStoredKey = keychain.hasJWT()
     }
 
     private func save() {
+        let cleaned = DeepSeekSettingsValidation.sanitizedAPIKey(jwtInput)
+        guard !cleaned.isEmpty else { return }
         do {
-            try keychain.writeJWT(DeepSeekSettingsValidation.sanitizedAPIKey(jwtInput))
+            try keychain.writeJWT(cleaned)
+            jwtInput = ""
             saveFailed = false
-            saveSuccess = true
             hasStoredKey = true
+            onCredentialsChanged()
         } catch {
             saveFailed = true
-            saveSuccess = false
         }
     }
 
@@ -764,8 +774,8 @@ struct TraeCnSettingsCard: View {
         try? keychain.deleteJWT()
         jwtInput = ""
         saveFailed = false
-        saveSuccess = false
         hasStoredKey = false
+        onCredentialsChanged()
     }
 }
 
@@ -779,7 +789,7 @@ struct OpencodeSettingsCard: View {
 
     @State private var apiKeyInput = ""
     @State private var saveFailed = false
-    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，渲染期不直接读 keychain）。
+    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，仅探测存在性）。
     @State private var hasStoredKey = false
 
     private let keychain = OpencodeKeychainAPIKeyStore()
@@ -804,8 +814,7 @@ struct OpencodeSettingsCard: View {
     }
 
     private func reloadKeychainState() {
-        let stored = (try? keychain.readAPIKey()) ?? ""
-        hasStoredKey = !stored.isEmpty
+        hasStoredKey = keychain.hasAPIKey()
     }
 
     private func save() {
@@ -842,7 +851,7 @@ struct OllamaCloudSettingsCard: View {
 
     @State private var apiKeyInput = ""
     @State private var saveFailed = false
-    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，渲染期不直接读 keychain）。
+    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，仅探测存在性）。
     @State private var hasStoredKey = false
 
     private let keychain = OllamaCloudKeychainAPIKeyStore()
@@ -867,8 +876,7 @@ struct OllamaCloudSettingsCard: View {
     }
 
     private func reloadKeychainState() {
-        let stored = (try? keychain.readAPIKey()) ?? ""
-        hasStoredKey = !stored.isEmpty
+        hasStoredKey = keychain.hasAPIKey()
     }
 
     private func save() {
@@ -896,7 +904,7 @@ struct OllamaCloudSettingsCard: View {
     }
 }
 
-/// 方舟 Coding Plan 配置卡（提供商行内展开）：AccessKey ID / SecretAccessKey（钥匙串）/ 保存 / 清除。
+/// 方舟 Coding Plan 配置卡（提供商行内展开）：AccessKey ID / SecretAccessKey（钥匙串，不回显）/ 保存 / 清除。
 struct ArkCodingPlanSettingsCard: View {
     @ObservedObject var preferences: TokenUsagePreferences
     var manager: TokenUsageManager? = nil
@@ -908,32 +916,39 @@ struct ArkCodingPlanSettingsCard: View {
     @State private var skInput = ""
     @State private var saveFailed = false
     @State private var saveSuccess = false
-    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，渲染期不直接读 keychain）。
+    /// 钥匙串凭证状态缓存（onAppear 与保存/清除后刷新，仅探测存在性）。
     @State private var hasStoredCredentials = false
 
     private let keychain = ArkKeychainStore()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField(strings.arkSettingsAkPlaceholder, text: $akInput)
+            TextField("", text: $akInput, prompt: Text(strings.arkSettingsAkPlaceholder))
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: akInput) { _, _ in
                     saveSuccess = false
                 }
-            SecureField(strings.arkSettingsSkPlaceholder, text: $skInput)
+            SecureField("", text: $skInput, prompt: Text(strings.arkSettingsSkPlaceholder))
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: skInput) { _, _ in
                     saveSuccess = false
                 }
             HStack {
+                if hasStoredCredentials && !saveSuccess {
+                    Text(strings.deepSeekSettingsKeySaved)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
                 Button(strings.deepSeekSettingsSaveKey) {
                     save()
                 }
                 .disabled(akInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || skInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button(strings.deepSeekSettingsClearKey) {
-                    clear()
+                if hasStoredCredentials {
+                    Button(strings.deepSeekSettingsClearKey, role: .destructive) {
+                        clear()
+                    }
                 }
-                .disabled(akInput.isEmpty && skInput.isEmpty && !hasStoredCredentials)
             }
             if saveFailed {
                 Text(strings.tokenErrorTransient)
@@ -952,15 +967,7 @@ struct ArkCodingPlanSettingsCard: View {
     }
 
     private func reloadKeychainState() {
-        if let creds = try? keychain.readCredentials() {
-            akInput = creds.accessKeyId
-            skInput = creds.secretAccessKey
-            hasStoredCredentials = true
-        } else {
-            akInput = ""
-            skInput = ""
-            hasStoredCredentials = false
-        }
+        hasStoredCredentials = keychain.hasCredentials()
     }
 
     private func save() {
@@ -969,6 +976,8 @@ struct ArkCodingPlanSettingsCard: View {
         guard !ak.isEmpty, !sk.isEmpty else { return }
         do {
             try keychain.writeCredentials(ArkCredentials(accessKeyId: ak, secretAccessKey: sk))
+            akInput = ""
+            skInput = ""
             saveFailed = false
             saveSuccess = true
             hasStoredCredentials = true
@@ -992,7 +1001,7 @@ struct ArkCodingPlanSettingsCard: View {
     }
 }
 
-/// StepFun Step Plan 配置卡（提供商行内展开）：账号密码登录（自动拿 token 并存凭证，免去浏览器复制，约 30 天免重申）。
+/// StepFun Step Plan 配置卡（提供商行内展开）：账号密码登录（仅探测存在性，不回显凭据）。
 struct StepfunSettingsCard: View {
     @ObservedObject var preferences: TokenUsagePreferences
     var manager: TokenUsageManager? = nil
@@ -1004,7 +1013,7 @@ struct StepfunSettingsCard: View {
     @State private var passwordInput = ""
     @State private var loginFailed = false
     @State private var isLoggingIn = false
-    /// 钥匙串凭证状态缓存（onAppear 与登录/登出后刷新，渲染期不直接读 keychain）。
+    /// 钥匙串凭证状态缓存（onAppear 与登录/登出后刷新，仅探测存在性）。
     @State private var hasStoredCredentials = false
 
     private let keychain = StepfunKeychainStore()
@@ -1014,10 +1023,10 @@ struct StepfunSettingsCard: View {
             Text(strings.stepfunSettingsLoginSection)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextField(strings.stepfunSettingsUsernamePlaceholder, text: $usernameInput)
+            TextField("", text: $usernameInput, prompt: Text(strings.stepfunSettingsUsernamePlaceholder))
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: usernameInput) { _, _ in loginFailed = false }
-            SecureField(strings.stepfunSettingsPasswordPlaceholder, text: $passwordInput)
+            SecureField("", text: $passwordInput, prompt: Text(strings.stepfunSettingsPasswordPlaceholder))
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: passwordInput) { _, _ in loginFailed = false }
             HStack(spacing: 8) {
@@ -1050,12 +1059,7 @@ struct StepfunSettingsCard: View {
     }
 
     private func reloadKeychainState() {
-        if let creds = try? keychain.readCredentials() {
-            hasStoredCredentials = creds.isValid
-            usernameInput = creds.username
-        } else {
-            hasStoredCredentials = false
-        }
+        hasStoredCredentials = keychain.hasCredentials() || keychain.hasToken()
     }
 
     /// 登出：删缓存 token 与账号凭证。

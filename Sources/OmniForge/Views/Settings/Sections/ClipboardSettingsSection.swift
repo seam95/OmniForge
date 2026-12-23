@@ -19,47 +19,64 @@ struct ClipboardSettingsSection: View {
 
         if let history = state.clipboardHistory,
            let hotkey = state.clipboardHotkey {
-            Section(state.l10n.s.settingsClipboardSection) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(state.l10n.s.settingsClipboardHotkey)
-                    Spacer()
-                    HotkeyRecorderView(
-                        displayText: hotkey.hotkey.displayString,
-                        onShortcutChanged: hotkey.handleRecorderChange,
-                        l10n: state.l10n
-                    )
-                }
-
-                HStack(alignment: .firstTextBaseline) {
-                    Text(state.l10n.s.settingsClipboardRetentionDays)
-                    Spacer()
-                    NumericStepperField(
-                        value: Binding(
-                            get: { history.retentionDays },
-                            set: { history.retentionDays = $0 }
-                        ),
-                        range: ClipboardHistoryLimits.minRetentionDays...ClipboardHistoryLimits.maxRetentionDays,
-                        step: 1
-                    )
-                    Text(state.l10n.s.settingsDays)
-                }
-
-                HStack(alignment: .firstTextBaseline) {
-                    Text(state.l10n.s.settingsClipboardMaxEntries)
-                    Spacer()
-                    NumericStepperField(
-                        value: Binding(
-                            get: { history.maxEntries },
-                            set: { history.maxEntries = $0 }
-                        ),
-                        range: ClipboardHistoryLimits.minMaxEntries...ClipboardHistoryLimits.maxMaxEntries,
-                        step: ClipboardHistoryLimits.maxEntriesStep
-                    )
-                    Text(state.l10n.s.settingsEntries)
-                }
-            }
-            .disabled(!state.isClipboardFeatureEnabled)
+            ClipboardConfiguredSettingsSection(
+                state: state,
+                history: history,
+                hotkey: hotkey,
+                isEnabled: state.isClipboardFeatureEnabled
+            )
         }
+    }
+}
+
+/// 剪贴板已安装子视图：直接观察 history 与 hotkey，确保步进器与热键修改即时刷新。
+private struct ClipboardConfiguredSettingsSection: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var history: ClipboardHistoryManager
+    @ObservedObject var hotkey: ClipboardHotkeyManager
+    let isEnabled: Bool
+
+    var body: some View {
+        Section(state.l10n.s.settingsClipboardSection) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(state.l10n.s.settingsClipboardHotkey)
+                Spacer()
+                HotkeyRecorderView(
+                    displayText: hotkey.hotkey.displayString,
+                    onShortcutChanged: hotkey.handleRecorderChange,
+                    l10n: state.l10n
+                )
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(state.l10n.s.settingsClipboardRetentionDays)
+                Spacer()
+                NumericStepperField(
+                    value: Binding(
+                        get: { history.retentionDays },
+                        set: { history.retentionDays = $0 }
+                    ),
+                    range: ClipboardHistoryLimits.minRetentionDays...ClipboardHistoryLimits.maxRetentionDays,
+                    step: 1
+                )
+                Text(state.l10n.s.settingsDays)
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(state.l10n.s.settingsClipboardMaxEntries)
+                Spacer()
+                NumericStepperField(
+                    value: Binding(
+                        get: { history.maxEntries },
+                        set: { history.maxEntries = $0 }
+                    ),
+                    range: ClipboardHistoryLimits.minMaxEntries...ClipboardHistoryLimits.maxMaxEntries,
+                    step: ClipboardHistoryLimits.maxEntriesStep
+                )
+                Text(state.l10n.s.settingsEntries)
+            }
+        }
+        .disabled(!isEnabled)
     }
 }
 
@@ -96,6 +113,11 @@ private struct NumericStepperField: View {
             if !initialized {
                 text = String(value)
                 initialized = true
+            }
+        }
+        .onDisappear {
+            if initialized {
+                commit()
             }
         }
     }

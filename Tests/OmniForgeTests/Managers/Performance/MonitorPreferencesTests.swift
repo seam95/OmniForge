@@ -241,4 +241,32 @@ final class MonitorPreferencesTests: XCTestCase {
         XCTAssertEqual(preferences.configuration.refreshInterval, 5)
         XCTAssertEqual(preferences.configuration.temperatureUnit, .fahrenheit)
     }
+
+    func test_savedMenuBarMetrics_persistsAndFiltersUnknownLegacyCases() {
+        let suite = "MonitorPreferences.savedMenuBarMetrics.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let preferences = MonitorPreferences(userDefaults: defaults)
+        preferences.update { config in
+            config.savedMenuBarMetrics = [.cpu, .memory]
+            config.enabledMenuBarMetrics = []
+        }
+
+        let reloaded = MonitorPreferences(userDefaults: defaults)
+        XCTAssertEqual(reloaded.configuration.savedMenuBarMetrics, [.cpu, .memory])
+        XCTAssertTrue(reloaded.configuration.enabledMenuBarMetrics.isEmpty)
+
+        // 旧数据包含已下线枚举值时过滤而非解码失败。
+        let legacyJSON = """
+        {
+          "enabledMenuBarMetrics": [],
+          "savedMenuBarMetrics": ["gpu", "removedMetric"]
+        }
+        """.data(using: .utf8)!
+        defaults.set(legacyJSON, forKey: "OmniForge.monitorConfiguration")
+
+        let migrated = MonitorPreferences(userDefaults: defaults)
+        XCTAssertEqual(migrated.configuration.savedMenuBarMetrics, [.gpu])
+    }
 }

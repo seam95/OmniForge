@@ -1,6 +1,24 @@
 import AppKit
 import SwiftUI
 
+/// `pluginkit -m` 输出解析：仅当目标扩展所在行去除前导空白后以 `+` 开头时判定为已启用。
+/// 未启用的扩展同样会出现在列表中（行首为空格或 `-`），不能仅用 `contains(bundleID)` 判断。
+enum RightClickExtensionStatusParser {
+    static func isEnabled(
+        pluginkitOutput: String,
+        bundleID: String = "app.omniforge.FinderSync"
+    ) -> Bool {
+        for rawLine in pluginkitOutput.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("+") else { continue }
+            if trimmed.contains(bundleID) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// 访达右键增强设置面板
 struct RightClickSettingsView: View {
     @ObservedObject var state: AppState
@@ -32,6 +50,9 @@ struct RightClickSettingsView: View {
             loadConfig()
             checkExtensionStatus()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checkExtensionStatus()
+        }
     }
 
     // MARK: - 1. 扩展状态指示
@@ -50,6 +71,15 @@ struct RightClickSettingsView: View {
 
                 Spacer()
 
+                Button {
+                    checkExtensionStatus()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help(s.rightClickExtensionRefresh)
+                .accessibilityLabel(s.rightClickExtensionRefresh)
+
                 Button(s.rightClickExtensionOpenSettingsButton) {
                     openExtensionSystemSettings()
                 }
@@ -62,14 +92,12 @@ struct RightClickSettingsView: View {
 
     private var menuPresentationSection: some View {
         Section(s.rightClickMenuHierarchySection) {
-            Toggle(s.rightClickSubmenuCollapsedToggle, isOn: $isSubmenuCollapsed)
-                .onChange(of: isSubmenuCollapsed) { _, newValue in
-                    config.isSubmenuCollapsed = newValue
-                }
-
-            Text(s.rightClickSubmenuCollapsedHint)
-                .font(.footnote)
-                .foregroundColor(.secondary)
+            Toggle(isOn: $isSubmenuCollapsed) {
+                InfoHintLabel(s.rightClickSubmenuCollapsedToggle, hint: s.rightClickSubmenuCollapsedHint)
+            }
+            .onChange(of: isSubmenuCollapsed) { _, newValue in
+                config.isSubmenuCollapsed = newValue
+            }
 
             if isSubmenuCollapsed {
                 VStack(alignment: .leading, spacing: 8) {
@@ -90,11 +118,7 @@ struct RightClickSettingsView: View {
     // MARK: - 3. 新建文件扩展名
 
     private var fileExtensionsSection: some View {
-        Section(s.rightClickFileExtensionsSection) {
-            Text(s.rightClickFileExtensionsHint)
-                .font(.footnote)
-                .foregroundColor(.secondary)
-
+        Section {
             // 扩展名标签流
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -123,9 +147,10 @@ struct RightClickSettingsView: View {
 
             // 新增扩展名输入框
             HStack(spacing: 8) {
-                TextField(s.rightClickAddExtensionPlaceholder, text: $newExtensionText)
+                TextField("", text: $newExtensionText, prompt: Text(s.rightClickAddExtensionPlaceholder))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 140)
+                    .onSubmit { addExtension() }
 
                 Button(s.rightClickAddExtensionButton) {
                     addExtension()
@@ -139,17 +164,15 @@ struct RightClickSettingsView: View {
                 }
                 .buttonStyle(.link)
             }
+        } header: {
+            InfoHintLabel(s.rightClickFileExtensionsSection, hint: s.rightClickFileExtensionsHint)
         }
     }
 
     // MARK: - 4. 常用目标目录
 
     private var favoriteDirectoriesSection: some View {
-        Section(s.rightClickFavoriteDirectoriesSection) {
-            Text(s.rightClickFavoriteDirectoriesHint)
-                .font(.footnote)
-                .foregroundColor(.secondary)
-
+        Section {
             ForEach(favoriteDirectories) { item in
                 HStack {
                     Image(systemName: "folder.fill")
@@ -179,6 +202,8 @@ struct RightClickSettingsView: View {
                 pickDirectory()
             }
             .padding(.top, 4)
+        } header: {
+            InfoHintLabel(s.rightClickFavoriteDirectoriesSection, hint: s.rightClickFavoriteDirectoriesHint)
         }
     }
 
@@ -225,14 +250,10 @@ struct RightClickSettingsView: View {
     }
 
     private func pickDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "添加"
-
-        if panel.runModal() == .OK, let url = panel.url {
+        SettingsDirectoryPicker.chooseDirectory(
+            initialPath: nil,
+            prompt: s.rightClickAddDirectoryPrompt
+        ) { url in
             let name = url.lastPathComponent
             config.addFavoriteDirectory(name: name, path: url.path)
             favoriteDirectories = config.favoriteDirectories
@@ -261,10 +282,9 @@ struct RightClickSettingsView: View {
             process.waitUntilExit()
 
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let isEnabled = (String(data: data, encoding: .utf8) ?? "")
-                .contains("app.omniforge.FinderSync")
+            let output = String(data: data, encoding: .utf8) ?? ""
+            let isEnabled = RightClickExtensionStatusParser.isEnabled(pluginkitOutput: output)
             DispatchQueue.main.async {
-                // 若应用未安装至 /Applications，pluginkit 查不到，默认显示提示
                 extensionStatus = isEnabled
             }
         }

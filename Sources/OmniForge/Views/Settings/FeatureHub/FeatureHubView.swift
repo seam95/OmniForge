@@ -1,16 +1,34 @@
 import SwiftUI
 
-/// Feature Hub — 权限与会话状态；功能开关已下沉到各设置页。
+enum FeatureHubTab: String, CaseIterable, Identifiable {
+    case overview
+    case permissions
+
+    var id: String { rawValue }
+}
+
+/// Feature Hub — 权限与会话状态；功能安装/卸载统一收口于此。
 struct FeatureHubView: View {
     @ObservedObject var runtime = FeatureRuntime.shared
     @ObservedObject var l10n: L10n
     @ObservedObject private var cleaner = JunkCleaner.shared
     @ObservedObject private var uninstaller = AppUninstaller.shared
+    @AppStorage(UserDefaultsKeys.keepAwakeMouseJiggleEnabled) private var keepAwakeMouseJiggleEnabled = false
 
-    @State private var tab: HubTab = .overview
+    @State private var localTab: FeatureHubTab = .overview
+    @State private var showingUninstallAllConfirm = false
+    private let externalTab: Binding<FeatureHubTab>?
 
-    private enum HubTab {
-        case overview, permissions
+    private var selectedTab: Binding<FeatureHubTab> {
+        externalTab ?? $localTab
+    }
+
+    init(
+        l10n: L10n,
+        selectedTab: Binding<FeatureHubTab>? = nil
+    ) {
+        self.l10n = l10n
+        self.externalTab = selectedTab
     }
 
     private var strings: Strings { l10n.s }
@@ -26,11 +44,11 @@ struct FeatureHubView: View {
         // 分段 tab 与性能 / Token 用量页同构：置于页面顶部居中铺满、下接发丝线，
         // 不再嵌进 Form Section（Form 的分组内缩会让 tab 看起来从属于某个分组）。
         VStack(spacing: 0) {
-            Picker("", selection: $tab) {
+            Picker("", selection: selectedTab) {
                 Text(strings.featureHubTabFeatures)
-                    .tag(HubTab.overview)
+                    .tag(FeatureHubTab.overview)
                 Text(strings.featureHubTabPermissions)
-                    .tag(HubTab.permissions)
+                    .tag(FeatureHubTab.permissions)
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier(SettingsAccessibilityID.featureHubSegment.rawValue)
@@ -42,13 +60,26 @@ struct FeatureHubView: View {
             Divider()
 
             Group {
-                if tab == .overview {
+                if selectedTab.wrappedValue == .overview {
                     overviewForm
                 } else {
                     permissionsForm
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .alert(strings.featureHubUninstallAllConfirmTitle, isPresented: $showingUninstallAllConfirm) {
+            Button(strings.keepAwakeAuthCancel, role: .cancel) {}
+            Button(strings.featureHubUninstallAllConfirmAction, role: .destructive) {
+                Task { @MainActor in
+                    for feature in AppFeature.allCases
+                    where uninstallGuard.canSetAvailability(of: feature, to: false) {
+                        _ = await runtime.setAvailableAsync(feature, false)
+                    }
+                }
+            }
+        } message: {
+            Text(strings.featureHubUninstallAllConfirmMessage)
         }
     }
 
@@ -61,17 +92,17 @@ struct FeatureHubView: View {
         .settingsPageStyle()
     }
 
-    /// 仅权限页需要分段说明；特性页说明合并到工具条下方，避免重复长文案。
+    /// 权限门户直接置于 Form 顶层，避免外层 Section 嵌套内部各权限 Section。
     private var permissionsForm: some View {
         Form {
             restartBannerSection
 
-            Section {
-                PermissionsPortalView(runtime: runtime, strings: strings)
-            } footer: {
-                Text(strings.featureHubPermissionsIntro)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            PermissionsPortalView(
+                runtime: runtime,
+                strings: strings,
+                mouseJiggleEnabled: keepAwakeMouseJiggleEnabled,
+                introFooter: strings.featureHubPermissionsIntro
+            )
         }
         .settingsPageStyle()
     }
@@ -105,12 +136,7 @@ struct FeatureHubView: View {
                 }
                 .disabled(runtime.availableCount == AppFeature.allCases.count)
                 Button(strings.featureHubUninstallAll) {
-                    Task { @MainActor in
-                        for feature in AppFeature.allCases
-                        where uninstallGuard.canSetAvailability(of: feature, to: false) {
-                            _ = await runtime.setAvailableAsync(feature, false)
-                        }
-                    }
+                    showingUninstallAllConfirm = true
                 }
                 .disabled(runtime.availableCount == 0 || !uninstallGuard.canUninstallAll)
             }

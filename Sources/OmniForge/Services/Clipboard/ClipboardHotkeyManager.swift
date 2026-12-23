@@ -18,7 +18,7 @@ extension KeyboardShortcuts.Name {
 final class ClipboardHotkeyManager: ObservableObject {
     private let userDefaults: UserDefaults
     private var clipboardHandler: (() -> Void)?
-    private var isClipboardListening = false
+    private(set) var isClipboardListening = false
     private var hasRegisteredClipboardOnKeyUpHandler = false
 
     @Published var hotkey: HotkeyDefinition {
@@ -31,7 +31,6 @@ final class ClipboardHotkeyManager: ObservableObject {
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
         self.hotkey = ClipboardHotkeyManager.loadHotkey(from: userDefaults)
-        applyClipboardHotkeyToKeyboardShortcuts()
     }
 
     deinit {
@@ -40,7 +39,14 @@ final class ClipboardHotkeyManager: ObservableObject {
 
     func startListening(handler: @escaping () -> Void) {
         self.clipboardHandler = handler
+        resumeListening()
+    }
+
+    /// 恢复监听并向系统注册全局热键（需此前已通过 `startListening(handler:)` 接线）。
+    func resumeListening() {
+        guard clipboardHandler != nil else { return }
         isClipboardListening = true
+        applyClipboardHotkeyToKeyboardShortcuts()
         guard !hasRegisteredClipboardOnKeyUpHandler else { return }
 
         KeyboardShortcuts.onKeyUp(for: .clipboardHistoryHotkey) { [weak self] in
@@ -50,14 +56,23 @@ final class ClipboardHotkeyManager: ObservableObject {
         hasRegisteredClipboardOnKeyUpHandler = true
     }
 
+    /// 停用监听并彻底注销系统全局热键（保留 `clipboardHandler` 以便重新启用）。
     func stopListening() {
         isClipboardListening = false
+        KeyboardShortcuts.setShortcut(nil, for: .clipboardHistoryHotkey)
+    }
+
+    /// 彻底销毁回调引用并注销系统热键。
+    func teardown() {
         clipboardHandler = nil
+        stopListening()
     }
 
     func handleRecorderChange(_ shortcut: KeyboardShortcuts.Shortcut?) {
         guard let definition = HotkeyDefinition(shortcut: shortcut) else {
-            applyClipboardHotkeyToKeyboardShortcuts()
+            if isClipboardListening {
+                applyClipboardHotkeyToKeyboardShortcuts()
+            }
             return
         }
         hotkey = definition
@@ -66,7 +81,9 @@ final class ClipboardHotkeyManager: ObservableObject {
     private func persistHotkey() {
         userDefaults.set(hotkey.keyCode, forKey: UserDefaultsKeys.clipboardHotkeyKeyCode)
         userDefaults.set(hotkey.modifiers.rawValue, forKey: UserDefaultsKeys.clipboardHotkeyModifiers)
-        applyClipboardHotkeyToKeyboardShortcuts()
+        if isClipboardListening {
+            applyClipboardHotkeyToKeyboardShortcuts()
+        }
     }
 
     private func applyClipboardHotkeyToKeyboardShortcuts() {

@@ -154,6 +154,26 @@ struct HotkeyDefinition: Equatable, Codable {
         )
     }
 
+    /// 全局热键合法性校验：
+    /// - 拒绝纯修饰键与 Esc；
+    /// - 允许功能键 F1–F12（有无修饰键均可）；
+    /// - 其他普通按键必须至少包含 ⌘ / ⌃ / ⌥ 之一（拒绝单字母/空格或仅 ⇧+字母）。
+    static func isValidGlobalShortcut(keyCode: Int, modifiers: HotkeyModifiers) -> Bool {
+        if keyCode == Int(kVK_Escape) || isModifierKey(keyCode) {
+            return false
+        }
+        if functionKeyCodes.contains(keyCode) {
+            return true
+        }
+        return !modifiers.intersection([.command, .control, .option]).isEmpty
+    }
+
+    private static let functionKeyCodes: Set<Int> = [
+        Int(kVK_F1), Int(kVK_F2), Int(kVK_F3), Int(kVK_F4),
+        Int(kVK_F5), Int(kVK_F6), Int(kVK_F7), Int(kVK_F8),
+        Int(kVK_F9), Int(kVK_F10), Int(kVK_F11), Int(kVK_F12),
+    ]
+
     private static func isModifierKey(_ keyCode: Int) -> Bool {
         let modifierKeyCodes: Set<Int> = [
             Int(kVK_Command),

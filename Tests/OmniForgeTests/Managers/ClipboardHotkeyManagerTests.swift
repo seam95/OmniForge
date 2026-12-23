@@ -22,4 +22,28 @@ final class ClipboardHotkeyManagerTests: XCTestCase {
         let reloaded = ClipboardHotkeyManager(userDefaults: defaults)
         XCTAssertEqual(reloaded.hotkey, HotkeyDefinition(keyCode: Int(kVK_ANSI_C), modifiers: [.command]))
     }
+
+    func test_initDoesNotListenAndStopListeningDisablesWithoutLosingPersistence() {
+        let suite = "ClipboardHotkeyManagerTests_lifecycle"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+
+        let manager = ClipboardHotkeyManager(userDefaults: defaults)
+        XCTAssertFalse(manager.isClipboardListening)
+
+        manager.hotkey = HotkeyDefinition(keyCode: Int(kVK_ANSI_B), modifiers: [.command, .shift])
+        manager.startListening {}
+        XCTAssertTrue(manager.isClipboardListening)
+
+        manager.stopListening()
+        XCTAssertFalse(manager.isClipboardListening)
+        XCTAssertEqual(
+            manager.hotkey,
+            HotkeyDefinition(keyCode: Int(kVK_ANSI_B), modifiers: [.command, .shift]),
+            "停止监听应释放全局热键但保留持久化配置"
+        )
+
+        manager.resumeListening()
+        XCTAssertTrue(manager.isClipboardListening)
+    }
 }

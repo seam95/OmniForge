@@ -17,19 +17,13 @@ final class SettingsToolbarTabTests: XCTestCase {
     }
 
     func test_visibleSections_groupsSettingsTabsByFeatureGroup() {
-        // 分区顺序 = FeatureGroup 声明序 = 使用形态分层：
-        // 热键直达 → 参数配置 → 面板浏览 → 动作工具。
+        // 设置侧栏收拢为 3 大类：效率与文本 / 系统与操控 / AI 工具。
         XCTAssertEqual(
             SettingsToolbarTab.visibleSections(isAvailable: { _ in true }),
             [
-                SettingsSidebarSection(group: .clipboard, tabs: [.clipboard]),
-                SettingsSidebarSection(group: .ai, tabs: [.promptOptimizer]),
-                SettingsSidebarSection(group: .productivity, tabs: [.shelf, .translation]),
-                SettingsSidebarSection(group: .capture, tabs: [.screenshot]),
-                SettingsSidebarSection(group: .input, tabs: [.inputMethod]),
-                SettingsSidebarSection(group: .mouse, tabs: [.mouse, .rightClick]),
-                SettingsSidebarSection(group: .monitor, tabs: [.performance, .tokenUsage]),
-                SettingsSidebarSection(group: .energy, tabs: [.keepAwake]),
+                SettingsSidebarSection(group: .productivity, tabs: [.clipboard, .shelf, .screenshot, .inputMethod]),
+                SettingsSidebarSection(group: .system, tabs: [.performance, .mouse, .rightClick, .keepAwake]),
+                SettingsSidebarSection(group: .ai, tabs: [.tokenUsage, .promptOptimizer, .translation]),
             ]
         )
     }
@@ -38,7 +32,7 @@ final class SettingsToolbarTabTests: XCTestCase {
         XCTAssertEqual(
             SettingsToolbarTab.visibleSections(isAvailable: { $0 == .systemMonitor }),
             [
-                SettingsSidebarSection(group: .monitor, tabs: [.performance]),
+                SettingsSidebarSection(group: .system, tabs: [.performance]),
             ]
         )
 

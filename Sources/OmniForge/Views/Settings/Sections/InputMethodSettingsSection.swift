@@ -33,7 +33,6 @@ struct InputMethodSettingsSection: View {
                 }
             }
         }
-        .disabled(!isEnabled)
         .onAppear { state.refreshInputSources() }
     }
 

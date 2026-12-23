@@ -58,9 +58,14 @@ final class KeepAwakeHotkeyRecorderState: ObservableObject {
             return false
         }
 
+        let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+        guard HotkeyDefinition.isValidGlobalShortcut(keyCode: keyCode, modifiers: modifiers) else {
+            return false
+        }
+
         let definition = HotkeyDefinition(
             keyCode: keyCode,
-            modifiers: HotkeyModifiers(eventFlags: event.modifierFlags)
+            modifiers: modifiers
         )
         hotkey = definition
         phase = .idle
@@ -91,9 +96,11 @@ struct KeepAwakeHotkeyRecorderView: View {
             }
             .buttonStyle(.bordered)
         }
-        .background(KeepAwakeLocalKeyMonitor(isActive: phase == .recording) { event in
+        .background(KeepAwakeLocalKeyMonitor(isActive: phase == .recording, onKey: { event in
             _ = state.consume(event)
-        })
+        }, onCancel: {
+            state.cancel()
+        }))
     }
 
     private var phase: KeepAwakeHotkeyRecorderPhase { state.phase }
@@ -103,19 +110,22 @@ struct KeepAwakeHotkeyRecorderView: View {
     }
 }
 
-/// 仅在录制时安装本地 keyDown monitor；不注册全局热键。
+/// 仅在录制时安装本地 keyDown monitor 并暂停全局热键；不注册全局热键。
 private struct KeepAwakeLocalKeyMonitor: NSViewRepresentable {
     let isActive: Bool
     let onKey: (NSEvent) -> Void
+    let onCancel: () -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         context.coordinator.parent = self
+        context.coordinator.hostView = view
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.hostView = nsView
         context.coordinator.setActive(isActive)
     }
 
@@ -123,30 +133,91 @@ private struct KeepAwakeLocalKeyMonitor: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
+    @MainActor
     final class Coordinator {
         var parent: KeepAwakeLocalKeyMonitor
-        private var monitor: Any?
+        weak var hostView: NSView?
+        private var keyMonitor: Any?
+        private var clickMonitor: Any?
+        private var resignObserver: NSObjectProtocol?
+        private var registeredRecording = false
 
         init(parent: KeepAwakeLocalKeyMonitor) {
             self.parent = parent
         }
 
         deinit {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+            }
+            if let clickMonitor {
+                NSEvent.removeMonitor(clickMonitor)
+            }
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+            }
+            if registeredRecording {
+                Task { @MainActor in
+                    HotkeyRecordingCoordinator.shared.endRecording()
+                }
             }
         }
 
         func setActive(_ active: Bool) {
             if active {
-                guard monitor == nil else { return }
-                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    self?.parent.onKey(event)
-                    return nil
+                if !registeredRecording {
+                    registeredRecording = true
+                    HotkeyRecordingCoordinator.shared.beginRecording()
                 }
-            } else if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
+                if keyMonitor == nil {
+                    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        self?.parent.onKey(event)
+                        return nil
+                    }
+                }
+                if clickMonitor == nil {
+                    clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                        guard let self else { return event }
+                        if let view = self.hostView,
+                           let window = view.window,
+                           event.window === window {
+                            let point = view.convert(event.locationInWindow, from: nil)
+                            if view.bounds.contains(point) {
+                                return event
+                            }
+                        }
+                        self.parent.onCancel()
+                        return event
+                    }
+                }
+                if resignObserver == nil {
+                    resignObserver = NotificationCenter.default.addObserver(
+                        forName: NSWindow.didResignKeyNotification,
+                        object: hostView?.window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.parent.onCancel()
+                        }
+                    }
+                }
+            } else {
+                if let keyMonitor {
+                    NSEvent.removeMonitor(keyMonitor)
+                    self.keyMonitor = nil
+                }
+                if let clickMonitor {
+                    NSEvent.removeMonitor(clickMonitor)
+                    self.clickMonitor = nil
+                }
+                if let resignObserver {
+                    NotificationCenter.default.removeObserver(resignObserver)
+                    self.resignObserver = nil
+                }
+                if registeredRecording {
+                    registeredRecording = false
+                    HotkeyRecordingCoordinator.shared.endRecording()
+                }
             }
         }
     }

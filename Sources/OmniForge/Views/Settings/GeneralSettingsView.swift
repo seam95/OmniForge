@@ -3,9 +3,10 @@ import SwiftUI
 
 @MainActor
 struct GeneralSettingsView: View {
-    let state: AppState
+    @ObservedObject var state: AppState
     @ObservedObject private var appearance: AppearanceSettings
     @ObservedObject private var updateManager: UpdateManager
+    @AppStorage(UserDefaultsKeys.menuBarIconVisible) private var menuBarIconVisible = true
     let onCheckForUpdates: @MainActor () -> Void
 
     @MainActor
@@ -32,7 +33,7 @@ struct GeneralSettingsView: View {
         Form {
             Section(state.l10n.s.settingsGeneralSection) {
                 Picker(state.l10n.s.settingsLanguage, selection: Binding(
-                    get: { state.l10n.language == .systemDefault ? "" : state.l10n.language.rawValue },
+                    get: { state.l10n.selectionTag },
                     set: { newValue in
                         if newValue.isEmpty {
                             state.l10n.setLanguage(nil)
@@ -88,13 +89,9 @@ struct GeneralSettingsView: View {
                 .accessibilityIdentifier(SettingsAccessibilityID.generalHideDockIcon.rawValue)
 
                 Toggle(isOn: Binding(
-                    get: {
-                        UserDefaults.standard.object(forKey: UserDefaultsKeys.menuBarIconVisible) == nil
-                            ? true
-                            : UserDefaults.standard.bool(forKey: UserDefaultsKeys.menuBarIconVisible)
-                    },
+                    get: { menuBarIconVisible },
                     set: { value in
-                        UserDefaults.standard.set(value, forKey: UserDefaultsKeys.menuBarIconVisible)
+                        menuBarIconVisible = value
                         // 总开关开启即要图标：清掉性能页冲突的「有指标时隐藏主图标」，
                         // 避免该开关残留为「开着却不生效」的迷惑状态。
                         if value, state.monitorPreferences?.configuration.hideMainIconWithMetrics == true {
