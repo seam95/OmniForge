@@ -176,6 +176,16 @@ class FakeUsageStore: UsageStoring {
                 conversationCount: max(0, current.conversationCount + delta.conversationCount)
             ))
         }
+        for item in commit.crossSourceGuardedDeltas {
+            guard seenKeys.insert(item.guardKey).inserted else { continue }
+            seenKeys.formUnion(item.additionalSeenKeys)
+            let current = loadBucket(item.delta.key) ?? .empty(item.delta.key)
+            upsertBucket(UsageBucketState(
+                key: item.delta.key,
+                usage: current.usage.clampedAdding(item.delta.usage),
+                conversationCount: max(0, current.conversationCount + item.delta.conversationCount)
+            ))
+        }
         for (path, cursor) in commit.cursors {
             cursors[path] = cursor
         }
@@ -220,6 +230,7 @@ final class FakeUsageCollector: UsageCollecting {
     let provider: TokenUsageProvider
     private(set) var startCount = 0
     private(set) var stopCount = 0
+    var hasCompletedBackfill = true
     var onUsageDidChange: ((TokenUsageProvider) -> Void)?
     var onBackfillStateChange: ((Bool) -> Void)?
 

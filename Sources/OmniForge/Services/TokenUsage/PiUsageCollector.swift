@@ -29,19 +29,21 @@ class PiUsageCollector: JSONLUsageCollectorBase {
     var namespace: String { provider.rawValue }
 
     /// 是否跳过经 Magpie 网关转发的记录（防止与 MagpieUsageCollector 双计）。
-    private let skipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
+    private var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
 
     init(
         store: UsageStoring,
         sessionsDirectory: URL = PiUsageCollector.defaultSessionsDirectory,
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
-        self.skipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: .pi,
             store: store,
@@ -58,13 +60,14 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         sessionsDirectory: URL,
         store: UsageStoring,
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
-        self.skipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: provider,
             store: store,
@@ -106,9 +109,19 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         scan: ScanContext
     ) -> JSONLCursor? {
         // 增量续读时 session 头/model_change 都在消费偏移之下：
-        // 模型取游标持久化值，会话 id 先按路径推导（全量读到 header 时以头部 id 为准）。
+        // 仅在未重置（inode 一致且 offset <= size）时从游标恢复模型与上游 provider。
+        let isStreamStart: Bool = {
+            guard let previous,
+                  let attrs = try? fileManager.attributesOfItem(atPath: file.path),
+                  let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+                return true
+            }
+            return previous.inode != inode || previous.offset > size
+        }()
         var state = FileScanState(
-            model: previous?.model,
+            model: isStreamStart ? nil : previous?.model,
+            messageProvider: isStreamStart ? nil : previous?.upstreamProvider,
             sessionID: PiUsageProcessing.derivedSessionID(from: file)
         )
         guard let cursor = JSONLStreamReader.forEachLine(
@@ -121,7 +134,12 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         ) else {
             return nil
         }
-        return JSONLCursor(inode: cursor.inode, offset: cursor.offset, model: state.model)
+        return JSONLCursor(
+            inode: cursor.inode,
+            offset: cursor.offset,
+            model: state.model,
+            upstreamProvider: state.messageProvider
+        )
     }
 
     /// 单行处理：坏行跳过；只触碰已声明的身份/模型/用量字段（隐私最小化）。
@@ -152,9 +170,8 @@ class PiUsageCollector: JSONLUsageCollectorBase {
         case "model_change":
             if let change = PiUsageProcessing.modelChange(from: record) {
                 state.model = change.model
-                if let provider = change.provider {
-                    state.messageProvider = provider
-                }
+                // 直接覆盖（含切回直连且 provider 为 nil 的情况），避免残留旧 magpie* 导致后续漏计。
+                state.messageProvider = change.provider
             }
         case "message":
             ingest(record, file: file, state: &state, scan: scan)

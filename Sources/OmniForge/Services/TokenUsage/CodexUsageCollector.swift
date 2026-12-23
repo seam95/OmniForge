@@ -59,7 +59,8 @@ final class CodexUsageCollector: UsageCollecting {
     private let store: UsageStoring
     private let sessionsDirectory: URL
     private let archivedDirectory: URL
-    private let skipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
+    private var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
     private let fileManager: FileManager
     private let scheduler: RepeatingScheduling
     private let watcher: DirectoryWatching
@@ -78,6 +79,7 @@ final class CodexUsageCollector: UsageCollecting {
         sessionsDirectory: URL = CodexUsageCollector.defaultSessionsDirectory(),
         archivedDirectory: URL = CodexUsageCollector.defaultArchivedDirectory(),
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
@@ -86,7 +88,7 @@ final class CodexUsageCollector: UsageCollecting {
         self.store = store
         self.sessionsDirectory = sessionsDirectory
         self.archivedDirectory = archivedDirectory
-        self.skipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         self.fileManager = fileManager
         self.scheduler = scheduler
         self.watcher = watcher
@@ -238,7 +240,13 @@ final class CodexUsageCollector: UsageCollecting {
                     continue
                 }
                 let decoded = ZstdFrameDecoder.decodeIncrement(data, maxDecodedBytes: 128 * 1024 * 1024)
-                guard !decoded.text.isEmpty else { continue }
+                if decoded.text.isEmpty {
+                    // 合法但解压为空的归档正常记录指纹，避免每 5 分钟重复解压空文件。
+                    if let signature, !decoded.stoppedOnError {
+                        pendingSignatures[fileURL.path] = signature
+                    }
+                    continue
+                }
                 var state = FileScanState(
                     model: "",
                     sessionID: Self.sessionIDFromPath(fileURL),
@@ -263,33 +271,43 @@ final class CodexUsageCollector: UsageCollecting {
             }
 
             let cursor = cursors[fileURL.path]
-            guard let outcome = JSONLStreamReader.read(
-                fileURL: fileURL,
-                previous: cursor,
-                fileManager: fileManager
-            ) else { continue }
-            // 模型状态跨扫描恢复：turn_context / session_meta 通常在文件头部，增量
-            // 扫描只读游标之后的新行（token_count 不带模型名），不恢复会把整段
-            // 增量归入 unknown 桶。游标里存的是 currentModel 终态（含回退链）。
+            let isStreamStart: Bool = {
+                guard let cursor,
+                      let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+                      let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+                      let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+                    return true
+                }
+                return cursor.inode != inode || cursor.offset > size
+            }()
+            // 模型与上游 provider 状态跨扫描恢复：turn_context / session_meta 在文件头部，
+            // 增量续读只读游标之后的新行，不恢复会丢模型归属或令 skipMagpieProxied 失效。
             var state = FileScanState(
-                model: cursor?.model ?? "",
+                model: isStreamStart ? "" : (cursor?.model ?? ""),
+                fallbackModel: isStreamStart ? nil : cursor?.upstreamProvider,
                 sessionID: Self.sessionIDFromPath(fileURL),
                 filePath: fileURL.path,
-                isStreamStart: cursor == nil || outcome.reset
+                isStreamStart: isStreamStart
             )
-            for line in outcome.lines {
-                processLine(
-                    line,
-                    decoder: decoder,
-                    aggregator: aggregator,
-                    seen: &seen,
-                    newSeen: &newSeen,
-                    state: &state,
-                    latestRateLimit: &latestRateLimit
-                )
-            }
-            var updatedCursor = outcome.cursor
+            guard let rawCursor = JSONLStreamReader.forEachLine(
+                fileURL: fileURL,
+                previous: cursor,
+                fileManager: fileManager,
+                consume: { line in
+                    processLine(
+                        line,
+                        decoder: decoder,
+                        aggregator: aggregator,
+                        seen: &seen,
+                        newSeen: &newSeen,
+                        state: &state,
+                        latestRateLimit: &latestRateLimit
+                    )
+                }
+            ) else { continue }
+            var updatedCursor = rawCursor
             updatedCursor.model = state.currentModel == CodexUsageProcessing.defaultModel ? nil : state.currentModel
+            updatedCursor.upstreamProvider = state.fallbackModel
             cursors[fileURL.path] = updatedCursor
             commit.cursors[fileURL.path] = updatedCursor
         }

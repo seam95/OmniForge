@@ -386,14 +386,4 @@ enum AntigravityUsageProcessing {
         guard let value else { return 0 }
         return Int(clamping: value)
     }
-
-    /// 十六列求和防溢出（坏数据只影响计数上限，不触发运行时陷阱）。
-    private static func safeAdd(_ lhs: Int, _ rhs: Int) -> Int {
-        let (result, overflow) = lhs.addingReportingOverflow(rhs)
-        return overflow ? Int.max : result
-    }
-
-    private static func safeAdd(_ a: Int, _ b: Int, _ c: Int) -> Int {
-        safeAdd(safeAdd(a, b), c)
-    }
 }

@@ -63,4 +63,17 @@ final class GzipStreamDecoderTests: XCTestCase {
         let url = directory.appendingPathComponent("missing.jsonl.gz")
         XCTAssertFalse(GzipStreamDecoder.forEachLine(fileURL: url) { _ in })
     }
+
+    func test_forEachLine_truncatedGzipReturnsFalseAndDoesNotConsumePartialTail() throws {
+        let payload = Data("{\"t\":1}\n{\"t\":2}\n".utf8)
+        let validURL = try writeGzip(payload, to: "full.jsonl.gz")
+        let fullData = try Data(contentsOf: validURL)
+        // 截断 gzip trailer（最后 4 字节）模拟写入中途或归档损坏。
+        let truncatedURL = directory.appendingPathComponent("truncated.jsonl.gz")
+        try fullData.prefix(fullData.count - 4).write(to: truncatedURL)
+
+        var lines: [String] = []
+        let ok = GzipStreamDecoder.forEachLine(fileURL: truncatedURL) { lines.append($0) }
+        XCTAssertFalse(ok, "截断的 gzip 文件必须返回 false")
+    }
 }

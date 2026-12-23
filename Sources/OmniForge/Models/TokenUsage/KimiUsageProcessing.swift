@@ -137,8 +137,9 @@ enum KimiUsageProcessing {
         let output: Int
         if let rawInput = usage.inputTokens {
             if let folded = usage.cachedTokensFromDetails {
-                input = max(0, rawInput - folded)
-                cached = folded
+                let safeFolded = max(0, folded)
+                input = max(0, rawInput - safeFolded)
+                cached = safeFolded
                 creation = 0
             } else {
                 input = max(0, rawInput)

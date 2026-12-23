@@ -13,6 +13,28 @@ enum MagpiePresence {
             .appendingPathComponent(".config/magpie", isDirectory: true)
     }
 
+    private static let activeCacheLock = NSLock()
+    private static var activeCache: (timestamp: TimeInterval, value: Bool)?
+    private static let activeCacheTTL: TimeInterval = 30
+
+    static func isActiveCached(
+        ttl: TimeInterval = activeCacheTTL,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        activeCacheLock.lock()
+        if let cached = activeCache, now - cached.timestamp >= 0, now - cached.timestamp < ttl {
+            let value = cached.value
+            activeCacheLock.unlock()
+            return value
+        }
+        activeCacheLock.unlock()
+        let active = isActive()
+        activeCacheLock.lock()
+        activeCache = (now, active)
+        activeCacheLock.unlock()
+        return active
+    }
+
     static func isActive(
         configDirectory: URL = defaultConfigDirectory(),
         fileManager: FileManager = .default
@@ -82,10 +104,11 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
 
     override var seenKeyPrefixes: [String] { ["magpie:", "xsrc:"] }
 
-    override func performScan() {
+    @discardableResult
+    override func performScan() -> Bool {
         let archiveFiles = enumerateArchiveFiles()
         let liveFile = fileManager.fileExists(atPath: liveUsageURL.path) ? liveUsageURL : nil
-        guard !archiveFiles.isEmpty || liveFile != nil else { return }
+        guard !archiveFiles.isEmpty || liveFile != nil else { return true }
 
         loadPersistedSignaturesIfNeeded()
         let cursors = store.loadCursors()
@@ -110,7 +133,7 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
             }
         }
 
-        guard !changedArchives.isEmpty || liveNeedsScan else { return }
+        guard !changedArchives.isEmpty || liveNeedsScan else { return true }
 
         let scan = ScanContext(
             provider: .magpie,
@@ -149,6 +172,7 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
         }
 
         commit.bucketDeltas = scan.aggregator.drainDeltas()
+        commit.crossSourceGuardedDeltas = scan.drainCrossSourceGuardedDeltas()
         commit.newSeenKeys = scan.drainNewSeen()
         commit.seenAt = Date()
         if !pendingSignatures.isEmpty {
@@ -156,22 +180,26 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
         }
 
         guard !commit.bucketDeltas.isEmpty
+            || !commit.crossSourceGuardedDeltas.isEmpty
             || !commit.newSeenKeys.isEmpty
             || !commit.cursors.isEmpty
             || !pendingSignatures.isEmpty else {
-            return
+            return true
         }
 
         do {
             try store.commitScan(commit)
             archiveSignatures.merge(pendingSignatures) { _, latest in latest }
+            return true
         } catch {
             print("[MagpieUsageCollector] commitScan failed, will retry next scan: \(error)")
+            return false
         }
     }
 
     private func processRecordLine(_ line: String, decoder: JSONDecoder, scan: ScanContext) {
-        guard !line.isEmpty, line.contains("\"in\"") else { return }
+        // 不再硬编码要求 "\"in\""：若日志对零值 inTokens 使用 omitempty 省略（纯缓存命中），仍须正常入账。
+        guard line.first == "{", line.contains("\"t\"") else { return }
         guard let record = try? decoder.decode(MagpieUsageRecord.self, from: Data(line.utf8)) else {
             return
         }
@@ -194,13 +222,10 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
             from: record,
             attributedProvider: targetProvider
         )
-        // 若同一 response_id 已被客户端直连极偶然提前登记，则跳过避免双计。
-        if let responseKey = crossSourceKeys.first(where: { $0.hasPrefix("xsrc:resp:") }),
-           scan.isSeen(responseKey) {
+        let responseKey = crossSourceKeys.first { $0.hasPrefix("xsrc:resp:") }
+        let extraKeys = crossSourceKeys.filter { $0 != responseKey }
+        if let responseKey, scan.isSeen(responseKey) {
             return
-        }
-        for key in crossSourceKeys {
-            _ = scan.markSeen(key)
         }
 
         let conversationDelta: Int
@@ -209,6 +234,23 @@ final class MagpieUsageCollector: JSONLUsageCollectorBase {
             conversationDelta = scan.markSeen(sessionMarker) ? 1 : 0
         } else {
             conversationDelta = 0
+        }
+
+        if let responseKey {
+            // 事务内原子判重 xsrc:resp: 后再累加，消除与直连采集器并发扫描时的 TOCTOU 双计。
+            scan.ingestCrossSourceGuarded(
+                guardKey: responseKey,
+                additionalSeenKeys: extraKeys,
+                usage: usage,
+                conversationDelta: conversationDelta,
+                model: model,
+                bucketStart: bucketStart,
+                overrideProvider: targetProvider
+            )
+            return
+        }
+        for key in extraKeys {
+            _ = scan.markSeen(key)
         }
 
         scan.ingest(

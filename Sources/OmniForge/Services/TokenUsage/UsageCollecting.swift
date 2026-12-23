@@ -14,7 +14,13 @@ protocol UsageCollecting: AnyObject {
     var onUsageDidChange: ((TokenUsageProvider) -> Void)? { get set }
     /// 回填状态首尾标记（主线程）。
     var onBackfillStateChange: ((Bool) -> Void)? { get set }
+    /// 是否已完成至少一轮成功的回填扫描（用于区分回填失败配对结束与可放行直连采集器）。
+    var hasCompletedBackfill: Bool { get }
 
     func start()
     func stop()
+}
+
+extension UsageCollecting {
+    var hasCompletedBackfill: Bool { true }
 }

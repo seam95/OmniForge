@@ -161,7 +161,7 @@ final class SVGPathShapeTests: XCTestCase {
     /// 暂无矢量 logo、按设计以品牌色底板呈现的供应商（与 TokenUsageProviderLogoAssets 对齐）。
     /// 后续补齐矢量图后此处断言会提醒同步移出白名单。
     private static let providersWithoutVectorLogo: Set<TokenUsageProvider> = [
-        .workbuddy, .pi, .omp, .copilot,
+        .workbuddy, .pi, .omp, .copilot, .magpie,
     ]
 
     func test_allProvidersHaveParseableBrandLogo() {

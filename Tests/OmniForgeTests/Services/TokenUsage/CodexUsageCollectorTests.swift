@@ -608,8 +608,140 @@ final class CodexUsageCollectorTests: XCTestCase {
         filtered.stop()
     }
 
+    func test_incrementalScan_preservesMagpieUpstreamProvider() throws {
+        let sessionID = "55555555-2222-3333-4444-555555555555"
+        let contents1 = readLines([
+            sessionMetaLine(id: sessionID, provider: "magpie-codex"),
+            turnContextLine(model: "gpt-5-codex"),
+            tokenCountLine(
+                last: usageDict(input: 100, output: 10, total: 110),
+                total: usageDict(input: 100, output: 10, total: 110)
+            ),
+        ])
+        let file = try writeRollout(
+            sessionsDir,
+            name: "rollout-2026-08-22-\(sessionID).jsonl",
+            contents: contents1
+        )
+        let filtered = CodexUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            archivedDirectory: archivedDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        let watcher2 = FakeDirectoryWatcher()
+        filtered.stop()
+        let filteredWithWatcher = CodexUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            archivedDirectory: archivedDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: watcher2
+        )
+        filteredWithWatcher.start()
+        filteredWithWatcher.waitForIdle()
+        pumpUntil { filteredWithWatcher.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 0)
+        XCTAssertEqual(store.cursors[file.standardizedFileURL.path]?.upstreamProvider, "magpie-codex")
+
+        try appendText(readLines([
+            tokenCountLine(
+                last: usageDict(input: 40, output: 5, total: 45),
+                total: usageDict(input: 140, output: 15, total: 155),
+                timestamp: "2026-08-22T01:56:00Z"
+            ),
+        ]), to: file)
+        watcher2.simulateChange()
+        filteredWithWatcher.waitForIdle()
+        pumpUntil { filteredWithWatcher.scanCount == 2 }
+        XCTAssertEqual(store.totalTokens(), 0, "增量续读必须保留 magpie-codex 上游 provider 并继续跳过")
+        filteredWithWatcher.stop()
+    }
+
+    func test_truncatedRewriteToDirectSession_clearsOldMagpieUpstreamProvider() throws {
+        let sessionID = "66666666-2222-3333-4444-555555555555"
+        let padding = String(repeating: " ", count: 200)
+        let contents1 = readLines([
+            sessionMetaLine(id: sessionID, provider: "magpie-codex") + padding,
+            turnContextLine(model: "gpt-5-codex"),
+            tokenCountLine(
+                last: usageDict(input: 100, output: 10, total: 110),
+                total: usageDict(input: 100, output: 10, total: 110)
+            ),
+        ])
+        let watcher2 = FakeDirectoryWatcher()
+        let filtered = CodexUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            archivedDirectory: archivedDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: watcher2
+        )
+        let file = try writeRollout(
+            sessionsDir,
+            name: "rollout-2026-08-22-\(sessionID).jsonl",
+            contents: contents1
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 0)
+        XCTAssertEqual(store.cursors[file.standardizedFileURL.path]?.upstreamProvider, "magpie-codex")
+
+        // 同路径截断重写为更短的直连会话（无 session_meta），不得残留旧 magpie-codex。
+        let contents2 = readLines([
+            turnContextLine(model: "gpt-5-codex"),
+            tokenCountLine(
+                last: usageDict(input: 30, output: 5, total: 35),
+                total: usageDict(input: 30, output: 5, total: 35),
+                timestamp: "2026-08-22T01:58:00Z"
+            ),
+        ])
+        XCTAssertLessThan(contents2.utf8.count, contents1.utf8.count)
+        try Data(contents2.utf8).write(to: file)
+        watcher2.simulateChange()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 2 }
+        XCTAssertEqual(store.totalTokens(), 35, "截断重读必须清空旧 upstreamProvider，直连记录正常入账")
+        XCTAssertNil(store.cursors[file.standardizedFileURL.path]?.upstreamProvider)
+        filtered.stop()
+    }
+
+    func test_zstRollout_toleratesInvalidUTF8AndRecordsSignatureForEmptyArchive() throws {
+        let sessionID = "77777777-2222-3333-4444-555555555555"
+        let validLine = readLines([
+            sessionMetaLine(id: sessionID),
+            turnContextLine(model: "gpt-5.2-codex"),
+            tokenCountLine(
+                last: usageDict(input: 60, output: 10, total: 70),
+                total: usageDict(input: 60, output: 10, total: 70)
+            ),
+        ])
+        var rawBytes = Data([0xFF, 0xFE, UInt8(ascii: "\n")])
+        rawBytes.append(Data(validLine.utf8))
+        let zstURL = archivedDir.appendingPathComponent("rollout-2026-08-22-\(sessionID).jsonl.zst")
+        try zstdCompress(rawBytes).write(to: zstURL)
+
+        let emptyZstURL = archivedDir.appendingPathComponent("rollout-2026-08-22-empty.jsonl.zst")
+        try zstdCompress(Data()).write(to: emptyZstURL)
+
+        collector.start()
+        collector.waitForIdle()
+        pumpUntil { self.collector.scanCount == 1 }
+
+        XCTAssertEqual(store.totalTokens(), 70, "含非法 UTF-8 字节的 zst 归档仍可容错解码有效行")
+        XCTAssertNotNil(store.loadFileSignatures(provider: .codex)[emptyZstURL.standardizedFileURL.path], "合法空 zst 应记录指纹避免重复解压")
+    }
+
     private func zstdCompress(_ text: String) -> Data {
-        let input = Data(text.utf8)
+        zstdCompress(Data(text.utf8))
+    }
+
+    private func zstdCompress(_ input: Data) -> Data {
         let bound = ZSTD_compressBound(input.count)
         var output = [UInt8](repeating: 0, count: bound)
         let written: Int = input.withUnsafeBytes { source in

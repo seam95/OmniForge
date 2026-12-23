@@ -389,10 +389,14 @@ final class GRDBUsageStore: UsageStoring {
         let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_seen") ?? 0
         let excess = count - maxSeenKeys
         guard excess > 0 else { return }
+        // 保护长期跨源互斥键与会话计数标记不被普通消息键挤出淘汰。
         try db.execute(
             sql: """
             DELETE FROM message_seen WHERE key IN (
-                SELECT key FROM message_seen ORDER BY seen_at ASC, key ASC LIMIT ?
+                SELECT key FROM message_seen
+                WHERE key NOT LIKE 'xsrc:%' AND key NOT LIKE '%:session%'
+                ORDER BY seen_at ASC, key ASC
+                LIMIT ?
             )
             """,
             arguments: [excess]
@@ -405,14 +409,15 @@ final class GRDBUsageStore: UsageStoring {
         guard let databaseQueue else { return [:] }
         do {
             let rows = try databaseQueue.read { db in
-                try Row.fetchAll(db, sql: "SELECT path, inode, offset, model FROM file_cursors")
+                try Row.fetchAll(db, sql: "SELECT path, inode, offset, model, upstream_provider FROM file_cursors")
             }
             var cursors: [String: JSONLCursor] = [:]
             for row in rows {
                 cursors[row["path"] as String] = JSONLCursor(
                     inode: UInt64(row["inode"] as Int64),
                     offset: UInt64(row["offset"] as Int64),
-                    model: row["model"] as? String
+                    model: row["model"] as? String,
+                    upstreamProvider: row["upstream_provider"] as? String
                 )
             }
             return cursors
@@ -428,9 +433,10 @@ final class GRDBUsageStore: UsageStoring {
             try databaseQueue.write { db in
                 try db.execute(
                     sql: """
-                    INSERT OR REPLACE INTO file_cursors (path, inode, offset, model) VALUES (?, ?, ?, ?)
+                    INSERT OR REPLACE INTO file_cursors (path, inode, offset, model, upstream_provider)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    arguments: [path, Int64(cursor.inode), Int64(cursor.offset), cursor.model]
+                    arguments: [path, Int64(cursor.inode), Int64(cursor.offset), cursor.model, cursor.upstreamProvider]
                 )
             }
         } catch {
@@ -577,41 +583,45 @@ final class GRDBUsageStore: UsageStoring {
                 try Self.insertBucket(state, in: db)
             }
             for delta in commit.bucketDeltas {
-                let row = try Row.fetchOne(
-                    db,
-                    sql: """
-                    SELECT * FROM usage_buckets
-                    WHERE provider = ? AND model = ? AND bucket_start = ?
-                    """,
-                    arguments: [
-                        delta.key.provider.rawValue,
-                        delta.key.model,
-                        delta.key.bucketStart.timeIntervalSince1970,
-                    ]
+                try Self.applyBucketDelta(delta, in: db)
+            }
+            var wroteSeenKey = false
+            for item in commit.crossSourceGuardedDeltas {
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO message_seen (key, seen_at) VALUES (?, ?)",
+                    arguments: [item.guardKey, commit.seenAt.timeIntervalSince1970]
                 )
-                let current = row.map(Self.makeBucketState) ?? .empty(delta.key)
-                let merged = UsageBucketState(
-                    key: delta.key,
-                    usage: current.usage.clampedAdding(delta.usage),
-                    conversationCount: max(0, current.conversationCount + delta.conversationCount)
-                )
-                try Self.insertBucket(merged, in: db)
+                guard db.changesCount == 1 else { continue }
+                wroteSeenKey = true
+                for extraKey in item.additionalSeenKeys {
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO message_seen (key, seen_at) VALUES (?, ?)",
+                        arguments: [extraKey, commit.seenAt.timeIntervalSince1970]
+                    )
+                }
+                try Self.applyBucketDelta(item.delta, in: db)
             }
             for (path, cursor) in commit.cursors {
                 try db.execute(
                     sql: """
-                    INSERT OR REPLACE INTO file_cursors (path, inode, offset, model) VALUES (?, ?, ?, ?)
+                    INSERT OR REPLACE INTO file_cursors (path, inode, offset, model, upstream_provider)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    arguments: [path, Int64(cursor.inode), Int64(cursor.offset), cursor.model]
+                    arguments: [path, Int64(cursor.inode), Int64(cursor.offset), cursor.model, cursor.upstreamProvider]
                 )
             }
-            for key in commit.newSeenKeys {
-                try db.execute(
-                    sql: "INSERT OR REPLACE INTO message_seen (key, seen_at) VALUES (?, ?)",
-                    arguments: [key, commit.seenAt.timeIntervalSince1970]
-                )
+            if !commit.newSeenKeys.isEmpty {
+                wroteSeenKey = true
+                for key in commit.newSeenKeys {
+                    try db.execute(
+                        sql: "INSERT OR REPLACE INTO message_seen (key, seen_at) VALUES (?, ?)",
+                        arguments: [key, commit.seenAt.timeIntervalSince1970]
+                    )
+                }
             }
-            try trimSeenKeys(db)
+            if wroteSeenKey {
+                try trimSeenKeys(db)
+            }
             for (provider, entries) in commit.messageStateUpdates {
                 let now = Date().timeIntervalSince1970
                 for (key, payload) in entries {
@@ -628,6 +638,28 @@ final class GRDBUsageStore: UsageStoring {
                 try Self.insertFileSignatures(signatures, provider: provider, in: db)
             }
         }
+    }
+
+    private static func applyBucketDelta(_ delta: UsageBucketState, in db: Database) throws {
+        let row = try Row.fetchOne(
+            db,
+            sql: """
+            SELECT * FROM usage_buckets
+            WHERE provider = ? AND model = ? AND bucket_start = ?
+            """,
+            arguments: [
+                delta.key.provider.rawValue,
+                delta.key.model,
+                delta.key.bucketStart.timeIntervalSince1970,
+            ]
+        )
+        let current = row.map(Self.makeBucketState) ?? .empty(delta.key)
+        let merged = UsageBucketState(
+            key: delta.key,
+            usage: current.usage.clampedAdding(delta.usage),
+            conversationCount: max(0, current.conversationCount + delta.conversationCount)
+        )
+        try Self.insertBucket(merged, in: db)
     }
 
     private static func insertBucket(_ state: UsageBucketState, in db: Database) throws {
@@ -765,6 +797,14 @@ final class GRDBUsageStore: UsageStoring {
             try db.execute(sql: "DELETE FROM file_cursors")
             try db.execute(sql: "DELETE FROM provider_message_state")
             try db.execute(sql: "DELETE FROM file_signatures")
+        }
+        // 2026-12-23 复核加固：为 seen_at 建索引加速 LRU 淘汰，并为 file_cursors 补齐 upstream_provider 列
+        // 供 Codex/Pi 增量续读时保持 Magpie 防双计上下文。
+        migrator.registerMigration("addSeenAtIndexAndCursorUpstreamProvider_20261223") { db in
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_message_seen_seen_at ON message_seen (seen_at)")
+            try db.alter(table: "file_cursors") { t in
+                t.add(column: "upstream_provider", .text)
+            }
         }
         return migrator
     }

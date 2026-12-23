@@ -74,9 +74,10 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
     // MARK: - 扫描
 
     /// 全量一轮：枚举 → 指纹跳过未变库 → 只读解析 → 内存聚合 → 单事务提交。
-    override func performScan() {
+    @discardableResult
+    override func performScan() -> Bool {
         let files = enumerateDatabaseFiles()
-        guard !files.isEmpty else { return }
+        guard !files.isEmpty else { return true }
         loadPersistedSignaturesIfNeeded()
 
         var changedFiles: [(file: DatabaseFile, signature: FileSignature?)] = []
@@ -87,7 +88,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
             }
             changedFiles.append((file, signature))
         }
-        guard !changedFiles.isEmpty else { return }
+        guard !changedFiles.isEmpty else { return true }
 
         let scan = ScanContext(
             provider: provider,
@@ -100,12 +101,12 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
 
         for (file, signature) in changedFiles {
             parsedFileCount += 1
-            guard let generations = loadGenerations(from: file) else {
+            guard let loaded = loadGenerations(from: file) else {
                 continue // 坏库/缺表/被锁：静默跳过，不缓存指纹 → 下轮重试
             }
             let sessionID = file.url.deletingPathExtension().lastPathComponent
             let sessionMarker = "antigravity:session:\(file.client.rawValue):\(sessionID)"
-            for generation in generations {
+            for generation in loaded.generations {
                 guard scan.markSeen(generation.deduplicationKey) else { continue }
                 let conversationDelta = scan.markSeen(sessionMarker) ? 1 : 0
                 scan.ingest(
@@ -116,7 +117,10 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
                     bucketStart: generation.bucketStart
                 )
             }
-            if let signature {
+            // 若走 immutable=1 降级且存在非空 -wal，主库快照忽略了未 checkpoint 的增量，
+            // 不固化含 -wal 的指纹，留待下轮重试。
+            let hasNonEmptyWAL = Self.hasNonEmptyWAL(for: file.url, fileManager: fileManager)
+            if let signature, !(loaded.usedImmutableFallback && hasNonEmptyWAL) {
                 pendingSignatures[file.url.path] = signature
             }
         }
@@ -124,7 +128,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
         let bucketDeltas = scan.aggregator.drainDeltas()
         let newSeenKeys = scan.drainNewSeen()
         guard !bucketDeltas.isEmpty || !newSeenKeys.isEmpty || !pendingSignatures.isEmpty else {
-            return // 无任何变化：不写空事务，保持定时扫描轻量
+            return true // 无任何变化：不写空事务，保持定时扫描轻量
         }
 
         // 即使本轮无新增桶，也提交指纹：否则首次回填后重启仍会全量重解析。
@@ -138,9 +142,11 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
         do {
             try store.commitScan(commit)
             fileSignatures.merge(pendingSignatures) { _, latest in latest }
+            return true
         } catch {
             // 提交失败：不推进指纹与去重进度，下一轮重扫重算。
             print("[AntigravityUsageCollector] commitScan failed, will retry next scan: \(error)")
+            return false
         }
     }
 
@@ -213,14 +219,23 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
     ///
     /// - 表缺失 / 列缺失 / 坏库 → nil（跳过该文件，下轮重试）；
     /// - steps / trajectory 解析失败只降级为空（时间回退链继续走下一级）。
-    private func loadGenerations(from file: DatabaseFile) -> [AntigravityGeneration]? {
+    private static func hasNonEmptyWAL(for url: URL, fileManager: FileManager) -> Bool {
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        guard let attrs = try? fileManager.attributesOfItem(atPath: walURL.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        return size > 0
+    }
+
+    private func loadGenerations(from file: DatabaseFile) -> (generations: [AntigravityGeneration], usedImmutableFallback: Bool)? {
         let attributes = try? fileManager.attributesOfItem(atPath: file.url.path)
         let sessionID = file.url.deletingPathExtension().lastPathComponent
         let fileModificationDate = attributes?[.modificationDate] as? Date
 
         if let databaseQueue = Self.readOnlyQueue(at: file.url) {
             if let inputs = try? readInputs(from: databaseQueue) {
-                return AntigravityUsageProcessing.makeGenerations(
+                let generations = AntigravityUsageProcessing.makeGenerations(
                     generationRows: inputs.generationRows,
                     stepRows: inputs.stepRows,
                     trajectoryData: inputs.trajectoryData,
@@ -228,6 +243,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
                     sessionID: sessionID,
                     fileModificationDate: fileModificationDate
                 )
+                return (generations, false)
             }
         }
         // Antigravity 退出后 SQLite 会清理 -shm，WAL 库的只读打开随之失败；
@@ -236,7 +252,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
               let generationRows = snapshot.generationRows() else {
             return nil
         }
-        return AntigravityUsageProcessing.makeGenerations(
+        let generations = AntigravityUsageProcessing.makeGenerations(
             generationRows: generationRows,
             stepRows: snapshot.stepRows(),
             trajectoryData: snapshot.trajectoryData(),
@@ -244,6 +260,7 @@ final class AntigravityUsageCollector: JSONLUsageCollectorBase {
             sessionID: sessionID,
             fileModificationDate: fileModificationDate
         )
+        return (generations, true)
     }
 
     /// GRDB 只读路径的三段查询（steps / trajectory 失败只降级为空，时间链继续）。

@@ -93,6 +93,64 @@ final class TokenUsageManagerUsageTests: XCTestCase {
         manager.stop()
     }
 
+    func test_magpieFailedFirstBackfill_doesNotStartOtherCollectorsUntilSuccess() {
+        let magpie = FakeUsageCollector(provider: .magpie)
+        magpie.hasCompletedBackfill = false
+        let claude = FakeUsageCollector(provider: .claude)
+        let manager = makeManager(
+            store: FakeUsageStore(),
+            collectors: [.magpie: magpie, .claude: claude]
+        )
+        manager.start()
+        magpie.simulateBackfill(true)
+        magpie.simulateBackfill(false)
+        XCTAssertFalse(manager.usageBackfilling, "UI 配对结束不得卡住回填态")
+        XCTAssertEqual(claude.startCount, 0, "Magpie 首轮失败时不得提前放行其他采集器")
+
+        magpie.hasCompletedBackfill = true
+        magpie.simulateBackfill(true)
+        magpie.simulateBackfill(false)
+        XCTAssertEqual(claude.startCount, 1, "Magpie 回填成功后才放行其他采集器")
+        manager.stop()
+    }
+
+    func test_stop_ignoresLateBackfillCallbacks() {
+        let magpie = FakeUsageCollector(provider: .magpie)
+        let claude = FakeUsageCollector(provider: .claude)
+        let manager = makeManager(
+            store: FakeUsageStore(),
+            collectors: [.magpie: magpie, .claude: claude]
+        )
+        manager.start()
+        manager.stop()
+
+        magpie.simulateBackfill(true)
+        XCTAssertFalse(manager.usageBackfilling, "stop 后迟到回填开始回调须忽略")
+        magpie.simulateBackfill(false)
+        XCTAssertEqual(claude.startCount, 0, "stop 后迟到回填结束回调不得启动其他采集器")
+    }
+
+    func test_refreshNow_doesNotSetHasDemandForScheduledTimer() async throws {
+        let scheduler = FakeRepeatingScheduler()
+        let fetcher = StubLimitsFetcher(provider: .codex, results: [.success(.notConfigured(.codex)), .success(.notConfigured(.codex))])
+        let manager = TokenUsageManager(
+            preferences: TokenUsagePreferences(userDefaults: makeDefaults()),
+            fetchers: [.codex: fetcher],
+            scheduler: scheduler,
+            usageStore: FakeUsageStore()
+        )
+        manager.start()
+        manager.refreshNow()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterManual = fetcher.callCount
+        XCTAssertEqual(countAfterManual, 1)
+
+        scheduler.fire()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(fetcher.callCount, 1, "refreshNow 不置 hasDemand，定时触发不得发起后台拉取")
+        manager.stop()
+    }
+
     func test_start_refreshesUsageSnapshotFromStore() {
         let store = FakeUsageStore()
         store.upsertBucket(todayBuckets(total: 128_400, conversations: 3))

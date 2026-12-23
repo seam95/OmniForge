@@ -80,12 +80,23 @@ protocol UsageStoring: AnyObject {
     func commitScan(_ commit: ScanCommit) throws
 }
 
+/// 跨源事务级互斥增量（如 Magpie 与直连采集器共享 `xsrc:resp:`）：
+/// 写事务内先 `INSERT OR IGNORE INTO message_seen`，仅 `changesCount == 1` 时累加 delta。
+struct CrossSourceGuardedDelta {
+    let guardKey: String
+    let delta: UsageBucketState
+    /// 可选附加的跨源标记（如 Codex 的 `xsrc:codex-session:`）；仅在 guardKey 首次写入成功时落库。
+    var additionalSeenKeys: [String] = []
+}
+
 /// 单轮扫描的原子提交载荷（审查 R14：游标推进必须后于桶写入成功）。
 struct ScanCommit {
     var buckets: [UsageBucketState] = []
     /// 本轮待事务内原子累加的桶增量（正负均支持，最终逐列 clamp >= 0）。
     /// 与 `buckets`（快照覆盖）并存：跨采集器可共享同一桶（如 Magpie 与直连源）时必须使用本字段。
     var bucketDeltas: [UsageBucketState] = []
+    /// 需要按 `guardKey` 在事务内原子互斥累加的增量，消除并行扫描的 TOCTOU 双计竞态。
+    var crossSourceGuardedDeltas: [CrossSourceGuardedDelta] = []
     /// 本次推进的文件游标（path → cursor）。
     var cursors: [String: JSONLCursor] = [:]
     /// 本次新见的去重 key。
@@ -119,6 +130,26 @@ extension UsageStoring {
                 conversationCount: max(0, current.conversationCount + delta.conversationCount)
             )
             upsertBucket(merged)
+        }
+        if !commit.crossSourceGuardedDeltas.isEmpty {
+            var known = loadSeenKeys(prefixes: ["xsrc:"])
+            var acquired: Set<String> = []
+            for item in commit.crossSourceGuardedDeltas {
+                guard !known.contains(item.guardKey) else { continue }
+                known.insert(item.guardKey)
+                acquired.insert(item.guardKey)
+                acquired.formUnion(item.additionalSeenKeys)
+                let current = loadBucket(item.delta.key) ?? .empty(item.delta.key)
+                let merged = UsageBucketState(
+                    key: item.delta.key,
+                    usage: current.usage.clampedAdding(item.delta.usage),
+                    conversationCount: max(0, current.conversationCount + item.delta.conversationCount)
+                )
+                upsertBucket(merged)
+            }
+            if !acquired.isEmpty {
+                storeSeenKeys(acquired, asOf: commit.seenAt)
+            }
         }
         for (path, cursor) in commit.cursors {
             storeCursor(path: path, cursor: cursor)

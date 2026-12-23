@@ -131,4 +131,27 @@ final class MagpieUsageCollectorTests: XCTestCase {
             .reduce(0) { $0 + $1.usage.totalTokens }
         XCTAssertEqual(claudeTotal, 1000 + 120, "msg_shared_1 只计一次，msg_direct_2 正常计入")
     }
+
+    func test_performScan_ingestsRecordOmittingZeroInKey() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MagpieOmitIn.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let line = #"{"t":"2026-12-23T14:05:00Z","agent":"claude","served":"claude-sonnet-5","cache_read":900,"out":100,"response_id":"resp_omit_in"}"#
+        try Data((line + "\n").utf8).write(to: root.appendingPathComponent("usage.jsonl"))
+
+        let store = FakeUsageStore()
+        let magpie = MagpieUsageCollector(
+            store: store,
+            configDirectory: root,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        XCTAssertTrue(magpie.performScan())
+        let total = store.loadBuckets(from: .distantPast, to: .distantFuture, providers: [.claude])
+            .reduce(0) { $0 + $1.usage.totalTokens }
+        XCTAssertEqual(total, 1000, "省略零值 in 键的纯缓存命中记录必须正常入账")
+        XCTAssertTrue(store.loadSeenKeys().contains("xsrc:resp:resp_omit_in"))
+    }
 }

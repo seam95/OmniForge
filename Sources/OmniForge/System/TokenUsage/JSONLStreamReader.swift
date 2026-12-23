@@ -2,20 +2,22 @@ import Foundation
 
 // MARK: - 增量游标
 
-/// 文件级字节游标：`{inode, offset}`（参考 02 第一层防重）。
+/// 可选附加信息 — Kimi/Codex/Pi 增量续读时的模型或上游 provider 归属。
 struct JSONLCursor: Codable, Equatable {
     /// 文件 inode（`.systemFileNumber`）。
     var inode: UInt64
     /// 起始字节偏移；文件被截断（offset > size）时归零重读。
     var offset: UInt64
-    /// 可选附加信息 — Kimi Code 增量续读时的模型归属（config.update 在偏移之下）。
-    /// 既有全量数据兼容位（nil）。
+    /// 可选附加信息 — 增量续读时的模型归属（config.update / turn_context 在偏移之下）。
     var model: String?
+    /// 可选附加信息 — 增量续读时的上游 provider（如 Codex `session_meta.model_provider` / Pi `model_change.provider`）。
+    var upstreamProvider: String?
 
-    init(inode: UInt64, offset: UInt64, model: String? = nil) {
+    init(inode: UInt64, offset: UInt64, model: String? = nil, upstreamProvider: String? = nil) {
         self.inode = inode
         self.offset = offset
         self.model = model
+        self.upstreamProvider = upstreamProvider
     }
 }
 
@@ -41,8 +43,8 @@ enum JSONLStreamReader {
     /// 单块读取字节数（审查 R17：分块读取逐行消费，峰值内存由块与未完成尾行决定，
     /// 不随整个新增段线性增长）。
     static let chunkBytes = 1024 * 1024
-    /// 单行字节预算：超过视为损坏/非预期输入，停止该文件并保留可重试进度
-    /// （静默跳过会引入漏计；审查 4.3 的取舍）。
+    /// 单行字节预算：完整超长行（> maxLineBytes 且含换行）跳过并继续读取后续行，
+    /// 避免单条异常输出卡死整份日志游标；未终结的超长首行返回 nil 保留旧游标。
     static let maxLineBytes = 4 * 1024 * 1024
 
     /// 返回 nil 表示文件缺失/不可读（调用方跳过并保留旧游标）。
@@ -84,16 +86,26 @@ enum JSONLStreamReader {
 
     /// 分块流式读取：固定块大小逐块读、逐完整行回调消费，内存峰值 =
     /// 块 + 未完成尾行（不随新增段总量线性增长，审查 R17）。
-    /// 语义与 `read` 一致（inode/截断/半行回退）；超长行（> maxLineBytes）
-    /// 返回 nil（停止该文件、保留旧游标，下轮可重试）。
-    /// - Parameters:
-    ///   - consume: 每个完整行回调（与 read 的 lines 数组同序）。
-    /// - Returns: 新游标；nil = 文件缺失/不可读/超长行（调用方跳过并保留旧游标）。
+    /// 语义与 `read` 一致（inode/截断/半行回退）；超过 `maxLineBytes` 的完整行
+    /// 跳过并继续后续行；未终结的超长首行返回 nil 保留旧游标。
     static func forEachLine(
         fileURL: URL,
         previous cursor: JSONLCursor?,
         fileManager: FileManager = .default,
         consume: (String) -> Void
+    ) -> JSONLCursor? {
+        forEachLine(fileURL: fileURL, previous: cursor, fileManager: fileManager) { line, _ in
+            consume(line)
+        }
+    }
+
+    /// 分块流式读取重载：回调携带真实文件内行起始字节偏移 `lineStartOffset`，
+    /// 避免遇超长行跳过或非 UTF-8 替换字符时调用方手算偏移漂移。
+    static func forEachLine(
+        fileURL: URL,
+        previous cursor: JSONLCursor?,
+        fileManager: FileManager = .default,
+        consumeWithOffset: (String, UInt64) -> Void
     ) -> JSONLCursor? {
         guard let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path),
               attributes[.type] as? FileAttributeType == .typeRegular else {
@@ -116,6 +128,7 @@ enum JSONLStreamReader {
         }
 
         var pending = Data()
+        var pendingStartOffset = startOffset
         var skippingOverlongLine = false
         var overlongLineStartOffset: UInt64 = 0
         while true {
@@ -123,6 +136,7 @@ enum JSONLStreamReader {
                   !chunk.isEmpty else {
                 break
             }
+            let chunkStartOffset = offset
             offset += UInt64(chunk.count)
             var rest = chunk[...]
 
@@ -131,34 +145,49 @@ enum JSONLStreamReader {
                 guard let newline = rest.firstIndex(of: UInt8(ascii: "\n")) else {
                     continue
                 }
-                rest = rest[rest.index(after: newline)...]
+                let nextIndex = rest.index(after: newline)
+                pendingStartOffset = chunkStartOffset + UInt64(nextIndex - chunk.startIndex)
+                rest = rest[nextIndex...]
                 skippingOverlongLine = false
             }
 
-            pending.append(contentsOf: rest)
-
-            // 消费 pending 中的全部完整行；超过单行预算的完整行跳过，只保留未完成尾行。
-            var slice = pending[...]
-            while let newline = slice.firstIndex(of: UInt8(ascii: "\n")) {
-                let lineBytes = slice[..<newline]
-                if lineBytes.count <= Self.maxLineBytes {
-                    consume(String(decoding: lineBytes, as: UTF8.self))
+            // 仅扫描新增切片 rest 的换行，避免接近 4MB 的大行每块重扫 pending（O(N²)）。
+            while let newline = rest.firstIndex(of: UInt8(ascii: "\n")) {
+                let prefixBytes = rest[..<newline]
+                let lineStart = pending.isEmpty
+                    ? (chunkStartOffset + UInt64(prefixBytes.startIndex - chunk.startIndex))
+                    : pendingStartOffset
+                if pending.isEmpty {
+                    if prefixBytes.count <= Self.maxLineBytes {
+                        consumeWithOffset(String(decoding: prefixBytes, as: UTF8.self), lineStart)
+                    }
+                } else if pending.count + prefixBytes.count <= Self.maxLineBytes {
+                    pending.append(contentsOf: prefixBytes)
+                    consumeWithOffset(String(decoding: pending, as: UTF8.self), lineStart)
+                    pending.removeAll(keepingCapacity: true)
+                } else {
+                    pending.removeAll(keepingCapacity: false)
                 }
-                slice = slice[slice.index(after: newline)...]
+                let nextIndex = rest.index(after: newline)
+                pendingStartOffset = chunkStartOffset + UInt64(nextIndex - chunk.startIndex)
+                rest = rest[nextIndex...]
             }
-            pending = Data(slice)
-            if pending.count > Self.maxLineBytes {
-                // 超过单行预算且尚未遇到换行：丢弃当前缓冲并进入跳过模式，
-                // 遇换行后继续消费后续行，避免单个超长行卡死整个文件游标。
-                skippingOverlongLine = true
-                overlongLineStartOffset = offset - UInt64(pending.count)
-                pending.removeAll(keepingCapacity: false)
+
+            if !rest.isEmpty {
+                if pending.isEmpty {
+                    pendingStartOffset = chunkStartOffset + UInt64(rest.startIndex - chunk.startIndex)
+                }
+                if pending.count + rest.count > Self.maxLineBytes {
+                    skippingOverlongLine = true
+                    overlongLineStartOffset = pendingStartOffset
+                    pending.removeAll(keepingCapacity: false)
+                } else {
+                    pending.append(contentsOf: rest)
+                }
             }
         }
 
         if skippingOverlongLine {
-            // 若本轮从起始偏移就是未以换行终结的超长行，返回 nil 保留旧游标契约；
-            // 否则游标停在该未完成超长行起点，等待后续补齐换行再跳过。
             if overlongLineStartOffset == startOffset {
                 return nil
             }

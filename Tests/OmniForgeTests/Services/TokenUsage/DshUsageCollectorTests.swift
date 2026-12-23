@@ -241,6 +241,72 @@ final class DshUsageCollectorTests: XCTestCase {
         filtered.stop()
     }
 
+    func test_crossSourceSkipAfterAttempt_removesSlotAndPreventsDoubleDeduction() throws {
+        store.storeSeenKeys(["xsrc:resp:dup-1", "xsrc:resp:dup-2"], asOf: Date())
+        let lines = [
+            sessionHeaderLine(sessionID: "session-slot"),
+            #"{"type":"assistant/attempt","seq":1,"time":1792205215000,"data":{"turn":1,"step":1,"message":{"id":"att-1","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":2,"time":1792205216000,"data":{"turn":1,"step":1,"message":{"id":"msg-dup-1","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"dup-1"}}}},"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":3,"time":1792205217000,"data":{"turn":1,"step":1,"message":{"id":"msg-dup-2","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"dup-2"}}}},"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":4,"time":1792205218000,"data":{"turn":2,"step":1,"message":{"id":"msg-ok","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":50,"outputTokens":10,"cacheReadTokens":0}}}"#,
+        ]
+        _ = try writeSessionLog(
+            project: "proj",
+            session: "session-slot",
+            fileName: "session.jsonl",
+            content: lines.joined(separator: "\n")
+        )
+        let filtered = DshUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 60, "att-1 扣回一次后移槽，连续跨源跳过不得再次扣减 msg-ok")
+        filtered.stop()
+    }
+
+    func test_guardedSettlementReplacedOrCancelled_doesNotNegateOtherBucket() throws {
+        // 预先将 resp-cancel 标为跨源已见以模拟正常场景中另一条直连桶不被负扣减。
+        store.storeSeenKeys(["xsrc:resp:resp-magpie"], asOf: Date())
+        let lines = [
+            sessionHeaderLine(sessionID: "session-guarded"),
+            // slot 1:1 先产生带 responseId 的 guarded attempt，再被同 slot 新 settlement 替换
+            #"{"type":"assistant/attempt","seq":1,"time":1792205215000,"data":{"turn":1,"step":1,"message":{"id":"g-att-1","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"resp-old"}}}},"usage":{"inputTokens":300,"outputTokens":50,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":2,"time":1792205216000,"data":{"turn":1,"step":1,"message":{"id":"g-msg-1","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"resp-new"}}}},"usage":{"inputTokens":120,"outputTokens":30,"cacheReadTokens":0}}}"#,
+            // slot 2:1 先产生带 responseId 的 guarded attempt，再被跨源重复事件取消
+            #"{"type":"assistant/attempt","seq":3,"time":1792205217000,"data":{"turn":2,"step":1,"message":{"id":"g-att-2","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"resp-cancel"}}}},"usage":{"inputTokens":400,"outputTokens":60,"cacheReadTokens":0}}}"#,
+            #"{"type":"assistant/message","seq":4,"time":1792205218000,"data":{"turn":2,"step":1,"message":{"id":"g-msg-2","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash","replayState":{"response":{"responseId":"resp-magpie"}}}},"usage":{"inputTokens":400,"outputTokens":60,"cacheReadTokens":0}}}"#,
+            // slot 3:1 普通无 responseId 的直连消息
+            #"{"type":"assistant/message","seq":5,"time":1792205219000,"data":{"turn":3,"step":1,"message":{"id":"direct-3","source":{"provider":"deepseek-account","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":40,"outputTokens":10,"cacheReadTokens":0}}}"#,
+        ]
+        _ = try writeSessionLog(
+            project: "proj",
+            session: "session-guarded",
+            fileName: "session.jsonl",
+            content: lines.joined(separator: "\n")
+        )
+        let filtered = DshUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 150 + 50, "被替换或取消的 guarded attempt 必须直接移除而非负扣减正常桶")
+        XCTAssertFalse(store.seenKeys.contains("xsrc:resp:resp-old"))
+        XCTAssertFalse(store.seenKeys.contains("xsrc:resp:resp-cancel"))
+        XCTAssertTrue(store.seenKeys.contains("xsrc:resp:resp-new"))
+        filtered.stop()
+    }
+
     // MARK: - 工具
 
     private func pumpUntil(timeout: TimeInterval = 3, _ condition: @escaping () -> Bool) {

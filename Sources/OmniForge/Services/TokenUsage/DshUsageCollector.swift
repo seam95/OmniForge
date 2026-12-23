@@ -39,7 +39,8 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
     typealias FileSignature = UsageFileSignature
 
     private let sessionsDirectory: URL
-    private let skipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
+    private var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
     /// 文件 → 指纹（持久化加载 + 本进程已提交结果）。
     private var fileSignatures: [String: FileSignature] = [:]
     /// 本轮新解析成功、待随 commitScan 原子提交的指纹。
@@ -52,13 +53,14 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
         store: UsageStoring,
         sessionsDirectory: URL = DshUsageCollector.defaultSessionsDirectory,
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.sessionsDirectory = sessionsDirectory
-        self.skipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: .dsh,
             store: store,
@@ -81,17 +83,19 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
         skipMagpieProxied ? ["dsh:", "xsrc:resp:"] : ["dsh:"]
     }
 
-    override func performScan() {
+    @discardableResult
+    override func performScan() -> Bool {
+        stagedSignatures.removeAll()
         let files = enumerateFiles()
-        guard !files.isEmpty else { return }
+        guard !files.isEmpty else { return true }
         loadPersistedSignaturesIfNeeded()
         // 快速预检：全部文件指纹均未变化时直接短路，避免常态加载 seenKeys 表。
         let hasChanged = files.contains { fileURL in
             guard let sig = signature(of: fileURL) else { return true }
             return fileSignatures[fileURL.path] != sig
         }
-        guard hasChanged else { return }
-        super.performScan()
+        guard hasChanged else { return true }
+        return super.performScan()
     }
 
     override func enumerateFiles() -> [URL] {
@@ -239,8 +243,22 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
             return
         }
 
-        // turn 起点 = 会话计数：每个 turn 的首条 assistant/message 计 1；
-        // 无 turn 号时由最近的 user/message 标记消费一次。
+        let bucketKey = UsageBucketKey(provider: provider, model: usageEvent.model, bucketStart: bucketStart)
+        let crossSourceKey = usageEvent.responseID.map { "xsrc:resp:\($0)" }
+        let skipMagpie = self.skipMagpieProxied
+        let isMagpieProvider = usageEvent.provider.lowercased().hasPrefix("magpie")
+        let isCrossSourceDuplicate = skipMagpie && (isMagpieProvider || (crossSourceKey.map(scan.isSeen) ?? false))
+        let slot = settlementKey(turn: usageEvent.turn, step: usageEvent.step)
+        if isCrossSourceDuplicate {
+            // 若该槽位此前有已入桶的 attempt，扣回/撤销后必须立即移除槽位，防止后续事件重复负扣减。
+            if let slot, let previous = state.lastSettlement[slot], previous.ingested {
+                revertPreviousSettlement(previous, in: scan)
+                state.lastSettlement.removeValue(forKey: slot)
+            }
+            return
+        }
+
+        // turn 起点 = 会话计数：仅在确认非跨源跳过后再消耗 turnStarted / pendingUserTurn。
         var conversationDelta = 0
         if type == "assistant/message" {
             if let turn = usageEvent.turn {
@@ -253,32 +271,28 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
             }
         }
 
-        let slot = settlementKey(turn: usageEvent.turn, step: usageEvent.step)
-        // 同一 (turn, step) 的后到 settlement 替换前一条：仅当本轮确实入过桶才扣回。
+        // 同一 (turn, step) 的后到 settlement 替换前一条：仅当本轮确实入过桶才扣回/撤销。
         if let slot, let previous = state.lastSettlement[slot], previous.ingested {
-            scan.aggregator.ingest(
-                usage: negated(previous.usage),
-                conversationDelta: -previous.conversationDelta,
-                key: previous.bucketKey
-            )
+            revertPreviousSettlement(previous, in: scan)
         }
 
-        let bucketKey = UsageBucketKey(provider: provider, model: usageEvent.model, bucketStart: bucketStart)
-        let crossSourceKey = usageEvent.responseID.map { "xsrc:resp:\($0)" }
-        let isMagpieProvider = usageEvent.provider.lowercased().hasPrefix("magpie")
-        let isCrossSourceDuplicate = skipMagpieProxied && (isMagpieProvider || (crossSourceKey.map(scan.isSeen) ?? false))
-        if isCrossSourceDuplicate {
-            return
-        }
         let isNew = scan.markSeen(usageEvent.dedupKey)
+        var guardedID: UUID?
         if isNew {
-            scan.aggregator.ingest(
-                usage: usageEvent.usage,
-                conversationDelta: conversationDelta,
-                key: bucketKey
-            )
-            if skipMagpieProxied, let crossSourceKey {
-                _ = scan.markSeen(crossSourceKey)
+            if skipMagpie, let crossSourceKey {
+                guardedID = scan.ingestCrossSourceGuarded(
+                    guardKey: crossSourceKey,
+                    usage: usageEvent.usage,
+                    conversationDelta: conversationDelta,
+                    model: usageEvent.model,
+                    bucketStart: bucketStart
+                )
+            } else {
+                scan.aggregator.ingest(
+                    usage: usageEvent.usage,
+                    conversationDelta: conversationDelta,
+                    key: bucketKey
+                )
             }
         }
         if let slot {
@@ -286,12 +300,25 @@ final class DshUsageCollector: JSONLUsageCollectorBase {
                 bucketKey: bucketKey,
                 usage: usageEvent.usage,
                 conversationDelta: conversationDelta,
-                ingested: isNew
+                ingested: isNew,
+                guardedID: guardedID
             )
         }
     }
 
     // MARK: - 小工具
+
+    private func revertPreviousSettlement(_ previous: DshSettlement, in scan: ScanContext) {
+        if let guardedID = previous.guardedID {
+            scan.cancelCrossSourceGuarded(guardedID)
+        } else {
+            scan.aggregator.ingest(
+                usage: negated(previous.usage),
+                conversationDelta: -previous.conversationDelta,
+                key: previous.bucketKey
+            )
+        }
+    }
 
     private func settlementKey(_ slot: (turn: Int64, step: Int64)) -> String {
         settlementKey(turn: slot.turn, step: slot.step) ?? ""
@@ -337,4 +364,6 @@ private struct DshSettlement {
     var conversationDelta: Int
     /// 本轮是否真正入过桶（历史已见事件被去重时为 false，不得扣回）。
     var ingested: Bool
+    /// 走事务内跨源互斥路径时记录待提交项 ID，替换/取消时直接移除避免误写负增量。
+    var guardedID: UUID? = nil
 }

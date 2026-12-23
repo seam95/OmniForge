@@ -154,6 +154,6 @@ enum ZstdFrameDecoder {
         }
 
         guard ok else { return nil }
-        return String(data: output, encoding: .utf8)
+        return String(decoding: output, as: UTF8.self)
     }
 }

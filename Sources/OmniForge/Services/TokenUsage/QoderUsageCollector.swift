@@ -62,13 +62,15 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
 
     private let configuredDatabaseURL: URL
     private let projectsDirectory: URL
-    private let skipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
+    private var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
 
     init(
         store: UsageStoring,
         databaseURL: URL = QoderUsageCollector.defaultDatabaseURL(),
         projectsDirectory: URL = QoderUsageCollector.defaultProjectsDirectory(),
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
@@ -76,7 +78,7 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
     ) {
         self.configuredDatabaseURL = databaseURL
         self.projectsDirectory = projectsDirectory
-        self.skipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: .qoder,
             store: store,
@@ -150,17 +152,14 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
         scan: ScanContext
     ) -> JSONLCursor? {
         var state = newFileState(file: file, cursor: previous)
-        var lineOffset = scanStartOffset(for: file, previous: previous)
         guard let cursor = JSONLStreamReader.forEachLine(
             fileURL: file,
             previous: previous,
             fileManager: fileManager,
-            consume: { line in
-                let currentOffset = lineOffset
-                lineOffset += UInt64(line.utf8.count) + 1
+            consumeWithOffset: { line, lineStartOffset in
                 processJSONLLine(
                     line,
-                    lineOffset: currentOffset,
+                    lineOffset: lineStartOffset,
                     decoder: decoder,
                     file: file,
                     state: &state,
@@ -208,7 +207,8 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
         let crossSourceKey = messageID.flatMap { id -> String? in
             id.isEmpty ? nil : "xsrc:resp:\(id)"
         }
-        if skipMagpieProxied, let crossSourceKey, scan.isSeen(crossSourceKey) {
+        let skipMagpie = self.skipMagpieProxied
+        if skipMagpie, let crossSourceKey, scan.isSeen(crossSourceKey) {
             return
         }
         let sessionID = QoderCNUsageProcessing.sessionID(from: entry, file: file)
@@ -221,19 +221,27 @@ final class QoderUsageCollector: SQLiteUsageCollectorBase {
             lineOffset: lineOffset
         )
         guard scan.markSeen(dedupKey) else { return }
-        if skipMagpieProxied, let crossSourceKey {
-            _ = scan.markSeen(crossSourceKey)
-        }
         let conversationDelta = scan.markSeen("qoder:session:\(sessionID)") ? 1 : 0
         let model = QoderCNUsageProcessing.modelName(
             messageModel: entry.message?.model,
             entryModel: entry.model
         )
+        let resolvedModel = model == QoderCNUsageProcessing.defaultModel ? "qoder-unknown" : model
+        if skipMagpie, let crossSourceKey {
+            scan.ingestCrossSourceGuarded(
+                guardKey: crossSourceKey,
+                usage: usage,
+                conversationDelta: conversationDelta,
+                model: resolvedModel,
+                bucketStart: bucketStart
+            )
+            return
+        }
         scan.ingest(
             dedupKey: nil,
             usage: usage,
             conversationDelta: conversationDelta,
-            model: model == QoderCNUsageProcessing.defaultModel ? "qoder-unknown" : model,
+            model: resolvedModel,
             bucketStart: bucketStart
         )
     }

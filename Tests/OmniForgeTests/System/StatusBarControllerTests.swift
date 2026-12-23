@@ -67,11 +67,11 @@ final class StatusBarControllerTests: XCTestCase {
         XCTAssertTrue(controller.lockBadgeView?.isHidden ?? false)
 
         state.lockState?.lock(to: "a")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        waitUntil { !(controller.lockBadgeView?.isHidden ?? true) }
         XCTAssertFalse(controller.lockBadgeView?.isHidden ?? true)
 
         state.lockState?.unlock()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        waitUntil { controller.lockBadgeView?.isHidden ?? false }
         XCTAssertTrue(controller.lockBadgeView?.isHidden ?? false)
     }
 
@@ -291,7 +291,14 @@ final class StatusBarControllerTests: XCTestCase {
 
         // 即使停留在系统监控页，打开面板时也应激活两者需求并立即刷新。
         controller.activateTokenUsagePanelDemandIfAvailable()
-        await waitUntilAsync { limitsFetcher.callCount == 1 && deepSeekFetcher.callCount == 1 }
+        await waitUntilAsync {
+            limitsFetcher.callCount == 1
+                && deepSeekFetcher.callCount == 1
+                && tokenManager.limits[.claude] != nil
+                && deepSeekManager.snapshot != nil
+        }
+        // 等待 Task 尾部的单飞复位完成，避免第 2 轮定时器被高负载下尚未清零的 inFlight/isFetching 吞掉。
+        try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(limitsFetcher.callCount, 1)
         XCTAssertEqual(deepSeekFetcher.callCount, 1)
 

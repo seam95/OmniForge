@@ -47,6 +47,8 @@ final class DeepSeekBalanceManager: ObservableObject {
     private var scheduledMinutes = -1
     private var isActive = false
     private var isFetching = false
+    private var fetchGeneration = 0
+    private var fetchTask: Task<Void, Never>?
     /// 用户需求门控：控制中心面板打开后才允许后台定时刷新读取钥匙串；
     /// 启动、保存密钥及面板关闭期间保持 false，避免后台触发钥匙串授权弹窗。
     private var hasDemand = false
@@ -93,6 +95,10 @@ final class DeepSeekBalanceManager: ObservableObject {
     func stop() {
         isActive = false
         hasDemand = false
+        fetchGeneration &+= 1
+        fetchTask?.cancel()
+        fetchTask = nil
+        isFetching = false
         timer?.cancel()
         preferencesCancellable?.cancel()
         lowBalanceReported = false
@@ -127,12 +133,18 @@ final class DeepSeekBalanceManager: ObservableObject {
         try keyStore.writeAPIKey(sanitized)
         lowBalanceReported = false
         apiKeyConfigured = true
-        refresh(force: true)
+        if isActive {
+            refresh(force: true, cancelInFlight: true)
+        }
     }
 
-    /// 删除 API Key（幂等）：清空快照与标志，卡隐藏。
+    /// 删除 API Key（幂等）：取消在途请求并清空快照与标志，卡隐藏。
     func deleteAPIKey() throws {
         try keyStore.deleteAPIKey()
+        fetchGeneration &+= 1
+        fetchTask?.cancel()
+        fetchTask = nil
+        isFetching = false
         apiKeyConfigured = false
         snapshot = nil
         lowBalanceReported = false
@@ -151,24 +163,42 @@ final class DeepSeekBalanceManager: ObservableObject {
         return age >= 0 && age < Self.freshTTL
     }
 
-    private func refresh(force: Bool) {
+    private func refresh(force: Bool, cancelInFlight: Bool = false) {
         if !force, hasFreshSnapshot { return }
-        guard !isFetching else { return }
+        if cancelInFlight, isFetching {
+            fetchGeneration &+= 1
+            fetchTask?.cancel()
+            fetchTask = nil
+            isFetching = false
+        } else if isFetching {
+            return
+        }
+        fetchGeneration &+= 1
+        let generation = fetchGeneration
         isFetching = true
-        Task { [weak self] in
+        fetchTask = Task { [weak self] in
             guard let self else { return }
-            await self.fetchOnce()
-            self.isFetching = false
+            await self.fetchOnce(generation: generation)
+            if self.fetchGeneration == generation {
+                self.isFetching = false
+                self.fetchTask = nil
+            }
         }
     }
 
-    private func fetchOnce() async {
+    private func fetchOnce(generation: Int) async {
+        guard isActive, fetchGeneration == generation, !Task.isCancelled else { return }
+        guard keyStore.hasAPIKey() else {
+            applyNotConfigured()
+            return
+        }
         let key: String?
         do {
             key = try keyStore.readAPIKey()
         } catch {
             key = nil // 钥匙串不可用 → 视为未配置
         }
+        guard isActive, fetchGeneration == generation, !Task.isCancelled else { return }
         guard let key, !key.isEmpty else {
             applyNotConfigured()
             return
@@ -184,14 +214,17 @@ final class DeepSeekBalanceManager: ObservableObject {
                 headers: ["Authorization": "Bearer \(key)", "Accept": "application/json"],
                 timeout: ProviderAPIClient.defaultRequestTimeout
             )
+            guard isActive, fetchGeneration == generation, !Task.isCancelled else { return }
             guard let response = DeepSeekBalanceResponseDecoder.decode(object) else {
                 applyFailure(.decoding("balance_infos missing"))
                 return
             }
             applySuccess(response)
         } catch let error as LimitError {
+            guard isActive, fetchGeneration == generation, !Task.isCancelled else { return }
             applyFailure(error)
         } catch {
+            guard isActive, fetchGeneration == generation, !Task.isCancelled else { return }
             applyFailure(.network(error.localizedDescription))
         }
     }

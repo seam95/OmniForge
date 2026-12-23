@@ -78,18 +78,14 @@ final class QoderCNUsageCollector: JSONLUsageCollectorBase {
         scan: ScanContext
     ) -> JSONLCursor? {
         var state = newFileState(file: file, cursor: previous)
-        var lineOffset = scanStartOffset(for: file, previous: previous)
         guard let cursor = JSONLStreamReader.forEachLine(
             fileURL: file,
             previous: previous,
             fileManager: fileManager,
-            consume: { line in
-                let currentOffset = lineOffset
-                // JSONL 行以单个 \n 结尾：下一行起始偏移 = 本行字节数 + 换行。
-                lineOffset += UInt64(line.utf8.count) + 1
+            consumeWithOffset: { line, lineStartOffset in
                 processLine(
                     line,
-                    lineOffset: currentOffset,
+                    lineOffset: lineStartOffset,
                     decoder: decoder,
                     file: file,
                     state: &state,

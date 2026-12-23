@@ -120,11 +120,11 @@ final class TokenUsageManager: ObservableObject {
                 self.usageDidChange(changed)
             }
             collector.onBackfillStateChange = { [weak self] value in
-                guard let self else { return }
+                guard let self, self.isActive else { return }
                 self.usageBackfilling = value
-                if provider == .magpie, !value {
+                if provider == .magpie, !value, collector.hasCompletedBackfill {
                     self.magpieBackfillCompleted = true
-                    if self.isActive, !self.nonMagpieCollectorsStarted {
+                    if !self.nonMagpieCollectorsStarted {
                         self.startNonMagpieCollectors()
                     }
                 }
@@ -201,10 +201,9 @@ final class TokenUsageManager: ObservableObject {
     }
 
     /// 手动刷新入口（底栏「刷新」）：force 穿透内存/磁盘新鲜缓存，但 429 冷却不可穿透（#03）。
-    /// 同时重建 Keychain 凭证缓存与仪表盘快照（用户可能刚保存/清除了凭证）。
+    /// 不改变 `hasDemand`——后台定时刷新严格由控制中心面板开合门控。
     func refreshNow(force: Bool = false) {
         guard isActive else { return }
-        hasDemand = true
         refreshCredentialCache()
         rebuildDashboardSnapshot()
         refreshLimits(force: force)
@@ -246,6 +245,10 @@ final class TokenUsageManager: ObservableObject {
             let result = await self.fetchOne(provider: provider, fetcher: fetcher, force: force)
             self.apply(result, provider: provider)
             self.inFlight.remove(provider)
+            // 单轮并发刷新归空后再汇总刷新一次凭证缓存，避免打开面板主线程连扫 13 次 Keychain。
+            if self.inFlight.isEmpty {
+                self.refreshCredentialCache()
+            }
         }
     }
 
@@ -296,8 +299,6 @@ final class TokenUsageManager: ObservableObject {
         resetMonitor?.evaluate(limits: limits)
         // 静默闹钟同步（漂移重设 / 新窗口布防 / 消失移除，持久化）。
         resetAlarmScheduler?.sync(limits: limits)
-        // 轮询/刷新完成即自愈凭证缓存（低频，覆盖外部改动凭证的场景）。
-        refreshCredentialCache()
         // 仅当有实际数据（新鲜成功或 last-good 回退）时推进「更新时间」，且取两者较新者。
         guard result.configured, result.issue == nil || !result.windows.isEmpty else { return }
         let captured = result.capturedAt

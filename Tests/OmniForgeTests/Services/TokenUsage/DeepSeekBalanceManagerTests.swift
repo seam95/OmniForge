@@ -510,6 +510,88 @@ final class DeepSeekBalanceManagerTests: XCTestCase {
         XCTAssertEqual(harness.fetcher.callCount, 2, "时钟回拨时不命中新鲜缓存")
     }
 
+    func test_inFlightSaveDeleteStop_ignoreStaleResponse() async throws {
+        // 1. saveAPIKey 取消在途旧请求，迟到旧响应不得覆盖新结果。
+        let saveFetcher = SuspendingDeepSeekBalanceFetcher()
+        let saveHarness = makeHarnessWithCustomFetcher(saveFetcher)
+        saveHarness.manager.start()
+        saveHarness.manager.refreshNow()
+        await drain()
+        XCTAssertEqual(saveFetcher.continuations.count, 1)
+
+        try saveHarness.manager.saveAPIKey("sk-new")
+        await drain()
+        XCTAssertEqual(saveFetcher.continuations.count, 2, "saveAPIKey 应取消旧请求并发起新请求")
+
+        // 先让新请求完成为 99.00，再让迟到的旧请求返回 1.00。
+        saveFetcher.resume(at: 1, with: .success(balanceResponse(cny: "99.00")))
+        await drain()
+        saveFetcher.resume(at: 0, with: .success(balanceResponse(cny: "1.00")))
+        await drain()
+        XCTAssertEqual(saveHarness.manager.snapshot?.infos.first?.totalBalance, Decimal(string: "99.00"))
+
+        // 2. deleteAPIKey 取消在途请求，迟到响应不得回写 snapshot 或 apiKeyConfigured。
+        let deleteFetcher = SuspendingDeepSeekBalanceFetcher()
+        let deleteHarness = makeHarnessWithCustomFetcher(deleteFetcher)
+        deleteHarness.manager.start()
+        deleteHarness.manager.refreshNow()
+        await drain()
+        XCTAssertEqual(deleteFetcher.continuations.count, 1)
+        try deleteHarness.manager.deleteAPIKey()
+        deleteFetcher.resume(at: 0, with: .success(balanceResponse(cny: "50.00")))
+        await drain()
+        XCTAssertFalse(deleteHarness.manager.apiKeyConfigured)
+        XCTAssertNil(deleteHarness.manager.snapshot)
+
+        // 3. stop 取消在途请求，迟到响应不得回写 snapshot。
+        let stopFetcher = SuspendingDeepSeekBalanceFetcher()
+        let stopHarness = makeHarnessWithCustomFetcher(stopFetcher)
+        stopHarness.manager.start()
+        stopHarness.manager.refreshNow()
+        await drain()
+        XCTAssertEqual(stopFetcher.continuations.count, 1)
+        stopHarness.manager.stop()
+        stopFetcher.resume(at: 0, with: .success(balanceResponse(cny: "88.00")))
+        await drain()
+        XCTAssertNil(stopHarness.manager.snapshot)
+    }
+
+    private final class SuspendingDeepSeekBalanceFetcher: DeepSeekBalanceFetching {
+        var continuations: [CheckedContinuation<[String: Any], Error>] = []
+
+        func getJSON(url: URL, headers: [String: String], timeout: TimeInterval) async throws -> [String: Any] {
+            try await withCheckedThrowingContinuation { continuation in
+                continuations.append(continuation)
+            }
+        }
+
+        func resume(at index: Int, with result: Result<[String: Any], Error>) {
+            continuations[index].resume(with: result)
+        }
+    }
+
+    private func makeHarnessWithCustomFetcher(_ fetcher: any DeepSeekBalanceFetching) -> (
+        manager: DeepSeekBalanceManager,
+        keyStore: FakeDeepSeekKeyStore
+    ) {
+        let suite = "DeepSeekBalanceManagerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let preferences = TokenUsagePreferences(userDefaults: defaults)
+        let keyStore = FakeDeepSeekKeyStore()
+        keyStore.storedKey = "sk-old"
+        let manager = DeepSeekBalanceManager(
+            preferences: preferences,
+            keyStore: keyStore,
+            fetcher: fetcher,
+            scheduler: FakeRepeatingScheduler(),
+            notificationClient: FakeTokenUsageNotificationClient(),
+            authorizationProvider: { true },
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        return (manager, keyStore)
+    }
+
     // MARK: - 工具
 
     private func makeHarness(

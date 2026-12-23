@@ -566,11 +566,11 @@ struct FeatureFactory {
         let cursor = LimitsCachingFetcher(inner: CursorLimitsFetcher(), cache: cache)
         // #04：用量侧 — GRDB 聚合存储 + 各本地采集器。
         let usageStore = GRDBUsageStore(databaseURL: GRDBUsageStore.defaultDatabaseURL)
-        // 检测到本机活跃 Magpie 用量日志时，各客户端采集器跳过经 Magpie 转发的记录，由 Magpie 权威记账。
-        let magpieActive = MagpiePresence.isActive()
+        // 动态探测本机 Magpie 用量日志（30s TTL 缓存），避免运行期新启用 Magpie 时全站双计。
+        let magpieActiveProvider: @Sendable () -> Bool = { MagpiePresence.isActiveCached() }
         let magpieCollector = MagpieUsageCollector(store: usageStore)
-        let claudeCollector = ClaudeUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
-        let codexCollector = CodexUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
+        let claudeCollector = ClaudeUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
+        let codexCollector = CodexUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
         // 会话日志里服务端下发的限额快照 → 限额缓存：主动请求失败时与 last-good 按采集时间择新。
         codexCollector.rateLimitSink = { [cache] in cache.storeLocalSnapshot($0) }
         // Kimi wire.jsonl 增量（模型持久化游标）。
@@ -583,19 +583,19 @@ struct FeatureFactory {
         let codebuddyCollector = CodebuddyUsageCollector(store: usageStore)
         // 期 3：B 类 SQLite 三家 — opencode（累积值差分 + fork 指纹）、
         // zcode（同 schema + providerID 黑名单 + model_usage 补全）、qoder（旧 DB + 新 JSONL）。
-        let opencodeCollector = OpencodeUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
-        let zcodeCollector = ZcodeUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
-        let qoderCollector = QoderUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
+        let opencodeCollector = OpencodeUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
+        let zcodeCollector = ZcodeUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
+        let qoderCollector = QoderUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
         // 期 4：trae-cn 云端采集（opt-in + 手动 JWT）；ark-coding-plan 纯限额（arkcli 子进程）。
         let traeCnCollector = TraeCnUsageCollector(store: usageStore, preferences: preferences)
         // 期 6：本地会话/生成库直读 — dsh（zstd 多帧 JSONL）、antigravity（SQLite + protobuf）。
-        let dshCollector = DshUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
+        let dshCollector = DshUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
         let antigravityCollector = AntigravityUsageCollector(store: usageStore)
         // 期 7：本地来源扩容 — workbuddy / Qoder CN / Pi / Oh My Pi / GitHub Copilot。
         let workbuddyCollector = WorkbuddyUsageCollector(store: usageStore)
         let qoderCNCollector = QoderCNUsageCollector(store: usageStore)
-        let piCollector = PiUsageCollector(store: usageStore, skipMagpieProxied: magpieActive)
-        let ompCollector = OmpUsageCollector(store: usageStore)
+        let piCollector = PiUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
+        let ompCollector = OmpUsageCollector(store: usageStore, skipMagpieProxiedProvider: magpieActiveProvider)
         let copilotCollector = CopilotUsageCollector(store: usageStore)
         let arkCodingPlan = LimitsCachingFetcher(inner: ArkCodingPlanLimitsFetcher(), cache: cache)
         // 期 5：四家限额 fetcher — opencode（官方 API 档）、grok（OAuth 刷新 + billing）、

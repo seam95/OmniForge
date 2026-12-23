@@ -472,4 +472,42 @@ final class GRDBUsageStoreTests: XCTestCase {
         store = GRDBUsageStore(databaseURL: databaseURL)
         XCTAssertEqual(store.loadBucket(key)?.usage.totalTokens, 123)
     }
+
+    func test_cursorPersistsUpstreamProvider() {
+        let cursor = JSONLCursor(inode: 99, offset: 512, model: "gpt-6", upstreamProvider: "magpie-proxy")
+        store.storeCursor(path: "/tmp/codex.jsonl", cursor: cursor)
+
+        let reloaded = store.loadCursors()["/tmp/codex.jsonl"]
+        XCTAssertEqual(reloaded, cursor)
+    }
+
+    func test_commitScan_crossSourceGuardedDeltaAppliesOnce() throws {
+        let key = UsageBucketKey(
+            provider: .claude,
+            model: "claude-sonnet-5",
+            bucketStart: Date(timeIntervalSince1970: 1_784_700_000)
+        )
+        let delta = UsageBucketState(
+            key: key,
+            usage: TokenUsage(
+                inputTokens: 100,
+                cachedInputTokens: 0,
+                cacheCreationInputTokens: 0,
+                outputTokens: 50,
+                reasoningOutputTokens: 0,
+                totalTokens: 150
+            ),
+            conversationCount: 1
+        )
+        var commit = ScanCommit()
+        commit.crossSourceGuardedDeltas = [
+            CrossSourceGuardedDelta(guardKey: "xsrc:resp:r1", delta: delta)
+        ]
+
+        try store.commitScan(commit)
+        try store.commitScan(commit) // 模拟另一采集器并发提交同一 response_id
+
+        XCTAssertEqual(store.loadBucket(key)?.usage.totalTokens, 150)
+        XCTAssertEqual(store.loadBucket(key)?.conversationCount, 1)
+    }
 }

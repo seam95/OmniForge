@@ -36,7 +36,12 @@ enum GzipStreamDecoder {
         }) else {
             return false
         }
-        defer { _ = gzclose(gzFile) }
+        var closed = false
+        defer {
+            if !closed {
+                _ = gzclose(gzFile)
+            }
+        }
 
         var buffer = [UInt8](repeating: 0, count: chunkBytes)
         var pending = Data()
@@ -72,21 +77,42 @@ enum GzipStreamDecoder {
                 skippingOverlongLine = false
             }
 
-            pending.append(contentsOf: rest)
-
-            var slice = pending[...]
-            while let newline = slice.firstIndex(of: UInt8(ascii: "\n")) {
-                let lineBytes = slice[..<newline]
-                if lineBytes.count <= maxLineBytes {
-                    consume(String(decoding: lineBytes, as: UTF8.self))
+            // 仅在新增切片 rest 内扫描换行，避免接近 4MB 的大行每块重扫整个 pending（O(N²)）。
+            while let newline = rest.firstIndex(of: UInt8(ascii: "\n")) {
+                let prefixBytes = rest[..<newline]
+                if pending.isEmpty {
+                    if prefixBytes.count <= maxLineBytes {
+                        consume(String(decoding: prefixBytes, as: UTF8.self))
+                    }
+                } else if pending.count + prefixBytes.count <= maxLineBytes {
+                    pending.append(contentsOf: prefixBytes)
+                    consume(String(decoding: pending, as: UTF8.self))
+                    pending.removeAll(keepingCapacity: true)
+                } else {
+                    pending.removeAll(keepingCapacity: false)
                 }
-                slice = slice[slice.index(after: newline)...]
+                rest = rest[rest.index(after: newline)...]
             }
-            pending = Data(slice)
-            if pending.count > maxLineBytes {
-                skippingOverlongLine = true
-                pending.removeAll(keepingCapacity: false)
+
+            if !rest.isEmpty {
+                if pending.count + rest.count > maxLineBytes {
+                    skippingOverlongLine = true
+                    pending.removeAll(keepingCapacity: false)
+                } else {
+                    pending.append(contentsOf: rest)
+                }
             }
+        }
+
+        // zlib 遇截断 gzip 文件时 gzread 会先返回已解压字节随后返回 0（而非 -1），
+        // 真实错误 Z_BUF_ERROR 位于 gzerror 与 gzclose 中；必须双检通过才消费尾行并返回 true。
+        var errnum: Int32 = Z_OK
+        _ = gzerror(gzFile, &errnum)
+        let reachedEOF = gzeof(gzFile) != 0
+        let closeStatus = gzclose(gzFile)
+        closed = true
+        guard errnum == Z_OK, reachedEOF, closeStatus == Z_OK else {
+            return false
         }
 
         // 最后一行若未以换行结尾且未超长，也正常消费。

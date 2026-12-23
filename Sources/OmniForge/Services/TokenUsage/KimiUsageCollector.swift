@@ -184,7 +184,7 @@ final class KimiUsageCollector: UsageCollecting {
         guard !files.isEmpty else { return }
 
         var cursors = store.loadCursors()
-        var seen = store.loadSeenKeys()
+        var seen = store.loadSeenKeys(prefixes: ["kimi:", "kimi-code:"])
         var newSeen = Set<String>()
         let aggregator = UsageAggregator { [store] key in
             store.loadBucket(key)
@@ -222,7 +222,7 @@ final class KimiUsageCollector: UsageCollecting {
             commit.cursors[fileURL.path] = cursor
         }
 
-        commit.buckets = aggregator.drainTouched()
+        commit.bucketDeltas = aggregator.drainDeltas()
         commit.newSeenKeys = newSeen
         // 只写新见 key（seen_at = 首次实际看见时间），避免每次扫描把全量
         // key 的 seen_at 整体重写（截断退化、LRU 语义失真；参考 #09 评审 H4）。

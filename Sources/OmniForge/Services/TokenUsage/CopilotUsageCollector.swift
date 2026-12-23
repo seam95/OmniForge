@@ -155,17 +155,9 @@ final class CopilotUsageCollector: JSONLUsageCollectorBase {
     // MARK: - 扫描
 
     /// 全量一轮：枚举 → 指纹跳过未变文件 → 只读解析 → 内存聚合 → 单事务提交。
-    override func performScan() {
-        let scan = ScanContext(
-            provider: provider,
-            aggregator: UsageAggregator { [store] key in
-                store.loadBucket(key)
-            },
-            seen: store.loadSeenKeys()
-        )
-        var pendingSignatures: [String: FileFingerprint] = [:]
-
-        // 1. session-store.db（主源）。
+    @discardableResult
+    override func performScan() -> Bool {
+        var changedDatabases: [(url: URL, fingerprint: FileFingerprint)] = []
         for databaseURL in databaseURLs {
             guard fileManager.fileExists(atPath: databaseURL.path),
                   let fingerprint = Self.fileFingerprint(
@@ -174,8 +166,37 @@ final class CopilotUsageCollector: JSONLUsageCollectorBase {
                   ) else {
                 continue
             }
-            let path = databaseURL.path
-            if fileSignatures[path] == fingerprint { continue }
+            if fileSignatures[databaseURL.path] == fingerprint { continue }
+            changedDatabases.append((databaseURL, fingerprint))
+        }
+
+        var changedOTELFiles: [(url: URL, fingerprint: FileFingerprint)] = []
+        for otelURL in enumerateOTELFiles() {
+            guard let fingerprint = Self.fileFingerprint(
+                forPath: otelURL.path,
+                fileManager: fileManager
+            ) else {
+                continue
+            }
+            if fileSignatures[otelURL.path] == fingerprint { continue }
+            changedOTELFiles.append((otelURL, fingerprint))
+        }
+
+        guard !changedDatabases.isEmpty || !changedOTELFiles.isEmpty else {
+            return true
+        }
+
+        let scan = ScanContext(
+            provider: provider,
+            aggregator: UsageAggregator { [store] key in
+                store.loadBucket(key)
+            },
+            seen: store.loadSeenKeys(prefixes: ["copilot:"])
+        )
+        var pendingSignatures: [String: FileFingerprint] = [:]
+
+        // 1. session-store.db（主源）。
+        for (databaseURL, fingerprint) in changedDatabases {
             parsedDatabaseCount += 1
             let result = readSessionStoreEvents(from: databaseURL)
             guard case .unavailable = result else {
@@ -191,27 +212,19 @@ final class CopilotUsageCollector: JSONLUsageCollectorBase {
                     }
                 }
                 // .missingTable 与 .rows 都代表库可读：缓存指纹，避免每轮重开 VS Code 索引库。
-                pendingSignatures[path] = fingerprint
+                pendingSignatures[databaseURL.path] = fingerprint
                 continue
             }
         }
 
         // 2. OTEL JSONL（可选兜底）。
-        for otelURL in enumerateOTELFiles() {
-            guard let fingerprint = Self.fileFingerprint(
-                forPath: otelURL.path,
-                fileManager: fileManager
-            ) else {
-                continue
-            }
-            let path = otelURL.path
-            if fileSignatures[path] == fingerprint { continue }
+        for (otelURL, fingerprint) in changedOTELFiles {
             parsedOTELFileCount += 1
             switch readOTELFile(from: otelURL) {
             case .unavailable:
                 continue // 不缓存指纹：下轮重试
             case .skipped:
-                pendingSignatures[path] = fingerprint
+                pendingSignatures[otelURL.path] = fingerprint
             case let .events(events):
                 for event in events {
                     scan.ingest(
@@ -222,25 +235,28 @@ final class CopilotUsageCollector: JSONLUsageCollectorBase {
                         bucketStart: event.bucketStart
                     )
                 }
-                pendingSignatures[path] = fingerprint
+                pendingSignatures[otelURL.path] = fingerprint
             }
         }
 
-        // 3. 单事务提交桶 + 新见 key；提交失败不推进任何指纹，下轮重扫重算。
-        let buckets = scan.aggregator.drainTouched()
-        guard !buckets.isEmpty else {
+        // 3. 单事务增量提交桶 + 新见 key（使用 bucketDeltas 防止与 Magpie 归属同桶覆盖）；
+        //    提交失败不推进任何指纹，下轮重扫重算。
+        let deltas = scan.aggregator.drainDeltas()
+        guard !deltas.isEmpty else {
             fileSignatures.merge(pendingSignatures) { _, latest in latest }
-            return
+            return true
         }
         var commit = ScanCommit()
-        commit.buckets = buckets
+        commit.bucketDeltas = deltas
         commit.newSeenKeys = scan.drainNewSeen()
         commit.seenAt = Date()
         do {
             try store.commitScan(commit)
             fileSignatures.merge(pendingSignatures) { _, latest in latest }
+            return true
         } catch {
             print("[CopilotUsageCollector] commitScan failed, will retry next scan: \(error)")
+            return false
         }
     }
 

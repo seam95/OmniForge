@@ -42,6 +42,18 @@ class JSONLUsageCollectorBase: UsageCollecting {
     private var rescanRequested = false
     private var backfillCompleted = false
 
+    var hasCompletedBackfill: Bool {
+        triggerLock.lock()
+        defer { triggerLock.unlock() }
+        return backfillCompleted
+    }
+
+    private func setBackfillCompleted(_ completed: Bool) {
+        triggerLock.lock()
+        backfillCompleted = completed
+        triggerLock.unlock()
+    }
+
     // MARK: - 子类注入点
 
     /// 是否以默认（真实用户）目录构造（测试进程守护，见 `start()`）。
@@ -198,18 +210,22 @@ class JSONLUsageCollectorBase: UsageCollecting {
     /// 串行队列上执行完整一轮扫描（含回填状态与回调通知）。
     private func performScanCycle() {
         scanCount += 1
-        let isBackfill = !backfillCompleted
+        let isBackfill = !hasCompletedBackfill
         if isBackfill {
             notifyBackfill(true)
         }
 
-        performScan()
+        let didSucceed = performScan()
 
         if isBackfill {
-            backfillCompleted = true
+            if didSucceed {
+                setBackfillCompleted(true)
+            }
             notifyBackfill(false)
         }
-        notifyUsageChanged()
+        if didSucceed {
+            notifyUsageChanged()
+        }
 
         // 锁内直接续跑 rescan：避免 scanning=false 到再次触发之间的空隙产生双触发竞态。
         triggerLock.lock()
@@ -235,9 +251,10 @@ class JSONLUsageCollectorBase: UsageCollecting {
     ///
     /// 非游标型采集器（如 SQLite/指纹跳过的 Antigravity、Copilot）覆盖本方法，
     /// 复用基类的调度骨架（信号合并、回填标记、通知）与 `ScanContext`。
-    func performScan() {
+    @discardableResult
+    func performScan() -> Bool {
         let files = enumerateFiles()
-        guard !files.isEmpty else { return }
+        guard !files.isEmpty else { return true }
 
         var cursors = store.loadCursors()
         if shortCircuitsUnchangedFiles {
@@ -250,7 +267,7 @@ class JSONLUsageCollectorBase: UsageCollecting {
                 }
                 return cursor.inode != inode || cursor.offset != size
             }
-            guard hasPendingWork else { return }
+            guard hasPendingWork else { return true }
         }
 
         let scan = ScanContext(provider: provider, aggregator: UsageAggregator { [store] key in
@@ -269,6 +286,7 @@ class JSONLUsageCollectorBase: UsageCollecting {
         }
 
         commit.bucketDeltas = scan.aggregator.drainDeltas()
+        commit.crossSourceGuardedDeltas = scan.drainCrossSourceGuardedDeltas()
         commit.newSeenKeys = scan.drainNewSeen()
         // seen_at = 首次实际看见时间；只写新见 key，避免全量重写
         // （截断退化、LRU 语义失真；参考 #09 评审 H4）。
@@ -279,9 +297,11 @@ class JSONLUsageCollectorBase: UsageCollecting {
         do {
             try store.commitScan(commit)
             didCommitFileSignatureUpdates()
+            return true
         } catch {
             // 提交失败：内存进度随本轮丢弃（cursors 局部变量），下轮重扫重算。
             print("[UsageCollector] commitScan failed, will rescan from last committed cursors: \(error)")
+            return false
         }
     }
 
@@ -376,6 +396,55 @@ extension JSONLUsageCollectorBase {
             } else {
                 messageStateUpdates.append((provider, entries))
             }
+        }
+
+        /// 跨源事务级互斥增量列表（随原子提交落库，防并发扫描 TOCTOU 双计）。
+        private var guardedEntries: [(id: UUID, item: CrossSourceGuardedDelta)] = []
+
+        var crossSourceGuardedDeltas: [CrossSourceGuardedDelta] {
+            guardedEntries.map(\.item)
+        }
+
+        @discardableResult
+        func ingestCrossSourceGuarded(
+            guardKey: String,
+            additionalSeenKeys: [String] = [],
+            usage delta: TokenUsage,
+            conversationDelta: Int = 0,
+            model: String,
+            bucketStart: Date?,
+            overrideProvider: TokenUsageProvider? = nil
+        ) -> UUID? {
+            guard let bucketStart else { return nil }
+            let id = UUID()
+            let bucketState = UsageBucketState(
+                key: UsageBucketKey(
+                    provider: overrideProvider ?? provider,
+                    model: model,
+                    bucketStart: bucketStart
+                ),
+                usage: delta,
+                conversationCount: conversationDelta
+            )
+            guardedEntries.append((
+                id: id,
+                item: CrossSourceGuardedDelta(
+                    guardKey: guardKey,
+                    delta: bucketState,
+                    additionalSeenKeys: additionalSeenKeys
+                )
+            ))
+            return id
+        }
+
+        func cancelCrossSourceGuarded(_ id: UUID) {
+            guardedEntries.removeAll { $0.id == id }
+        }
+
+        func drainCrossSourceGuardedDeltas() -> [CrossSourceGuardedDelta] {
+            let drained = guardedEntries.map(\.item)
+            guardedEntries.removeAll()
+            return drained
         }
 
         /// 取出并清空消息状态变更（基类扫描末尾统一提交）。

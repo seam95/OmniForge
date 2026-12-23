@@ -85,7 +85,7 @@ class OpencodeSchemaCollectorBase: SQLiteUsageCollectorBase {
                     let rowSession = row["session_id"] as String?
                     let lookupID = rowID ?? decoded.id
                     let data: OpencodeMessageData
-                    if decoded.effectiveProviderID == nil,
+                    if decoded.effectiveProviderID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
                        let lookupID,
                        let supplemental = supplementalProviders[lookupID] {
                         data = OpencodeMessageData(
@@ -209,19 +209,20 @@ final class OpencodeUsageCollector: OpencodeSchemaCollectorBase {
     }
 
     private let configuredDatabaseURL: URL
-    private let configuredSkipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
 
     init(
         store: UsageStoring,
         databaseURL: URL = OpencodeUsageCollector.defaultDatabaseURL(),
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.configuredDatabaseURL = databaseURL
-        self.configuredSkipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: .opencode,
             store: store,
@@ -234,14 +235,14 @@ final class OpencodeUsageCollector: OpencodeSchemaCollectorBase {
 
     override var schemaDatabaseURL: URL? { configuredDatabaseURL }
 
-    override var skipMagpieProxied: Bool { configuredSkipMagpieProxied }
+    override var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
 
     override var usesRealDirectories: Bool {
         configuredDatabaseURL == OpencodeUsageCollector.defaultDatabaseURL()
     }
 
     override func isNativeMessage(_ data: OpencodeMessageData) -> Bool {
-        if configuredSkipMagpieProxied,
+        if skipMagpieProxiedProvider(),
            (data.effectiveProviderID ?? "").lowercased().hasPrefix("magpie") {
             return false
         }

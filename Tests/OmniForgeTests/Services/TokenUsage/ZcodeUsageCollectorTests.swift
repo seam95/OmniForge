@@ -168,6 +168,48 @@ final class ZcodeUsageCollectorTests: XCTestCase {
         filteredCollector.stop()
     }
 
+    func test_scan_emptyProviderID_fallsBackToModelUsage() throws {
+        let queue = try DatabaseQueue(path: databaseURL.path)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE message (
+                    id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    time_created INTEGER, time_updated INTEGER, data TEXT
+                )
+            """)
+            try db.execute(sql: """
+                CREATE TABLE model_usage (
+                    assistant_message_id TEXT, provider_id TEXT
+                )
+            """)
+            let magpieEmptyProvider = #"{"role":"assistant","modelID":"GLM-5.4","providerID":"","time":{"created":1784502000000,"completed":1784502000000},"tokens":{"input":500,"output":50,"reasoning":0,"cache":{"read":0,"write":0}}}"#
+            let directEmptyProvider = #"{"role":"assistant","modelID":"GLM-5.4","providerID":"","time":{"created":1784502001000,"completed":1784502001000},"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}"#
+            try db.execute(
+                sql: "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["m_empty_magpie", "s1", 1_784_500_000, 1_784_500_000, magpieEmptyProvider]
+            )
+            try db.execute(
+                sql: "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["m_empty_direct", "s2", 1_784_500_000, 1_784_500_000, directEmptyProvider]
+            )
+            try db.execute(sql: "INSERT INTO model_usage VALUES ('m_empty_magpie', 'magpie-zcode')")
+            try db.execute(sql: "INSERT INTO model_usage VALUES ('m_empty_direct', 'account:bigmodel')")
+        }
+
+        let filtered = ZcodeUsageCollector(
+            store: store,
+            databaseURL: databaseURL,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: FakeDirectoryWatcher()
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 120, "空串 providerID 必须回退查 model_usage 并跳过 magpie-zcode")
+        filtered.stop()
+    }
+
     func test_scan_newSchemaWithoutProvider_keepsNativeAndFiltersSubagentByModelPrefix() throws {
         // 2026-09-14 起 fork 只落 modelId、provider 字段缺失：原生模型照常采集并
         // 以真实模型名归桶；子代理模型（claude/gpt 系）按前缀剔除，防重复计数。

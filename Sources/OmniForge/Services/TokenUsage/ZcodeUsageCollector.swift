@@ -23,19 +23,20 @@ final class ZcodeUsageCollector: OpencodeSchemaCollectorBase {
     }
 
     private let configuredDatabaseURL: URL
-    private let configuredSkipMagpieProxied: Bool
+    private let skipMagpieProxiedProvider: @Sendable () -> Bool
 
     init(
         store: UsageStoring,
         databaseURL: URL = ZcodeUsageCollector.defaultDatabaseURL(),
         skipMagpieProxied: Bool = false,
+        skipMagpieProxiedProvider: (@Sendable () -> Bool)? = nil,
         fileManager: FileManager = .default,
         scheduler: RepeatingScheduling = TimerRepeatingScheduler(),
         watcher: DirectoryWatching = DispatchSourceDirectoryWatcher(),
         scanInterval: TimeInterval = JSONLUsageCollectorBase.defaultScanInterval
     ) {
         self.configuredDatabaseURL = databaseURL
-        self.configuredSkipMagpieProxied = skipMagpieProxied
+        self.skipMagpieProxiedProvider = skipMagpieProxiedProvider ?? { skipMagpieProxied }
         super.init(
             provider: .zcode,
             store: store,
@@ -52,7 +53,7 @@ final class ZcodeUsageCollector: OpencodeSchemaCollectorBase {
 
     override var outputIncludesReasoning: Bool { true }
 
-    override var skipMagpieProxied: Bool { configuredSkipMagpieProxied }
+    override var skipMagpieProxied: Bool { skipMagpieProxiedProvider() }
 
     override var usesRealDirectories: Bool {
         configuredDatabaseURL == ZcodeUsageCollector.defaultDatabaseURL()
@@ -83,7 +84,7 @@ final class ZcodeUsageCollector: OpencodeSchemaCollectorBase {
     override func isNativeMessage(_ data: OpencodeMessageData) -> Bool {
         // 兼容 v2 嵌套 model.providerID 以及 model_usage.provider_id。
         let provider = (data.effectiveProviderID ?? "").lowercased()
-        if configuredSkipMagpieProxied && provider.contains("magpie") {
+        if skipMagpieProxiedProvider() && provider.contains("magpie") {
             return false
         }
         if provider.isEmpty {

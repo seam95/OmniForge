@@ -277,6 +277,53 @@ final class PiUsageCollectorTests: XCTestCase {
         filtered.stop()
     }
 
+    func test_incrementalResume_preservesUpstreamProviderAndClearsWhenModelChangeOmitsProvider() throws {
+        let watcher2 = FakeDirectoryWatcher()
+        let file = try writeSession(project: "--tmp-proj--", lines: [
+            sessionLine(id: sessionID),
+            modelChangeLine(model: "deepseek-v4.1-flash", provider: "magpie-pialo"),
+            messageLine(id: "m1", usage: ["input": 100, "output": 10]),
+        ])
+        let filtered = PiUsageCollector(
+            store: store,
+            sessionsDirectory: sessionsDir,
+            skipMagpieProxied: true,
+            scheduler: FakeRepeatingScheduler(),
+            watcher: watcher2
+        )
+        filtered.start()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 1 }
+        XCTAssertEqual(store.totalTokens(), 0)
+        XCTAssertEqual(store.cursors[file.standardizedFileURL.path]?.upstreamProvider, "magpie-pialo")
+
+        // 第二轮增量只有 message，应沿用游标恢复的 magpie-pialo 并继续跳过。
+        try append(
+            messageLine(id: "m2", timestamp: "2026-10-22T03:29:00.000Z", usage: ["input": 200, "output": 20]),
+            to: file
+        )
+        watcher2.simulateChange()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 2 }
+        XCTAssertEqual(store.totalTokens(), 0, "增量续读保留 magpie-pialo 上游 provider")
+
+        // 第三轮 model_change 省略 provider（nil），必须覆盖清空旧 magpie-pialo，恢复直连入账。
+        try append(
+            modelChangeLine(model: "gemini-2.5", provider: nil, timestamp: "2026-10-22T03:30:00.000Z"),
+            to: file
+        )
+        try append(
+            messageLine(id: "m3", timestamp: "2026-10-22T03:30:10.000Z", usage: ["input": 50, "output": 5]),
+            to: file
+        )
+        watcher2.simulateChange()
+        filtered.waitForIdle()
+        pumpUntil { filtered.scanCount == 3 }
+        XCTAssertEqual(store.totalTokens(), 55, "省略 provider 的 model_change 必须清空旧 magpie*")
+        XCTAssertNil(store.cursors[file.standardizedFileURL.path]?.upstreamProvider)
+        filtered.stop()
+    }
+
     // MARK: - 生命周期 / 保护
 
     func test_defaultSessionsDirectory_isPiAgentSessions() {
