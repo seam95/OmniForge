@@ -284,7 +284,14 @@ private struct StickyNotesContent: View {
     /// 行首竖色条（设计稿 03）：宽 3.5、高 15、圆角 2；已完成行半透明。
     private func colorBar(for color: StickyNoteColor, faded: Bool) -> some View {
         RoundedRectangle(cornerRadius: 2, style: .continuous)
-            .fill(StickyNotePalette.palette(for: color).accent.opacity(faded ? 0.45 : 1))
+            .fill(StickyNotePalette.palette(for: color).swatch.opacity(faded ? 0.45 : 1))
+            .overlay(
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .strokeBorder(
+                        Color.black.opacity(color == .white ? (faded ? 0.10 : 0.18) : 0),
+                        lineWidth: 0.5
+                    )
+            )
             .frame(width: 3.5, height: 15)
     }
 

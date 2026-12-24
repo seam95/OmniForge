@@ -1,14 +1,32 @@
 import SwiftUI
 
-/// 四色便签语义色板（燕麦黄/灰绿/石灰蓝/陶粉低饱和纸质色系）。
+/// 五色便签语义色板（燕麦黄/灰绿/石灰蓝/陶粉低饱和纸质色系 + 纯白）。
 /// 亮色为设计稿给定 hex；暗色为同色相低明度纸背 + 底色压暗文字；
-/// accent 用于色点与选中高亮环（陶粉 accent 为按其余三色明度规律推得的补值）。
+/// accent 用于选中高亮环、状态栏提醒文字与字号面板选中项（陶粉 accent 为按其余三色明度规律推得的补值）；
+/// swatch 用于色点与列表色条，默认等同 accent，白色主题单独使用纯白。
 struct StickyNotePalette {
     let backgroundLight: Color
     let backgroundDark: Color
     let accent: Color
     let textLight: Color
     let textDark: Color
+    let swatch: Color
+
+    init(
+        backgroundLight: Color,
+        backgroundDark: Color,
+        accent: Color,
+        textLight: Color,
+        textDark: Color,
+        swatch: Color? = nil
+    ) {
+        self.backgroundLight = backgroundLight
+        self.backgroundDark = backgroundDark
+        self.accent = accent
+        self.textLight = textLight
+        self.textDark = textDark
+        self.swatch = swatch ?? accent
+    }
 
     func background(colorScheme: ColorScheme) -> Color {
         colorScheme == .dark ? backgroundDark : backgroundLight
@@ -56,6 +74,16 @@ struct StickyNotePalette {
                 textLight: Color(red: 0.478, green: 0.306, blue: 0.267),
                 textDark: Color(red: 0.88, green: 0.84, blue: 0.83)
             )
+        case .white:
+            // 纯白：底 #FFFFFF / 正文 #37363A / accent #7C7C82（中性灰，白底可读）/ 色点 #FFFFFF
+            return StickyNotePalette(
+                backgroundLight: Color(red: 1.0, green: 1.0, blue: 1.0),
+                backgroundDark: Color(red: 0.173, green: 0.173, blue: 0.180),
+                accent: Color(red: 0.486, green: 0.486, blue: 0.510),
+                textLight: Color(red: 0.216, green: 0.212, blue: 0.227),
+                textDark: Color(red: 0.925, green: 0.925, blue: 0.941),
+                swatch: Color(red: 1.0, green: 1.0, blue: 1.0)
+            )
         }
     }
 }
@@ -68,8 +96,8 @@ enum StickyNoteChrome {
     static let resizeHandleLength: CGFloat = 16
     /// 工具栏按钮通用尺寸。
     static let toolbarButtonSize: CGFloat = 22
-    /// 窄窗口时色点组收起的宽度阈值。
-    static let colorDotsCollapseWidth: CGFloat = 272
+    /// 窄窗口时色点组收起的宽度阈值；五色点组（约 87pt）+ 握把 + 六个工具按钮所需宽度。
+    static let colorDotsCollapseWidth: CGFloat = 304
     /// 置顶激活态按钮的橙色底（白图标压其上）。
     static let pinActiveBackground = Color(red: 0.96, green: 0.62, blue: 0.04)
     /// 状态栏「已保存」指示绿点。

@@ -1313,6 +1313,7 @@ struct Strings: Equatable {
     let stickyNoteColorMint: String
     let stickyNoteColorBlue: String
     let stickyNoteColorPink: String
+    let stickyNoteColorWhite: String
     let stickyNotePin: String
     let stickyNoteUnpin: String
     let stickyNoteSetReminder: String

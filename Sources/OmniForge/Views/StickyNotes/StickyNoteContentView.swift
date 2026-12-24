@@ -145,8 +145,12 @@ struct StickyNoteContentView: View {
                 let dot = StickyNotePalette.palette(for: color)
                 let isSelected = note.color == color
                 Circle()
-                    .fill(dot.accent)
+                    .fill(dot.swatch)
                     .frame(width: 11, height: 11)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5)
+                    )
                     .overlay(
                         Circle()
                             .strokeBorder(
@@ -169,6 +173,7 @@ struct StickyNoteContentView: View {
         case .mint: return strings.stickyNoteColorMint
         case .blue: return strings.stickyNoteColorBlue
         case .pink: return strings.stickyNoteColorPink
+        case .white: return strings.stickyNoteColorWhite
         }
     }
 

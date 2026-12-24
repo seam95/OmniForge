@@ -1213,6 +1213,7 @@ extension Strings {
         stickyNoteColorMint: "设为灰绿便签",
         stickyNoteColorBlue: "设为石灰蓝便签",
         stickyNoteColorPink: "设为陶粉便签",
+        stickyNoteColorWhite: "设为纯白便签",
         stickyNotePin: "置顶便签",
         stickyNoteUnpin: "取消置顶",
         stickyNoteSetReminder: "设置提醒",

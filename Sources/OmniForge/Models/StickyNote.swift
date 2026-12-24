@@ -6,6 +6,7 @@ enum StickyNoteColor: String, Codable, CaseIterable {
     case mint
     case blue
     case pink
+    case white
 }
 
 /// 桌面便签值类型。`hidden` 与 `completed` 独立（对齐参考应用数据语义）：

@@ -1213,6 +1213,7 @@ extension Strings {
         stickyNoteColorMint: "Set sage green note",
         stickyNoteColorBlue: "Set slate blue note",
         stickyNoteColorPink: "Set terracotta note",
+        stickyNoteColorWhite: "Set white note",
         stickyNotePin: "Pin note",
         stickyNoteUnpin: "Unpin note",
         stickyNoteSetReminder: "Set reminder",
