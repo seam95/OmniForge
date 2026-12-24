@@ -86,4 +86,28 @@ final class StickyNotePaletteTests: XCTestCase {
         XCTAssertEqual(Strings.zhHans.stickyNoteColorWhite, "设为纯白便签")
         XCTAssertEqual(Strings.en.stickyNoteColorWhite, "Set white note")
     }
+
+    func test_markdownDerivedColors_existForAllPalettesInLightAndDarkModes() {
+        for color in StickyNoteColor.allCases {
+            let palette = StickyNotePalette.palette(for: color)
+            for scheme in [ColorScheme.light, ColorScheme.dark] {
+                XCTAssertNotNil(NSColor(palette.codeBackground(colorScheme: scheme)).usingColorSpace(.sRGB))
+                XCTAssertNotNil(NSColor(palette.codeBorder(colorScheme: scheme)).usingColorSpace(.sRGB))
+                XCTAssertNotNil(NSColor(palette.quoteBar(colorScheme: scheme)).usingColorSpace(.sRGB))
+                XCTAssertNotNil(NSColor(palette.dividerColor(colorScheme: scheme)).usingColorSpace(.sRGB))
+                XCTAssertNotNil(NSColor(palette.linkColor(colorScheme: scheme)).usingColorSpace(.sRGB))
+                XCTAssertNotNil(NSColor(palette.checkboxUncheckedColor(colorScheme: scheme)).usingColorSpace(.sRGB))
+            }
+        }
+    }
+
+    func test_markdownPreviewStrings_areNonEmptyInChineseAndEnglish() {
+        for strings in [Strings.zhHans, Strings.en] {
+            XCTAssertFalse(strings.stickyNotePreview.isEmpty)
+            XCTAssertFalse(strings.stickyNoteEdit.isEmpty)
+            XCTAssertFalse(strings.stickyNotePreviewTooltip.isEmpty)
+            XCTAssertFalse(strings.stickyNoteEditTooltip.isEmpty)
+            XCTAssertFalse(strings.stickyNotePreviewEmpty.isEmpty)
+        }
+    }
 }

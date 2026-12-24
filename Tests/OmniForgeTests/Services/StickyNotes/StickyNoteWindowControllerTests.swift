@@ -354,6 +354,107 @@ final class StickyNoteWindowControllerTests: XCTestCase {
         XCTAssertGreaterThan(textView.textContainer?.containerSize.width ?? 0, 100)
     }
 
+    // MARK: - Markdown 预览快捷键与焦点策略
+
+    func test_panel_commandETogglesPreviewOnlyWhenExpandedAndIgnoresOtherModifiers() {
+        let note = StickyNote(content: "# 标题", isMarkdownPreview: false)
+        var toggleCount = 0
+        let actions = StickyNoteViewActions(
+            onContentChanged: { _, _ in },
+            onColorSelected: { _, _ in },
+            onTogglePin: { _ in },
+            onToggleCollapse: { _ in },
+            onToggleMarkdownPreview: { _ in toggleCount += 1 },
+            onSetMarkdownPreview: { _, _ in },
+            onSetFontSize: { _, _ in },
+            onSetLineHeight: { _, _ in },
+            onComplete: { _ in },
+            onCreateNew: {},
+            onSetReminder: { _, _ in .failure(.noteNotFound) },
+            onClearReminder: { _ in }
+        )
+        let controller = StickyNoteWindowController(
+            note: note,
+            actionsProvider: { actions },
+            stringsProvider: { .en }
+        )
+        controllers.append(controller)
+        guard let panel = panel(of: controller) else { return XCTFail("便签窗口未创建") }
+
+        let cmdE = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "e",
+            charactersIgnoringModifiers: "e",
+            isARepeat: false,
+            keyCode: 14
+        )!
+        let cmdShiftE = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "E",
+            charactersIgnoringModifiers: "e",
+            isARepeat: false,
+            keyCode: 14
+        )!
+        let plainE = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "e",
+            charactersIgnoringModifiers: "e",
+            isARepeat: false,
+            keyCode: 14
+        )!
+
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdE))
+        XCTAssertEqual(toggleCount, 1)
+
+        XCTAssertFalse(panel.performKeyEquivalent(with: cmdShiftE))
+        XCTAssertFalse(panel.performKeyEquivalent(with: plainE))
+        XCTAssertEqual(toggleCount, 1)
+
+        var collapsedNote = note
+        collapsedNote.collapsed = true
+        controller.apply(note: collapsedNote)
+        XCTAssertFalse(panel.performKeyEquivalent(with: cmdE), "折叠态不得响应 ⌘E")
+        XCTAssertEqual(toggleCount, 1)
+    }
+
+    func test_enteringPreview_resignsTextViewFirstResponderAndBlocksTypingFocus() {
+        var note = StickyNote(content: "- [ ] 任务", isMarkdownPreview: false)
+        let controller = makeController(note: note)
+        guard let panel = panel(of: controller),
+              let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签面板或正文 NSTextView")
+        }
+
+        panel.makeFirstResponder(textView)
+        XCTAssertTrue(panel.firstResponder === textView)
+
+        note.isMarkdownPreview = true
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        XCTAssertFalse(panel.firstResponder is NSTextView, "进入预览态后必须释放输入框第一响应者")
+        XCTAssertFalse(textView.isEditable, "预览态隐藏的 NSTextView 不得保持可编辑")
+
+        controller.activateForTyping()
+        drainMainRunLoop()
+        XCTAssertFalse(panel.firstResponder is NSTextView, "预览态调用 activateForTyping 不得聚焦隐藏输入框")
+    }
+
     // MARK: - Helpers
 
     private func makeController(note: StickyNote) -> StickyNoteWindowController {

@@ -173,6 +173,28 @@ final class StickyNoteManager: ObservableObject {
         setCollapse(id: id, collapsed: !note.collapsed)
     }
 
+    /// 设置单张便签的 Markdown 预览模式并持久化同步窗口。
+    func setMarkdownPreview(id: UUID, enabled: Bool) {
+        guard let note = notes.first(where: { $0.id == id }),
+              note.isMarkdownPreview != enabled else { return }
+        mutate(id) { $0.isMarkdownPreview = enabled }
+        syncWindow(id: id)
+    }
+
+    /// 切换单张便签的 Markdown 预览模式。
+    func toggleMarkdownPreview(id: UUID) {
+        guard let note = notes.first(where: { $0.id == id }) else { return }
+        setMarkdownPreview(id: id, enabled: !note.isMarkdownPreview)
+    }
+
+    /// 预览态直接勾选/取消勾选待办项：精准回写对应行并走正常防抖保存。
+    func toggleTaskItem(id: UUID, lineIndex: Int) {
+        guard let note = notes.first(where: { $0.id == id }) else { return }
+        let updated = StickyNoteMarkdownParser.togglingTask(in: note.content, atLine: lineIndex)
+        guard updated != note.content else { return }
+        updateContent(id: id, content: updated)
+    }
+
     /// 设置正文字号（工具栏 Aa 档位面板）：仅接受档位表内的值。
     /// 调整后写入「新建便签默认排版」偏好（最后使用即默认），重启后保留；
     /// 存量便签各存各的列，不回写。

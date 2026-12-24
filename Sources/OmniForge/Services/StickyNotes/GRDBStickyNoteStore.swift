@@ -64,6 +64,12 @@ final class GRDBStickyNoteStore: StickyNoteStore {
                 t.add(column: "lineHeight", .double).notNull().defaults(to: StickyNote.defaultLineHeight)
             }
         }
+        // v5：Markdown 预览模式持久化状态；旧便签默认保持编辑态。
+        migrator.registerMigration("addStickyNoteMarkdownPreview") { db in
+            try db.alter(table: "stickyNote") { t in
+                t.add(column: "isMarkdownPreview", .boolean).notNull().defaults(to: false)
+            }
+        }
         return migrator
     }
 
@@ -135,6 +141,7 @@ private struct StickyNoteDBRecord: Codable, FetchableRecord, PersistableRecord {
     var hidden: Bool
     var completed: Bool
     var collapsed: Bool
+    var isMarkdownPreview: Bool
     var fontSize: Double
     var lineHeight: Double
     var reminderAt: Double?
@@ -156,6 +163,7 @@ private struct StickyNoteDBRecord: Codable, FetchableRecord, PersistableRecord {
         self.hidden = note.hidden
         self.completed = note.completed
         self.collapsed = note.collapsed
+        self.isMarkdownPreview = note.isMarkdownPreview
         self.fontSize = note.fontSize
         self.lineHeight = note.lineHeight
         self.reminderAt = note.reminderAt?.timeIntervalSince1970
@@ -181,6 +189,7 @@ private struct StickyNoteDBRecord: Codable, FetchableRecord, PersistableRecord {
             hidden: hidden,
             completed: completed,
             collapsed: collapsed,
+            isMarkdownPreview: isMarkdownPreview,
             fontSize: fontSize,
             lineHeight: lineHeight,
             reminderAt: reminderAt.map(Date.init(timeIntervalSince1970:)),

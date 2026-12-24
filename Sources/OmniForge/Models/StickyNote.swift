@@ -34,6 +34,8 @@ struct StickyNote: Identifiable, Codable, Equatable {
     var hidden: Bool
     var completed: Bool
     var collapsed: Bool
+    /// Markdown 预览模式；false = 纯文本编辑态（默认），旧库迁移缺列时补 false。
+    var isMarkdownPreview: Bool
     /// 正文字号（pt）；旧库迁移缺列时由存储层补默认档。
     var fontSize: Double
     /// 正文行高倍数；渲染换算为行间距（见 StickyNoteTextEditor.applyStyle）。
@@ -57,6 +59,7 @@ struct StickyNote: Identifiable, Codable, Equatable {
         hidden: Bool = false,
         completed: Bool = false,
         collapsed: Bool = false,
+        isMarkdownPreview: Bool = false,
         fontSize: Double = StickyNote.defaultFontSize,
         lineHeight: Double = StickyNote.defaultLineHeight,
         reminderAt: Date? = nil,
@@ -75,6 +78,7 @@ struct StickyNote: Identifiable, Codable, Equatable {
         self.hidden = hidden
         self.completed = completed
         self.collapsed = collapsed
+        self.isMarkdownPreview = isMarkdownPreview
         self.fontSize = fontSize
         self.lineHeight = lineHeight
         self.reminderAt = reminderAt
@@ -105,9 +109,8 @@ struct StickyNote: Identifiable, Codable, Equatable {
         }
     }
 
-    /// 管理页摘要：首行去空白；空内容返回空串（占位由展示层处理）。
+    /// 管理页摘要：剥除常见 Markdown 标记与纯围栏/分割线行；空内容返回空串（占位由展示层处理）。
     var summary: String {
-        let first = content.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        return first.trimmingCharacters(in: .whitespaces).isEmpty ? "" : first
+        StickyNoteMarkdownParser.plainSummary(from: content)
     }
 }

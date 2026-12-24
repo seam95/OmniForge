@@ -958,6 +958,49 @@ final class StickyNoteManagerTests: XCTestCase {
         }
         XCTAssertNil(lastCall)
     }
+
+    // MARK: - Markdown 预览模式与待办勾选
+
+    func test_create_defaultsToEditingMode() {
+        let manager = makeManager()
+        let note = manager.create()
+
+        XCTAssertEqual(note?.isMarkdownPreview, false)
+    }
+
+    func test_toggleAndSetMarkdownPreview_persistsAndSyncsWindow() {
+        let manager = makeManager()
+        let note = manager.create()!
+        store.resetRecording()
+        presenter.shownNotes.removeAll()
+
+        manager.toggleMarkdownPreview(id: note.id)
+
+        XCTAssertEqual(manager.notes.first?.isMarkdownPreview, true)
+        XCTAssertEqual(store.savedNotes.last?.isMarkdownPreview, true)
+        XCTAssertEqual(presenter.shownNotes.last?.isMarkdownPreview, true)
+
+        manager.setMarkdownPreview(id: note.id, enabled: false)
+
+        XCTAssertEqual(manager.notes.first?.isMarkdownPreview, false)
+        XCTAssertEqual(store.savedNotes.last?.isMarkdownPreview, false)
+        XCTAssertEqual(presenter.shownNotes.last?.isMarkdownPreview, false)
+    }
+
+    func test_toggleTaskItem_updatesContentAndSchedulesPersist() async throws {
+        let manager = makeManager()
+        let note = manager.create()!
+        manager.updateContent(id: note.id, content: "- [ ] 写单测\n- [x] 已完成")
+        store.resetRecording()
+
+        manager.toggleTaskItem(id: note.id, lineIndex: 0)
+
+        XCTAssertEqual(manager.notes.first?.content, "- [x] 写单测\n- [x] 已完成")
+        XCTAssertTrue(manager.isSaving)
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(store.savedNotes.last?.content, "- [x] 写单测\n- [x] 已完成")
+    }
 }
 
 // MARK: - Fakes

@@ -36,6 +36,35 @@ struct StickyNotePalette {
         colorScheme == .dark ? textDark : textLight
     }
 
+    // MARK: - Markdown 预览派生色
+
+    func codeBackground(colorScheme: ColorScheme) -> Color {
+        text(colorScheme: colorScheme).opacity(colorScheme == .dark ? 0.11 : 0.07)
+    }
+
+    func codeBorder(colorScheme: ColorScheme) -> Color {
+        text(colorScheme: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10)
+    }
+
+    func quoteBar(colorScheme: ColorScheme) -> Color {
+        accent.opacity(colorScheme == .dark ? 0.85 : 0.75)
+    }
+
+    func dividerColor(colorScheme: ColorScheme) -> Color {
+        text(colorScheme: colorScheme).opacity(colorScheme == .dark ? 0.22 : 0.15)
+    }
+
+    /// 链接色：在五套纸质色板亮暗 10 态下均保持清晰可辨。
+    func linkColor(colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.46, green: 0.72, blue: 0.98)
+            : Color(red: 0.14, green: 0.44, blue: 0.78)
+    }
+
+    func checkboxUncheckedColor(colorScheme: ColorScheme) -> Color {
+        text(colorScheme: colorScheme).opacity(0.45)
+    }
+
     static func palette(for color: StickyNoteColor) -> StickyNotePalette {
         switch color {
         case .yellow:

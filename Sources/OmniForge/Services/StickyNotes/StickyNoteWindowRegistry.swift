@@ -114,6 +114,12 @@ final class StickyNoteWindowRegistry: StickyNoteWindowPresenting {
             onToggleCollapse: { id in
                 manager.toggleCollapse(id: id)
             },
+            onToggleMarkdownPreview: { id in
+                manager.toggleMarkdownPreview(id: id)
+            },
+            onSetMarkdownPreview: { id, enabled in
+                manager.setMarkdownPreview(id: id, enabled: enabled)
+            },
             onSetFontSize: { id, fontSize in
                 manager.setFontSize(id: id, fontSize: fontSize)
             },

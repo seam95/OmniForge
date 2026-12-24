@@ -7,6 +7,8 @@ struct StickyNoteViewActions {
     let onColorSelected: (UUID, StickyNoteColor) -> Void
     let onTogglePin: (UUID) -> Void
     let onToggleCollapse: (UUID) -> Void
+    let onToggleMarkdownPreview: (UUID) -> Void
+    let onSetMarkdownPreview: (UUID, Bool) -> Void
     let onSetFontSize: (UUID, Double) -> Void
     let onSetLineHeight: (UUID, Double) -> Void
     let onComplete: (UUID) -> Void
@@ -19,6 +21,8 @@ struct StickyNoteViewActions {
         onColorSelected: { _, _ in },
         onTogglePin: { _ in },
         onToggleCollapse: { _ in },
+        onToggleMarkdownPreview: { _ in },
+        onSetMarkdownPreview: { _, _ in },
         onSetFontSize: { _, _ in },
         onSetLineHeight: { _, _ in },
         onComplete: { _ in },
@@ -80,6 +84,8 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     private var resizeStartScreenLocation: NSPoint?
     /// 最近一次同步的折叠态；用于识别「折叠 / 展开」切换并走收缩动画。
     private var lastCollapsed = false
+    /// 最近一次同步的 Markdown 预览态；用于识别「预览 → 编辑」并自动归还编辑焦点。
+    private var lastMarkdownPreview = false
     /// 折叠切换动画进行中：抑制 windowDidMove / Resize 兜底回写中间态 frame。
     private var isAnimatingFrame = false
     /// 折叠切换的逐步 setFrame 定时器。
@@ -126,6 +132,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         self.panel = panel
         self.viewModel = StickyNoteViewModel(note: note)
         self.lastCollapsed = note.collapsed
+        self.lastMarkdownPreview = note.isMarkdownPreview
         super.init()
 
         // 便签窗口在外观白名单：偏好切换即时传导（贴纸配色豁免，见 SPEC）。
@@ -134,6 +141,11 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.setContentSize(finalFrame.size)
         panel.minSize = Self.minSize(collapsed: note.collapsed)
+        panel.onToggleMarkdownPreviewShortcut = { [weak self] in
+            guard let self, !self.lastCollapsed else { return false }
+            self.actionsProvider().onToggleMarkdownPreview(self.noteID)
+            return true
+        }
 
         let view = StickyNoteContentView(
             viewModel: viewModel,
@@ -141,6 +153,9 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
             stringsProvider: stringsProvider,
             onActivateForTyping: { [weak self] in
                 self?.activateForTyping()
+            },
+            onActivateForPreview: { [weak self] in
+                self?.activateWindowForPreview()
             },
             onToolbarDragEvent: { [weak self] event in
                 self?.handleToolbarDrag(event)
@@ -166,8 +181,12 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         defer { trace("window.apply.end") }
         viewModel.apply(note)
         applyWindowLevel(pinned: note.pinned)
-        if note.collapsed, panel.firstResponder is NSTextView {
+        let exitedPreview = lastMarkdownPreview && !note.isMarkdownPreview
+        lastMarkdownPreview = note.isMarkdownPreview
+        if (note.collapsed || note.isMarkdownPreview), panel.firstResponder is NSTextView {
             panel.makeFirstResponder(nil)
+        } else if exitedPreview, !note.collapsed {
+            activateForTyping()
         }
         let isInteracting = dragStartOrigin != nil || resizeStartFrame != nil
         guard !isInteracting else { return }
@@ -307,10 +326,10 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     // MARK: - 激活（正文点击）
 
     /// 点正文 / 新建进入编辑：激活应用并聚焦文本，保证中文输入法可用。
-    /// 幂等守卫：折叠态拒绝激活；应用、窗口与正文第一响应者均已就绪时直接返回，
+    /// 幂等守卫：折叠态或预览态拒绝激活；应用、窗口与正文第一响应者均已就绪时直接返回，
     /// 避免编辑中点击光标/拖选文字被重复激活与异步聚焦打断。
     func activateForTyping() {
-        guard !lastCollapsed else { return }
+        guard !lastCollapsed, !viewModel.note.isMarkdownPreview else { return }
         trace("window.activateForTyping.before")
         if !panel.isKeyWindow {
             panel.makeKeyAndOrderFront(nil)
@@ -322,6 +341,18 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
             makeTextViewFirstResponder()
         }
         trace("window.activateForTyping.after")
+    }
+
+    /// 预览态点击内容区：仅激活窗口与所属应用（不聚焦隐藏的 NSTextView），
+    /// 保证随后按 ⌘E 切换或 ⌘C 复制立即可用。
+    func activateWindowForPreview() {
+        guard !lastCollapsed else { return }
+        if !panel.isKeyWindow {
+            panel.makeKeyAndOrderFront(nil)
+        }
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func isTextViewFirstResponder() -> Bool {
@@ -504,6 +535,19 @@ final class StickyNoteKeyablePanel: NSPanel {
         !PanelKeySuppression.isActive
     }
     override var canBecomeMain: Bool { false }
+
+    /// 窗口聚焦时拦截 ⌘E 切换 Markdown 预览/编辑模式；返回 true 表示已消费。
+    var onToggleMarkdownPreviewShortcut: (() -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "e",
+           onToggleMarkdownPreviewShortcut?() == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     init(contentRect: NSRect) {
         super.init(

@@ -16,6 +16,7 @@ struct StickyNoteContentView: View {
     let stringsProvider: () -> Strings
 
     let onActivateForTyping: () -> Void
+    let onActivateForPreview: () -> Void
     let onToolbarDragEvent: (NSEvent) -> Void
     let onResizeEvent: (NSEvent) -> Void
 
@@ -30,6 +31,7 @@ struct StickyNoteContentView: View {
         actions: @escaping () -> StickyNoteViewActions,
         stringsProvider: @escaping () -> Strings,
         onActivateForTyping: @escaping () -> Void,
+        onActivateForPreview: @escaping () -> Void = {},
         onToolbarDragEvent: @escaping (NSEvent) -> Void,
         onResizeEvent: @escaping (NSEvent) -> Void,
         debugShowsFontPanel: Bool = false
@@ -38,6 +40,7 @@ struct StickyNoteContentView: View {
         self.actions = actions
         self.stringsProvider = stringsProvider
         self.onActivateForTyping = onActivateForTyping
+        self.onActivateForPreview = onActivateForPreview
         self.onToolbarDragEvent = onToolbarDragEvent
         self.onResizeEvent = onResizeEvent
         _showsFontPanel = State(initialValue: debugShowsFontPanel)
@@ -55,9 +58,11 @@ struct StickyNoteContentView: View {
                 .padding(.bottom, 4)
             // 折叠时收起高度并隐藏交互而非销毁正文控件，保留撤销栈（⌘Z）与滚动位置。
             VStack(spacing: 0) {
-                editor
+                contentBody
                 statusBar
-                    .padding(.horizontal, 10)
+                    .padding(.leading, 10)
+                    // 右侧避让右下角 16pt 缩放热区（+ 3pt 外边距），防模式按钮与缩放手势冲突。
+                    .padding(.trailing, 22)
                     .padding(.vertical, 5)
             }
             .frame(maxHeight: note.collapsed ? 0 : .infinity, alignment: .top)
@@ -229,7 +234,44 @@ struct StickyNoteContentView: View {
 
     // MARK: - 正文
 
-    private var editor: some View {
+    /// 正文区保活 `NSTextView`：切换 Markdown 预览态或折叠态时仅隐藏并禁交互，
+    /// 绝不销毁编辑器实例，完整保留 ⌘Z 撤销历史与滚动位置。
+    private var contentBody: some View {
+        let isEditorInactive = note.collapsed || note.isMarkdownPreview
+        return ZStack {
+            editor(isInactive: isEditorInactive)
+                .opacity(isEditorInactive ? 0 : 1)
+                .allowsHitTesting(!isEditorInactive)
+                .accessibilityHidden(isEditorInactive)
+
+            if !note.collapsed && note.isMarkdownPreview {
+                StickyNoteMarkdownPreviewView(
+                    content: note.content,
+                    emptyPlaceholder: strings.stickyNotePreviewEmpty,
+                    fontSize: note.fontSize,
+                    lineHeight: note.lineHeight,
+                    palette: palette,
+                    colorScheme: colorScheme,
+                    onActivateWindow: onActivateForPreview,
+                    onToggleTask: { lineIndex in
+                        let updated = StickyNoteMarkdownParser.togglingTask(
+                            in: note.content,
+                            atLine: lineIndex
+                        )
+                        guard updated != note.content else { return }
+                        viewModel.markSaving()
+                        viewModel.updateContentLocally(updated)
+                        actions().onContentChanged(note.id, updated)
+                    },
+                    onDoubleTapToEdit: {
+                        actions().onSetMarkdownPreview(note.id, false)
+                    }
+                )
+            }
+        }
+    }
+
+    private func editor(isInactive: Bool) -> some View {
         StickyNoteTextEditor(
             text: note.content,
             placeholder: strings.stickyNotePlaceholder,
@@ -238,7 +280,7 @@ struct StickyNoteContentView: View {
             lineHeight: note.lineHeight,
             palette: palette,
             colorScheme: colorScheme,
-            isCollapsed: note.collapsed,
+            isInactive: isInactive,
             onActivate: onActivateForTyping,
             onTextChange: { content in
                 viewModel.markSaving()
@@ -251,6 +293,10 @@ struct StickyNoteContentView: View {
 
     // MARK: - 状态栏
 
+    private var hasReminderStatus: Bool {
+        note.isReminderFired || note.reminderAt != nil
+    }
+
     private var statusBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
@@ -261,13 +307,14 @@ struct StickyNoteContentView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.6))
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
             if note.isReminderFired {
                 HStack(spacing: 3) {
                     Image(systemName: "bell.badge.fill")
                         .font(.system(size: 8))
                     Text(strings.stickyNoteReminderFired)
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(palette.accent)
             } else if let reminderAt = note.reminderAt {
@@ -276,15 +323,52 @@ struct StickyNoteContentView: View {
                         .font(.system(size: 8))
                     Text(reminderStatusText(for: reminderAt))
                         .font(.system(size: 10))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(palette.accent)
             }
+            markdownModeButton
         }
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08))
                 .frame(height: 0.5)
         }
+    }
+
+    /// 状态栏右侧 Markdown 模式开关：窄窗口且同时存在提醒文案时收简为纯图标。
+    private var markdownModeButton: some View {
+        let isPreview = note.isMarkdownPreview
+        let showLabel = !(toolbarWidth < 270 && hasReminderStatus)
+        return Button {
+            actions().onToggleMarkdownPreview(note.id)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isPreview ? "pencil" : "eye")
+                    .font(.system(size: 9.5, weight: .medium))
+                if showLabel {
+                    Text(isPreview ? strings.stickyNoteEdit : strings.stickyNotePreview)
+                        .font(.system(size: 10, weight: isPreview ? .semibold : .regular))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(
+                isPreview
+                    ? palette.accent
+                    : palette.text(colorScheme: colorScheme).opacity(0.68)
+            )
+            .padding(.horizontal, showLabel ? 6 : 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isPreview ? palette.accent.opacity(0.14) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
+        .help(isPreview ? strings.stickyNoteEditTooltip : strings.stickyNotePreviewTooltip)
     }
 
     private func reminderStatusText(for date: Date) -> String {
@@ -683,7 +767,7 @@ struct StickyNoteTextEditor: NSViewRepresentable {
     let lineHeight: Double
     let palette: StickyNotePalette
     let colorScheme: ColorScheme
-    let isCollapsed: Bool
+    let isInactive: Bool
     let onActivate: () -> Void
     let onTextChange: (String) -> Void
 
@@ -727,7 +811,7 @@ struct StickyNoteTextEditor: NSViewRepresentable {
             textView.string = text
             textView.reapplyParagraphStyleToStorage()
         }
-        applyCollapsedState(to: textView, scrollView: scrollView)
+        applyInactiveState(to: textView, scrollView: scrollView)
         return scrollView
     }
 
@@ -742,7 +826,7 @@ struct StickyNoteTextEditor: NSViewRepresentable {
             context.coordinator.lastAppliedStyleKey = styleKey
         }
 
-        applyCollapsedState(to: textView, scrollView: scrollView)
+        applyInactiveState(to: textView, scrollView: scrollView)
 
         if textView.replaceTextPreservingClampedSelection(text) {
             textView.reapplyParagraphStyleToStorage()
@@ -775,18 +859,18 @@ struct StickyNoteTextEditor: NSViewRepresentable {
         (scrollView.verticalScroller as? StickyNoteScroller)?.knobColor = scrollerKnobColor
     }
 
-    private func applyCollapsedState(
+    private func applyInactiveState(
         to textView: StickyNoteActivatableTextView,
         scrollView: StickyNoteTextScrollView
     ) {
-        let editable = !isCollapsed
+        let editable = !isInactive
         if textView.isEditable != editable {
             textView.isEditable = editable
         }
-        if scrollView.isHidden != isCollapsed {
-            scrollView.isHidden = isCollapsed
+        if scrollView.isHidden != isInactive {
+            scrollView.isHidden = isInactive
         }
-        if !isCollapsed {
+        if !isInactive {
             scrollView.syncDocumentViewGeometry()
         }
     }
