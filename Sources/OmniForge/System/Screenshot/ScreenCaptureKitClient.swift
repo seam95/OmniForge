@@ -24,15 +24,47 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
     }
 
     /// 取可共享内容枚举：TTL 内直接复用缓存；已有枚举在飞时挂上去等同一份结果，
-    /// 不起第二次枚举。
+    /// 不起第二次枚举；但若要求排除的非零窗口未全部出现在清单中（典型场景：
+    /// 取消截图后 2 秒内重开，新建了遮罩窗口），则按版本号作废旧结果并最多刷新一次，
+    /// 避免旧缓存漏排除新遮罩窗口导致暗化遮罩被烤进底图。
     ///
     /// 为什么必须复用：`SCShareableContent.current` 要枚举系统全部窗口，成本随窗口数
     /// 线性上升——本机实测 ~1.05s（3222 个窗口，其中 CursorUIViewService 2855 个），
     /// 而真正的 `SCScreenshotManager.captureImage` 只要 ~60ms。截图会话里冻屏与
     /// 「选区先于冻屏就绪」的实时回退各枚举一次，这 1s 就被吃两遍：用户手快时标注
     /// 工具栏要等第二次枚举 + 捕获，凭空多出一两秒。
-    private func shareableContent() async throws -> SCShareableContent {
-        try await contentCache.value(contentProvider)
+    private func shareableContent(excludingWindowIDs: [CGWindowID]) async throws -> SCShareableContent {
+        try await Self.resolveContent(
+            cache: contentCache,
+            excludingWindowIDs: excludingWindowIDs,
+            windowIDs: { Set($0.windows.map(\.windowID)) },
+            produce: contentProvider
+        )
+    }
+
+    /// 从缓存取窗口清单，并在排除目标未完全覆盖时单次强制刷新。
+    static func resolveContent<Content>(
+        cache: TTLResultCache<Content>,
+        excludingWindowIDs: [CGWindowID],
+        windowIDs: (Content) -> Set<CGWindowID>,
+        produce: @escaping () async throws -> Content
+    ) async throws -> Content {
+        let first = try await cache.entry(produce)
+        let requiredIDs = Set(excludingWindowIDs.filter { $0 != 0 })
+        guard !requiredIDs.isEmpty else { return first.value }
+        if requiredIDs.isSubset(of: windowIDs(first.value)) {
+            return first.value
+        }
+        return try await cache.refresh(replacing: first.version, produce).value
+    }
+
+    private static func excludedWindows(
+        in windows: [SCWindow],
+        matching excludingWindowIDs: [CGWindowID]
+    ) -> [SCWindow] {
+        guard !excludingWindowIDs.isEmpty else { return [] }
+        let idSet = Set(excludingWindowIDs)
+        return windows.filter { idSet.contains($0.windowID) }
     }
 
     // MARK: - ScreenCaptureClient
@@ -40,7 +72,7 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
     func captureDisplay(displayID: CGDirectDisplayID) async throws -> CGImage {
         guard preflightAccess() else { throw ScreenCaptureError.permissionDenied }
 
-        let content = try await shareableContent()
+        let content = try await shareableContent(excludingWindowIDs: [])
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.invalidDisplay
         }
@@ -68,19 +100,12 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
         guard preflightAccess() else { throw ScreenCaptureError.permissionDenied }
         guard rect.width > 0, rect.height > 0 else { throw ScreenCaptureError.invalidRect }
 
-        let content = try await shareableContent()
+        let content = try await shareableContent(excludingWindowIDs: excludingWindowIDs)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.invalidDisplay
         }
 
-        let excludedWindows: [SCWindow]
-        if excludingWindowIDs.isEmpty {
-            excludedWindows = []
-        } else {
-            let idSet = Set(excludingWindowIDs)
-            excludedWindows = content.windows.filter { idSet.contains($0.windowID) }
-        }
-
+        let excludedWindows = Self.excludedWindows(in: content.windows, matching: excludingWindowIDs)
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
 
         // sourceRect 必须在显示器的本地坐标系中（该显示器的左上原点），
@@ -111,21 +136,14 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
     ) async throws -> CGImage {
         guard preflightAccess() else { throw ScreenCaptureError.permissionDenied }
 
-        let content = try await shareableContent()
+        let content = try await shareableContent(excludingWindowIDs: excludingWindowIDs)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.invalidDisplay
         }
 
         // 排除 overlay 等已显示的遮罩窗口：冻屏发生在遮罩 orderFront 之后，
-        // 不排除会把暗化遮罩烤进底图。与 captureDisplay 排除逻辑一致。
-        let excludedWindows: [SCWindow]
-        if excludingWindowIDs.isEmpty {
-            excludedWindows = []
-        } else {
-            let idSet = Set(excludingWindowIDs)
-            excludedWindows = content.windows.filter { idSet.contains($0.windowID) }
-        }
-
+        // 不排除会把暗化遮罩烤进底图。与 captureRegion 排除逻辑一致。
+        let excludedWindows = Self.excludedWindows(in: content.windows, matching: excludingWindowIDs)
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let config = SCStreamConfiguration()
         config.capturesAudio = false
@@ -168,14 +186,21 @@ extension CGImage {
 // MARK: - TTL 结果缓存 + 并发单飞
 
 /// 带时效的结果缓存，并在生产者在飞时让后来者挂靠同一份结果（单飞）。
+/// 每次生产带单调递增版本号，供调用方发现结果过期/缺失时精确作废并单飞刷新。
 ///
 /// 用途：`SCShareableContent.current` 这类「贵且可短期复用」的系统调用。截图会话里
 /// 冻屏与实时回退会在几十毫秒内接连请求同一份枚举，各查一次就把成本翻倍。
 final class TTLResultCache<Value> {
+    struct Entry {
+        let value: Value
+        let version: UInt64
+    }
+
     private let ttl: TimeInterval
     private let lock = NSLock()
-    private var cached: (value: Value, at: CFAbsoluteTime)?
-    private var inFlight: Task<Value, Error>?
+    private var nextVersion: UInt64 = 0
+    private var cached: (value: Value, version: UInt64, at: CFAbsoluteTime)?
+    private var inFlight: (task: Task<Entry, Error>, version: UInt64)?
 
     init(ttl: TimeInterval) {
         self.ttl = ttl
@@ -183,33 +208,70 @@ final class TTLResultCache<Value> {
 
     /// 取缓存值；过期或空缺时用 `produce` 生产一份，并让并发调用共享该次生产。
     func value(_ produce: @escaping () async throws -> Value) async throws -> Value {
-        lock.lock()
-        if let cached, CFAbsoluteTimeGetCurrent() - cached.at < ttl {
-            lock.unlock()
-            return cached.value
-        }
-        if let inFlight {
-            lock.unlock()
-            return try await inFlight.value
-        }
-        let task = Task { try await produce() }
-        inFlight = task
-        lock.unlock()
+        try await entry(produce).value
+    }
 
-        do {
-            let value = try await task.value
-            lock.lock()
-            cached = (value, CFAbsoluteTimeGetCurrent())
-            inFlight = nil
-            lock.unlock()
-            return value
-        } catch {
-            // 失败不写缓存，并清掉在飞引用：后来者重新发起生产，
-            // 而不是继承一个已经终结的失败（已挂靠在本次生产上的调用共同承担该错误）。
-            lock.lock()
-            inFlight = nil
-            lock.unlock()
-            throw error
+    /// 取带版本号的缓存条目；语义同 `value(_:)`。
+    func entry(_ produce: @escaping () async throws -> Value) async throws -> Entry {
+        let task: Task<Entry, Error> = lock.withLock {
+            if let cached, CFAbsoluteTimeGetCurrent() - cached.at < ttl {
+                return Task { Entry(value: cached.value, version: cached.version) }
+            }
+            if let inFlight {
+                return inFlight.task
+            }
+            return startFlightLocked(produce)
+        }
+        return try await task.value
+    }
+
+    /// 作废指定旧版本并单飞刷新；若已有更新版本的缓存或在飞生产则直接复用。
+    func refresh(replacing staleVersion: UInt64, _ produce: @escaping () async throws -> Value) async throws -> Entry {
+        let task: Task<Entry, Error> = lock.withLock {
+            if let cached,
+               cached.version > staleVersion,
+               CFAbsoluteTimeGetCurrent() - cached.at < ttl {
+                return Task { Entry(value: cached.value, version: cached.version) }
+            }
+            if let inFlight, inFlight.version > staleVersion {
+                return inFlight.task
+            }
+            if cached?.version == staleVersion {
+                cached = nil
+            }
+            return startFlightLocked(produce)
+        }
+        return try await task.value
+    }
+
+    private func startFlightLocked(_ produce: @escaping () async throws -> Value) -> Task<Entry, Error> {
+        nextVersion &+= 1
+        let version = nextVersion
+        let task = Task<Entry, Error> { [weak self] in
+            do {
+                let value = try await produce()
+                let entry = Entry(value: value, version: version)
+                self?.finishFlight(version: version, entry: entry)
+                return entry
+            } catch {
+                // 失败不写缓存，并清掉在飞引用：后来者重新发起生产，
+                // 而不是继承一个已经终结的失败（已挂靠在本次生产上的调用共同承担该错误）。
+                self?.finishFlight(version: version, entry: nil)
+                throw error
+            }
+        }
+        inFlight = (task, version)
+        return task
+    }
+
+    private func finishFlight(version: UInt64, entry: Entry?) {
+        lock.withLock {
+            if let entry, cached == nil || version >= cached!.version {
+                cached = (entry.value, version, CFAbsoluteTimeGetCurrent())
+            }
+            if inFlight?.version == version {
+                inFlight = nil
+            }
         }
     }
 }
