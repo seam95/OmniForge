@@ -11,6 +11,15 @@ enum WhatsNewReleaseCatalog {
     /// 历次版本的更新内容，新版本在前
     static let releases: [WhatsNewRelease] = [
         WhatsNewRelease(
+            version: "4.7.0",
+            entries: [
+                WhatsNewEntry(type: .added, text: "桌面便签支持精简 Markdown 预览：状态栏新增纯图标切换按钮并支持 ⌘E 快捷键与双击切回编辑，单张记住模式且保留 ⌘Z 撤销栈，支持待办清单直接勾选回写、五色纸质色板与字号/行高联动，并自动清洗管理页与通知摘要"),
+                WhatsNewEntry(type: .added, text: "桌面便签新增第五种颜色「纯白」纸面主题（亮暗双模式自适应），管理页色条与工具栏色点同步适配"),
+                WhatsNewEntry(type: .fixed, text: "修复取消截图后短时间内重开截图时，旧窗口缓存漏排除新遮罩导致底图被暗化遮罩烤入的问题"),
+                WhatsNewEntry(type: .fixed, text: "修复长截图引擎、状态机与界面布局 12 项缺陷：优化停稳补拍、防卡死收尾、滚动条防误裁及预览窗与 HUD 安全区避让"),
+            ]
+        ),
+        WhatsNewRelease(
             version: "4.6.0",
             entries: [
                 WhatsNewEntry(type: .added, text: "设置页侧栏收拢为「效率与文本 / 系统与操控 / AI 工具」三大类，顶部新增中英文搜索框并支持记忆窗口尺寸与位置"),
