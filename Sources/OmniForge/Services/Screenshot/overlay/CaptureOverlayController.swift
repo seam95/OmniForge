@@ -544,13 +544,21 @@ final class CaptureOverlayController {
     }
 
     /// ESC 按键路由决策（keyCode 53 = ESC）。
-    /// 返回 true 表示事件已消费（取消会话）；false 表示放行继续派发。
+    /// 返回 true 表示事件已消费；false 表示放行继续派发。
     private func routeEscKeyDown(keyCode: Int) -> Bool {
         guard keyCode == 53 else { return false }
-        // 与右键监听同构的守卫：编辑器处于文字编辑态时放行 ESC，
-        // 由 EditableTextField 自身的 cancelOperation 仅退出输入框，
-        // 避免误取消整个会话丢掉已标注截图。
+        // 编辑器处于文字编辑态时放行 ESC，由 EditableTextField 自身的
+        // cancelOperation 仅退出输入框，避免误取消整个会话丢掉已标注截图。
         if editorController?.isEditingText == true { return false }
+        // 长截图进行中：ESC 只取消本次滚动并恢复编辑器，不关闭整个截图会话。
+        // 注意：长截图期 app 处于 deactivate 状态，编辑器本地监听未必能收到按键，
+        // 因此在此直接取消长截图并消费事件（与全局监听幂等）。
+        if editorController?.isScrollCapturing == true {
+            editorController?.cancelScrollCapture(reason: "escape")
+            return true
+        }
+        // 长截图收尾交付中吞掉 ESC，避免误拆会话丢图。
+        if editorController?.isScrollCaptureFinalizing == true { return true }
         handleCancel()
         return true
     }

@@ -84,6 +84,44 @@ final class CaptureOverlayKeyRoutingTests: XCTestCase {
         XCTAssertTrue(controller.isTornDownForTesting)
     }
 
+    func test_escRouting_whileScrollCapturing_cancelsScrollOnlyAndKeepsSession() throws {
+        let (controller, _, editor) = try makeOverlayWithEditor()
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 200, height: 150),
+            scaleFactor: 1,
+            capture: { _, _ in nil }
+        )
+        editor.beginScrollCaptureForTesting(capturer: capturer)
+        XCTAssertTrue(editor.isScrollCapturing)
+        XCTAssertTrue(editor.isToolbarHiddenForTesting)
+
+        let consumed = controller.routeEscKeyDownForTesting(keyCode: 53)
+
+        XCTAssertTrue(consumed, "长截图期间 ESC 应被消费")
+        XCTAssertFalse(editor.isScrollCapturing, "ESC 应取消长截图")
+        XCTAssertFalse(editor.isToolbarHiddenForTesting, "取消长截图后应恢复编辑器工具栏")
+        XCTAssertFalse(controller.isTornDownForTesting, "不得关闭整个截图会话")
+        XCTAssertFalse(controller.endedByUserCancel, "不得标记为整个会话被用户取消")
+    }
+
+    func test_escRouting_whileScrollCaptureFinalizing_consumesEscAndKeepsSession() throws {
+        let (controller, _, editor) = try makeOverlayWithEditor()
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 200, height: 150),
+            scaleFactor: 1,
+            capture: { _, _ in nil }
+        )
+        editor.beginScrollCaptureForTesting(capturer: capturer)
+        editor.stopScrollCapture(reason: "test")
+        XCTAssertTrue(editor.isScrollCaptureFinalizing)
+
+        let consumed = controller.routeEscKeyDownForTesting(keyCode: 53)
+
+        XCTAssertTrue(consumed, "长截图收尾交付期间 ESC 应被吞掉")
+        XCTAssertFalse(controller.isTornDownForTesting, "收尾交付期间不得拆除会话丢图")
+        editor.tearDown()
+    }
+
     func test_escRouting_nonEscKeyCode_passesThroughWithoutCancel() throws {
         let (controller, _, _) = try makeOverlayWithEditor()
 

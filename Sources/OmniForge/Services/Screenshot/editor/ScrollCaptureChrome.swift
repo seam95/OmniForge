@@ -148,6 +148,8 @@ final class ScrollCaptureHUDWindow: NSPanel {
         if barY < visible.minY + 4 {
             barY = selectionScreenRect.maxY + 6
         }
+        // 选区接近满屏高时上下外侧都可能越界，垂直方向夹回可见区，保证停止按钮可见可点。
+        barY = max(visible.minY + 4, min(barY, visible.maxY - hudSize.height - 4))
         barX = max(visible.minX + 4, min(barX, visible.maxX - hudSize.width - 4))
 
         setFrame(
@@ -196,8 +198,9 @@ final class ScrollPreviewWindow: NSPanel {
         self.captureRect = captureRect
         self.targetScreen = screen
 
-        let spaceLeft = captureRect.minX - screen.frame.minX
-        let spaceRight = screen.frame.maxX - captureRect.maxX
+        let visible = screen.visibleFrame
+        let spaceLeft = captureRect.minX - visible.minX
+        let spaceRight = visible.maxX - captureRect.maxX
         let needed = previewWidth + margin * 2
 
         if spaceRight >= needed {
@@ -265,18 +268,17 @@ final class ScrollPreviewWindow: NSPanel {
         case .left: x = captureRect.minX - margin - previewWidth
         }
 
-        let anchorBottom = captureRect.minY - selectionBorderOutset
+        let floorY = visible.minY + 4
         let ceilingY = visible.maxY - 20
-        let availableHeight = max(minHeight, ceilingY - anchorBottom)
+        let anchorBottom = max(floorY, captureRect.minY - selectionBorderOutset)
+        let totalAvailableHeight = max(minHeight, ceilingY - floorY)
 
         let imageAspect = image.size.height / max(1, image.size.width)
         let contentWidth = previewWidth - 8
         let desiredHeight = contentWidth * imageAspect + 8
 
-        let panelHeight = min(desiredHeight, availableHeight)
-        let panelBottom = anchorBottom + panelHeight <= ceilingY
-            ? anchorBottom
-            : ceilingY - panelHeight
+        let panelHeight = min(desiredHeight, totalAvailableHeight)
+        let panelBottom = max(floorY, min(anchorBottom, ceilingY - panelHeight))
 
         setFrame(
             NSRect(x: x, y: panelBottom, width: previewWidth, height: panelHeight),

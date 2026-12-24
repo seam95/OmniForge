@@ -79,18 +79,19 @@ final class AnnotationEditorController {
 
     // MARK: - 长截图状态
 
-    private var isScrollCapturing = false
-    private var isScrollCaptureFinalizing = false
+    private(set) var isScrollCapturing = false
+    private(set) var isScrollCaptureFinalizing = false
     private var scrollCapturer: ScrollCapturer?
     private var scrollCaptureHUDWindow: ScrollCaptureHUDWindow?
     private var scrollPreviewWindow: ScrollPreviewWindow?
     private var scrollCaptureKeyMonitor: Any?
 
-    private var isScrollCaptureBusy: Bool { isScrollCapturing || isScrollCaptureFinalizing }
+    var isScrollCaptureBusy: Bool { isScrollCapturing || isScrollCaptureFinalizing }
 
-    /// 活屏会话且有预抓快照；长截图完成后（preview 已加载）禁止再次滚动捕获。
+    /// 活屏选区且有合法 captureRect；不强依赖 `preSnapshot`（后台冻屏未就绪的
+    /// 回退路径同样可以滚动捕获）。长截图完成后（preview 已加载）禁止再次捕获。
     private var isScrollCaptureAllowed: Bool {
-        canvasView?.hasPreviewImage != true && preSnapshot != nil && captureRect.width > 0 && captureRect.height > 0
+        canvasView?.hasPreviewImage != true && captureRect.width > 0 && captureRect.height > 0
     }
 
     // 当前绘制样式槽位（参照 capcap L133-156）
@@ -116,6 +117,10 @@ final class AnnotationEditorController {
     var selectionViewRectForTesting: NSRect { selectionViewRect }
     /// 测试钩子：当前编辑器使用的字符串目录。
     var stringsForTesting: Strings { stringsProvider() }
+    /// 测试钩子：当前是否允许发起长截图。
+    var isScrollCaptureAllowedForTesting: Bool { isScrollCaptureAllowed }
+    /// 测试钩子：主工具栏是否处于隐藏状态。
+    var isToolbarHiddenForTesting: Bool { toolbarView?.isHidden ?? false }
 
     private var keyMonitor: Any?
 
@@ -1060,7 +1065,9 @@ final class AnnotationEditorController {
         // 停止进行中的长截图，避免回调落到已拆除控制器。
         if isScrollCapturing || isScrollCaptureFinalizing {
             removeScrollCaptureKeyMonitor()
+            scrollCapturer?.onStripAdded = nil
             scrollCapturer?.onPreviewUpdated = nil
+            scrollCapturer?.onSessionDone = nil
             scrollCapturer?.cancelSession()
             scrollCapturer = nil
             isScrollCapturing = false
@@ -1207,7 +1214,7 @@ final class AnnotationEditorController {
         if event.keyCode == 36 { // Return
             if isScrollCapturing {
                 stopScrollCapture(reason: "return")
-            } else {
+            } else if !isScrollCaptureFinalizing {
                 confirm()
             }
             return nil
@@ -1217,6 +1224,10 @@ final class AnnotationEditorController {
             if isScrollCapturing {
                 // 长截图会话中 ESC = 取消：不产出任何图像，恢复编辑器。
                 cancelScrollCapture(reason: "escape")
+                return nil
+            }
+            if isScrollCaptureFinalizing {
+                // 收尾交付中吞掉 ESC，避免误关会话丢图。
                 return nil
             }
             close()
@@ -1265,10 +1276,10 @@ final class AnnotationEditorController {
 
         // 3. chrome 先行：HUD 与预览窗要在会话首帧前建好，其窗口 ID 进排除列表。
         showScrollCaptureHUD()
-        if scrollPreviewWindow == nil {
+        if scrollPreviewWindow == nil, let targetScreen = targetScrollCaptureScreen {
             scrollPreviewWindow = ScrollPreviewWindow(
                 captureRect: selectionScreenRect(),
-                screen: hostSelectionView?.window?.screen ?? NSScreen.main ?? NSScreen()
+                screen: targetScreen
             )
         }
         toolbars.forEach { $0.isHidden = true }
@@ -1285,6 +1296,21 @@ final class AnnotationEditorController {
             excludingWindowIDs: excluding,
             config: scrollCaptureSessionConfig()
         )
+        wireScrollCapturerCallbacks(capturer)
+        scrollCapturer = capturer
+        installScrollCaptureKeyMonitor()
+
+        // 4. ignore mouse + deactivate so page under receives scroll
+        hostSelectionView?.window?.ignoresMouseEvents = true
+        NSApp.deactivate()
+
+        Task { @MainActor [weak capturer] in
+            await capturer?.startSession()
+        }
+    }
+
+    /// 绑定长截图引擎三条回调（生产与测试共用，避免状态机分叉）。
+    private func wireScrollCapturerCallbacks(_ capturer: ScrollCapturer) {
         capturer.onPreviewUpdated = { [weak self] image in
             DispatchQueue.main.async {
                 self?.updateScrollPreview(image)
@@ -1300,16 +1326,20 @@ final class AnnotationEditorController {
                 self?.finishScrollCapture(stitchedImage: stitchedImage)
             }
         }
+    }
+
+    /// 测试钩子：跳过窗口激活/隐藏与屏幕捕获，注入自定义 `ScrollCapturer` 并挂载真实回调。
+    func beginScrollCaptureForTesting(capturer: ScrollCapturer) {
+        isScrollCapturing = true
+        isScrollCaptureFinalizing = false
+        canvasScrollView?.isHidden = true
+        selectionChromeOverlay?.isHidden = true
+        toolbars.forEach { $0.setScrollCaptureActive(true) }
+        toolbars.forEach { $0.isHidden = true }
+        hostSelectionView?.scrollCaptureActive = true
+        updateEditorInteractionState()
+        wireScrollCapturerCallbacks(capturer)
         scrollCapturer = capturer
-        installScrollCaptureKeyMonitor()
-
-        // 4. ignore mouse + deactivate so page under receives scroll
-        hostSelectionView?.window?.ignoresMouseEvents = true
-        NSApp.deactivate()
-
-        Task { @MainActor [weak capturer] in
-            await capturer?.startSession()
-        }
     }
 
     /// 从用户默认值组装会话配置（带取值夹取）。
@@ -1329,25 +1359,17 @@ final class AnnotationEditorController {
         isScrollCaptureFinalizing = true
         removeScrollCaptureKeyMonitor()
         let finishingCapturer = scrollCapturer
+        finishingCapturer?.onStripAdded = nil
         finishingCapturer?.onPreviewUpdated = nil
         scrollCapturer = nil
-        scrollCaptureHUDWindow?.dismiss()
-        scrollCaptureHUDWindow = nil
-        scrollPreviewWindow?.dismiss()
-        scrollPreviewWindow = nil
-        hostSelectionView?.window?.ignoresMouseEvents = false
-        hostSelectionView?.scrollCaptureActive = false
-        hostSelectionView?.needsDisplay = true
-        toolbars.forEach { $0.setScrollCaptureActive(false) }
-        canvasScrollView?.isHidden = false
-        selectionChromeOverlay?.isHidden = false
+        exitScrollCaptureUI()
         updateEditorInteractionState()
 
         guard let finishingCapturer else {
             finishScrollCapture(stitchedImage: nil)
             return
         }
-        // stopSession 同步触发 onSessionDone → finishScrollCapture。
+        // stopSession 触发 onSessionDone → finishScrollCapture。
         finishingCapturer.stopSession()
     }
 
@@ -1372,13 +1394,23 @@ final class AnnotationEditorController {
         Self.logger.info("scroll-capture cancelled reason=\(reason, privacy: .public)")
     }
 
+    /// 接收引擎会话结束回调。既覆盖手动 `stopScrollCapture`（`isScrollCaptureFinalizing`），
+    /// 也覆盖引擎自行结束（触底零位移、高度/字节预算到达、首帧失败，此时 `isScrollCapturing`）。
     private func finishScrollCapture(stitchedImage: NSImage?) {
-        guard isScrollCaptureFinalizing else { return }
+        guard isScrollCapturing || isScrollCaptureFinalizing else { return }
+        if isScrollCapturing {
+            // 引擎自主结束：执行与手动停止一致的驱动与 chrome 收尾，避免编辑器卡死在录制态。
+            isScrollCapturing = false
+            removeScrollCaptureKeyMonitor()
+            scrollCapturer?.onStripAdded = nil
+            scrollCapturer?.onPreviewUpdated = nil
+            scrollCapturer?.onSessionDone = nil
+            scrollCapturer = nil
+            exitScrollCaptureUI()
+        }
         isScrollCaptureFinalizing = false
 
         guard let stitchedImage else {
-            canvasScrollView?.isHidden = false
-            selectionChromeOverlay?.isHidden = false
             toolbars.forEach { $0.isHidden = false }
             updateEditorInteractionState()
             bringEditorToFront()
@@ -1468,7 +1500,16 @@ final class AnnotationEditorController {
         )
     }
 
+    /// 目标屏幕解析：避免无屏环境下使用非法 `NSScreen()` 空构造。
+    private var targetScrollCaptureScreen: NSScreen? {
+        hostSelectionView?.window?.screen ?? screen ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
     private func showScrollCaptureHUD() {
+        guard let targetScreen = targetScrollCaptureScreen else {
+            Self.logger.notice("scroll-capture hud skipped: no available NSScreen")
+            return
+        }
         let strings = stringsProvider()
         let hud = ScrollCaptureHUDWindow(
             title: strings.tipScrollCapture,
@@ -1479,7 +1520,7 @@ final class AnnotationEditorController {
         )
         hud.position(
             relativeTo: selectionScreenRect(),
-            on: hostSelectionView?.window?.screen ?? NSScreen.main ?? NSScreen()
+            on: targetScreen
         )
         scrollCaptureHUDWindow = hud
     }
@@ -1504,16 +1545,23 @@ final class AnnotationEditorController {
         }
     }
 
-    private func dismissScrollCaptureChrome() {
+    /// 退出长截图录制态 UI（HUD/预览窗/穿透/红框/画布显隐）；工具栏可见性由调用方决定，
+    /// 避免“停拍即成功交付”时工具栏闪现。
+    private func exitScrollCaptureUI() {
         scrollCaptureHUDWindow?.dismiss()
         scrollCaptureHUDWindow = nil
         scrollPreviewWindow?.dismiss()
         scrollPreviewWindow = nil
         hostSelectionView?.window?.ignoresMouseEvents = false
         hostSelectionView?.scrollCaptureActive = false
+        hostSelectionView?.needsDisplay = true
         canvasScrollView?.isHidden = false
         selectionChromeOverlay?.isHidden = false
         toolbars.forEach { $0.setScrollCaptureActive(false) }
+    }
+
+    private func dismissScrollCaptureChrome() {
+        exitScrollCaptureUI()
         toolbars.forEach { $0.isHidden = false }
     }
 

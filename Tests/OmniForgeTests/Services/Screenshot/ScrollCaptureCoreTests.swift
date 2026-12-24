@@ -422,6 +422,330 @@ final class ScrollCaptureCoreTests: XCTestCase {
         XCTAssertEqual(delivered?.size.height ?? 0, 60, accuracy: 1.0)
     }
 
+    /// 回归（Bug 10）：首帧超预算裁剪时须保留顶部而非底部（CGImage.cropping 为左上原点）。
+    func test_startSession_capsFirstFrameToBudget_keepsTop() async throws {
+        // 顶部 60px 红、底部 40px 蓝；预算 60px → 应保留顶部红色。
+        let frame = Self.makeStripedCGImage(width: 40, height: 100, bands: [(0..<60, .red), (60..<100, .blue)])
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            config: .init(maxScrollHeight: 60),
+            capture: { _, _ in frame }
+        )
+        var delivered: NSImage?
+        let done = expectation(description: "first-frame-keeps-top")
+        capturer.onSessionDone = { image in
+            delivered = image
+            done.fulfill()
+        }
+
+        await capturer.startSession()
+        capturer.stopSession()
+        await fulfillment(of: [done], timeout: 5)
+
+        let cg = try XCTUnwrap(delivered?.cgImagePreservingBacking())
+        XCTAssertEqual(cg.height, 60)
+        // 顶部与底部（第 55 行）都应是红色，若裁反了则会出现蓝色。
+        Self.assertPixel(in: cg, x: 20, y: 5, matches: .red, message: "顶部应保留红区")
+        Self.assertPixel(in: cg, x: 20, y: 55, matches: .red, message: "预算截断末行仍应为顶部红区而非底部蓝区")
+    }
+
+    /// 回归（Bug 3a）：无吸顶头部截断最后一帧时，既不得覆盖旧图，也不得跳过新帧前段行。
+    func test_merge_truncationWithoutHeader_preservesExistingAndTakesLeadingNewRows() async throws {
+        // 旧图 100px 纯红；新帧左上原点 0..<40 绿、40..<70 蓝、70..<100 黄。
+        // offset=61 → requestedRows=safeOffset=60（新内容区为 40..<100）。
+        // 预算 130px → newRows=30，应取紧接旧图末尾的 40..<70（蓝色），且旧图 0..<100 全红不被盖掉。
+        let first = Self.makeSolidCGImage(width: 40, height: 100, color: .red)
+        let second = Self.makeStripedCGImage(
+            width: 40,
+            height: 100,
+            bands: [(0..<40, .green), (40..<70, .blue), (70..<100, .yellow)]
+        )
+        let counter = CallCounter()
+        let capture: ScrollCapturer.RegionCapture = { _, _ in
+            counter.next() < 3 ? first : second
+        }
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            config: .init(maxScrollHeight: 130, frozenDetectionEnabled: false),
+            capture: capture,
+            alignment: Self.makeScriptedAlignment([61])
+        )
+        var delivered: NSImage?
+        let done = expectation(description: "truncate-no-header")
+        capturer.onSessionDone = { image in
+            delivered = image
+            done.fulfill()
+        }
+
+        await capturer.startSession()
+        await capturer.processImmediateFrame()
+        await fulfillment(of: [done], timeout: 5)
+
+        let cg = try XCTUnwrap(delivered?.cgImagePreservingBacking())
+        XCTAssertEqual(cg.height, 130)
+        Self.assertPixel(in: cg, x: 20, y: 85, matches: .red, message: "旧图尾部不得被整帧新图覆盖")
+        Self.assertPixel(in: cg, x: 20, y: 115, matches: .blue, message: "截断新增区应取紧接旧图末尾的蓝区而非底端黄区")
+    }
+
+    /// 回归（Bug 3b）：有吸顶头部截断最后一帧时，须取新内容前段行（height - requestedRows）而非最底行。
+    func test_merge_truncationWithHeader_takesLeadingNewRows() async throws {
+        // 顶部 15px 白色吸顶头部（两帧相同 → 检出 headerHeightPx=15）。
+        // 旧图 15..<100 红；新帧 15..<40 绿、40..<70 蓝、70..<100 黄。
+        // offset=61 → requestedRows=60（新内容区 40..<100），预算 130 → newRows=30 → 应取 40..<70（蓝色）。
+        let first = Self.makeStripedCGImage(width: 40, height: 100, bands: [(0..<15, .white), (15..<100, .red)])
+        let second = Self.makeStripedCGImage(
+            width: 40,
+            height: 100,
+            bands: [(0..<15, .white), (15..<40, .green), (40..<70, .blue), (70..<100, .yellow)]
+        )
+        let counter = CallCounter()
+        let capture: ScrollCapturer.RegionCapture = { _, _ in
+            counter.next() < 3 ? first : second
+        }
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            config: .init(maxScrollHeight: 130, frozenDetectionEnabled: true),
+            capture: capture,
+            alignment: Self.makeScriptedAlignment([61])
+        )
+        var delivered: NSImage?
+        let done = expectation(description: "truncate-with-header")
+        capturer.onSessionDone = { image in
+            delivered = image
+            done.fulfill()
+        }
+
+        await capturer.startSession()
+        await capturer.processImmediateFrame()
+        await fulfillment(of: [done], timeout: 5)
+
+        let cg = try XCTUnwrap(delivered?.cgImagePreservingBacking())
+        XCTAssertEqual(cg.height, 130)
+        Self.assertPixel(in: cg, x: 20, y: 5, matches: .white, message: "吸顶头部保持不变")
+        Self.assertPixel(in: cg, x: 20, y: 85, matches: .red, message: "旧图尾部保持不变")
+        Self.assertPixel(in: cg, x: 20, y: 115, matches: .blue, message: "有头部截断时应取蓝区而非跳过中间取黄区")
+    }
+
+    // MARK: - 慢速滚动与补拍排队（Bug 5 / Bug 6）
+
+    /// 回归（Bug 5）：停稳帧的 1px 微抖动不累加触底零位移计数；不足 10% 的底部尾巴仍能合入。
+    func test_settledFrame_belowMinShiftDoesNotAutoStop_andMergesTail() async {
+        // 帧高 100，minShift(立即)=10。首次 settle 60 合入（100+59=159）；
+        // 随后连续 6 次 offset=1 不触发自动停；最后 offset=5（<10% 视口）停稳补拍合入（159+4=163）。
+        let offsets: [CGFloat] = [60, 1, 1, 1, 1, 1, 1, 5]
+        let alignment = Self.makeScriptedAlignment(offsets)
+        let counter = CallCounter()
+        let capture: ScrollCapturer.RegionCapture = { _, _ in
+            let n = counter.next()
+            let bucket = (n - 1) / 2
+            let color: NSColor = bucket.isMultiple(of: 2) ? .red : .blue
+            return Self.makeSolidCGImage(width: 40, height: 100, color: color)
+        }
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            capture: capture,
+            alignment: alignment
+        )
+        await capturer.startSession()
+        _ = await capturer.processSettledFrame()
+        XCTAssertEqual(capturer.stripCount, 2)
+
+        for _ in 0..<6 {
+            _ = await capturer.processSettledFrame()
+        }
+        XCTAssertTrue(capturer.isActive, "1px 微抖动（belowMinShift）不得误触发触底自动停止")
+        XCTAssertEqual(capturer.stripCount, 2)
+
+        let mergedTail = await capturer.processSettledFrame()
+        XCTAssertTrue(mergedTail, "停稳补拍应允许合入不足 10% 视口高度的尾巴")
+        XCTAssertEqual(capturer.stripCount, 3)
+        XCTAssertEqual(capturer.stitchedPixelSize.height, 163, "100 + (60-1) + (5-1) = 163")
+        capturer.cancelSession()
+    }
+
+    /// 回归（Bug 6）：停止补拍撞上在飞立即帧时挂起，待立即帧结束后自动补跑不丢帧。
+    func test_settledFrame_queuedWhileImmediateProcessing_runsAfterFinish() async {
+        let gate = AsyncGate()
+        let releaseAlignment = DispatchSemaphore(value: 0)
+        let alignCall = CallCounter()
+        let alignment: ScrollCapturer.AlignmentFinder = { _, _ in
+            if alignCall.next() == 1 {
+                gate.open()
+                releaseAlignment.wait()
+                return 40
+            }
+            return 30
+        }
+        let counter = CallCounter()
+        let capture: ScrollCapturer.RegionCapture = { _, _ in
+            let n = counter.next()
+            let color: NSColor = n < 3 ? .red : (n == 3 ? .blue : .green)
+            return Self.makeSolidCGImage(width: 40, height: 100, color: color)
+        }
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            capture: capture,
+            alignment: alignment
+        )
+        let thirdStrip = expectation(description: "queued-settled-merged")
+        capturer.onStripAdded = { count in
+            if count == 3 { thirdStrip.fulfill() }
+        }
+
+        await capturer.startSession()
+        let immediateTask = Task { await capturer.processImmediateFrame() }
+        // 等待立即帧真正进入后台 alignment。
+        await gate.wait()
+
+        // 在飞期间到达的 settle 补拍应挂起返回 false，而不被丢弃。
+        let ranImmediately = await capturer.processSettledFrame()
+        XCTAssertFalse(ranImmediately)
+
+        releaseAlignment.signal()
+        let immediateMerged = await immediateTask.value
+        XCTAssertTrue(immediateMerged)
+        await fulfillment(of: [thirdStrip], timeout: 5)
+        XCTAssertEqual(capturer.stripCount, 3, "挂起的 settle 补拍应在立即帧结束后自动补跑")
+        XCTAssertEqual(capturer.stitchedPixelSize.height, 168, "100 + (40-1) + (30-1) = 168")
+        capturer.cancelSession()
+    }
+
+    // MARK: - 固定元素检测回归（Bug 8 / Bug 11）
+
+    /// 回归（Bug 8a）：关闭 frozenDetection 后不得执行滚动条检测或裁剪配准宽度。
+    func test_rightMarginDetection_disabledWhenFrozenDetectionOff() async {
+        let frame1 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .red, gutterColor: .black, barColor: .gray)
+        let frame2 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .blue, gutterColor: .black, barColor: .white)
+        let counter = CallCounter()
+        let widthBox = SizeRecorder()
+        let alignment: ScrollCapturer.AlignmentFinder = { cur, _ in
+            widthBox.record(CGSize(width: cur.width, height: cur.height))
+            return 40
+        }
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 400, height: 100),
+            scaleFactor: 1,
+            config: .init(frozenDetectionEnabled: false),
+            capture: { _, _ in counter.next() < 3 ? frame1 : frame2 },
+            alignment: alignment
+        )
+        await capturer.startSession()
+        await capturer.processImmediateFrame()
+        await capturer.processImmediateFrame()
+        XCTAssertEqual(widthBox.sizes.first?.width, 400, "关闭固定元素检测后应传全宽给配准")
+        XCTAssertEqual(widthBox.sizes.last?.width, 400, "关闭固定元素检测后第二帧仍不得裁右缘")
+        capturer.cancelSession()
+    }
+
+    /// 回归（Bug 8b）：窄选区整片滚动正文不得误判为滚动条；宽选区正常滚动条仍准确裁切。
+    func test_rightMarginDetection_narrowBodyNotCropped_wideScrollbarCropped() async {
+        // 窄选区 200px 宽，整帧全变色（模拟正文滚动，无静止左界）。
+        let narrowCounter = CallCounter()
+        let narrowSizes = SizeRecorder()
+        let narrowCapturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 200, height: 100),
+            scaleFactor: 1,
+            config: .init(frozenDetectionEnabled: true),
+            capture: { _, _ in
+                Self.makeSolidCGImage(width: 200, height: 100, color: narrowCounter.next() < 3 ? .red : .blue)
+            },
+            alignment: { cur, _ in
+                narrowSizes.record(CGSize(width: cur.width, height: cur.height))
+                return 40
+            }
+        )
+        await narrowCapturer.startSession()
+        await narrowCapturer.processImmediateFrame()
+        XCTAssertEqual(narrowSizes.sizes.first?.width, 200, "窄选区整幅正文变化不得误裁右缘")
+        narrowCapturer.cancelSession()
+
+        // 宽选区 400px 宽，右缘 10px 滚动条动区 + 6px 静止隔带 + 左侧正文动区。
+        let wide1 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .red, gutterColor: .black, barColor: .gray)
+        let wide2 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .blue, gutterColor: .black, barColor: .white)
+        let wideCounter = CallCounter()
+        let wideSizes = SizeRecorder()
+        let wideCapturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 400, height: 100),
+            scaleFactor: 1,
+            config: .init(frozenDetectionEnabled: true),
+            capture: { _, _ in wideCounter.next() < 3 ? wide1 : wide2 },
+            alignment: { cur, _ in
+                wideSizes.record(CGSize(width: cur.width, height: cur.height))
+                return 40
+            }
+        )
+        await wideCapturer.startSession()
+        await wideCapturer.processImmediateFrame()
+        XCTAssertEqual(wideSizes.sizes.first?.width, 386, "10px 滚动条 + 4px 余量 → 裁后 386px")
+        wideCapturer.cancelSession()
+    }
+
+    /// 回归（Bug 8 附加）：首对比较帧完全静止时不得锁死滚动条检测，后续有变化仍可检出。
+    func test_rightMarginDetection_doesNotLockOnStaticFirstFrame() async {
+        let frame1 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .red, gutterColor: .black, barColor: .gray)
+        let frame2 = Self.makeScrollbarFrame(width: 400, height: 100, bodyColor: .blue, gutterColor: .black, barColor: .white)
+        let counter = CallCounter()
+        let sizes = SizeRecorder()
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 400, height: 100),
+            scaleFactor: 1,
+            config: .init(frozenDetectionEnabled: true),
+            capture: { _, _ in
+                // 1-2: 首帧红；3: 静止红（无变化）；4: 滚动蓝（有滚动条变化）。
+                let n = counter.next()
+                return n <= 3 ? frame1 : frame2
+            },
+            alignment: { cur, _ in
+                sizes.record(CGSize(width: cur.width, height: cur.height))
+                return 40
+            }
+        )
+        await capturer.startSession()
+        await capturer.processImmediateFrame() // 静止帧，不锁死
+        await capturer.processImmediateFrame() // 首次真实滚动，检出滚动条
+        XCTAssertEqual(sizes.sizes.first?.width, 400)
+        XCTAssertEqual(sizes.sizes.last?.width, 386, "静止帧未锁死，后续滚动应检出 14px 滚动条区域")
+        capturer.cancelSession()
+    }
+
+    /// 回归（Bug 11）：两帧行跨度不同（bytesPerRow 不一致）时仍须各自按真实行跨度寻址，不串行错检头部。
+    func test_frozenDetection_differentBytesPerRow_detectsHeaderAccurately() async {
+        let frame1 = Self.makeStripedPaddedCGImage(
+            width: 80,
+            height: 100,
+            bytesPerRow: 80 * 4 + 16,
+            bands: [(0..<20, .white), (20..<100, .red)]
+        )
+        let frame2 = Self.makeStripedPaddedCGImage(
+            width: 80,
+            height: 100,
+            bytesPerRow: 80 * 4 + 64,
+            bands: [(0..<20, .white), (20..<100, .blue)]
+        )
+        let counter = CallCounter()
+        let sizes = SizeRecorder()
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 80, height: 100),
+            scaleFactor: 1,
+            config: .init(frozenDetectionEnabled: true),
+            capture: { _, _ in counter.next() < 3 ? frame1 : frame2 },
+            alignment: { cur, _ in
+                sizes.record(CGSize(width: cur.width, height: cur.height))
+                return 40
+            }
+        )
+        await capturer.startSession()
+        await capturer.processImmediateFrame() // 触发头部检测（应检出 20px）
+        await capturer.processImmediateFrame() // 配准输入应裁掉 20px 头部 → 高 80px
+        XCTAssertEqual(sizes.sizes.last?.height, 80, "行跨度不同时仍应准确检出 20px 吸顶头部")
+        capturer.cancelSession()
+    }
+
     // MARK: - 窗口排除列表
 
     func test_scrollCaptureExclusion_includesHostOverlayWindowFirst() {
@@ -490,6 +814,142 @@ final class ScrollCaptureCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(window.frame.maxX, screen.visibleFrame.maxX + 0.5)
 
         window.dismiss()
+    }
+
+    /// 回归（Bug 7）：选区高度占满屏幕 visibleFrame 时，HUD 垂直方向须夹回可见区内。
+    func test_hudWindow_clampsVerticallyInsideVisibleFrameForTallSelection() throws {
+        guard let screen = NSScreen.main else {
+            throw XCTSkip("无屏环境无法定位 HUD 窗口")
+        }
+
+        let window = ScrollCaptureHUDWindow(title: "长截图", stopTitle: "停止", onStop: {})
+        window.position(relativeTo: screen.visibleFrame, on: screen)
+
+        XCTAssertGreaterThanOrEqual(window.frame.minY, screen.visibleFrame.minY - 0.5)
+        XCTAssertLessThanOrEqual(window.frame.maxY, screen.visibleFrame.maxY + 0.5, "HUD 不得飞出屏幕顶部")
+        window.dismiss()
+    }
+
+    /// 回归（Bug 12）：预览窗应避开 Dock/菜单栏，始终处于 visibleFrame 垂直范围内。
+    func test_previewWindow_clampsInsideVisibleFrame() throws {
+        guard let screen = NSScreen.main else {
+            throw XCTSkip("无屏环境无法创建预览窗口")
+        }
+        let visible = screen.visibleFrame
+        let selection = NSRect(x: visible.minX + 40, y: visible.minY - 20, width: 200, height: visible.height + 20)
+        let preview = try XCTUnwrap(ScrollPreviewWindow(captureRect: selection, screen: screen))
+        let tallImage = NSImage(size: NSSize(width: 200, height: 4000))
+        preview.updatePreview(tallImage)
+
+        XCTAssertGreaterThanOrEqual(preview.frame.minY, visible.minY - 0.5, "预览窗底边不得压进 Dock 区")
+        XCTAssertLessThanOrEqual(preview.frame.maxY, visible.maxY + 0.5, "预览窗顶边不得超出菜单栏下方")
+        preview.dismiss()
+    }
+
+    // MARK: - 编辑器状态机回归（Bug 1 / Bug 4）
+
+    /// 回归（Bug 4）：无 preSnapshot（手快未等后台冻屏）但 captureRect 合法时仍允许长截图。
+    func test_editor_scrollCaptureAllowedWithoutPreSnapshot() {
+        let host = SelectionView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
+        let editor = AnnotationEditorController(
+            baseImage: NSImage(size: NSSize(width: 200, height: 150)),
+            document: AnnotationDocument(),
+            encoder: FakeImageOutputEncoder(),
+            clipboardWriter: FakeClipboardImageWriter(),
+            onComplete: { _ in }
+        )
+        editor.show(
+            in: host,
+            selectionRect: NSRect(x: 0, y: 0, width: 200, height: 150),
+            captureRect: CGRect(x: 10, y: 20, width: 200, height: 150),
+            preSnapshot: nil,
+            displayID: nil
+        )
+        XCTAssertTrue(editor.isScrollCaptureAllowedForTesting, "无 preSnapshot 不应禁用长截图")
+        editor.tearDown()
+    }
+
+    /// 回归（Bug 1a）：引擎自主停止（如触底/预算上限）时，编辑器须消费回调交付长图并退出录制态。
+    func test_editor_autoStopDeliversImageAndExitsCapturing() async {
+        let host = SelectionView(frame: NSRect(x: 0, y: 0, width: 40, height: 100))
+        let encoder = FakeImageOutputEncoder()
+        let clipboard = FakeClipboardImageWriter()
+        let done = expectation(description: "editor-auto-stop-complete")
+        var deliveredImage: NSImage?
+        let editor = AnnotationEditorController(
+            baseImage: NSImage(size: NSSize(width: 40, height: 100)),
+            document: AnnotationDocument(),
+            encoder: encoder,
+            clipboardWriter: clipboard,
+            onComplete: { image in
+                deliveredImage = image
+                done.fulfill()
+            }
+        )
+        editor.show(
+            in: host,
+            selectionRect: NSRect(x: 0, y: 0, width: 40, height: 100),
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            preSnapshot: nil,
+            displayID: nil
+        )
+
+        let counter = CallCounter()
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            config: .init(maxScrollHeight: 150, frozenDetectionEnabled: false),
+            capture: { _, _ in
+                Self.makeSolidCGImage(width: 40, height: 100, color: counter.next() < 3 ? .red : .blue)
+            },
+            alignment: Self.makeScriptedAlignment([60])
+        )
+        editor.beginScrollCaptureForTesting(capturer: capturer)
+
+        await capturer.startSession()
+        await capturer.processImmediateFrame() // 达到 maxScrollHeight 自动停止并回调 onSessionDone
+
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertFalse(editor.isScrollCapturing)
+        XCTAssertFalse(editor.isScrollCaptureFinalizing)
+        XCTAssertEqual(clipboard.writes.count, 1)
+        XCTAssertEqual(deliveredImage?.size.height ?? 0, 150, accuracy: 1.0)
+    }
+
+    /// 回归（Bug 1b）：首帧抓取失败回调 nil 时，编辑器须退出录制态并恢复工具栏可见。
+    func test_editor_firstFrameFailureRestoresToolbarAndExitsCapturing() async {
+        let host = SelectionView(frame: NSRect(x: 0, y: 0, width: 40, height: 100))
+        let editor = AnnotationEditorController(
+            baseImage: NSImage(size: NSSize(width: 40, height: 100)),
+            document: AnnotationDocument(),
+            encoder: FakeImageOutputEncoder(),
+            clipboardWriter: FakeClipboardImageWriter(),
+            onComplete: { _ in XCTFail("首帧失败应回到编辑器而非关闭会话") }
+        )
+        editor.show(
+            in: host,
+            selectionRect: NSRect(x: 0, y: 0, width: 40, height: 100),
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            preSnapshot: nil,
+            displayID: nil
+        )
+        let capturer = ScrollCapturer(
+            captureRect: CGRect(x: 0, y: 0, width: 40, height: 100),
+            scaleFactor: 1,
+            capture: { _, _ in nil }
+        )
+        editor.beginScrollCaptureForTesting(capturer: capturer)
+        XCTAssertTrue(editor.isToolbarHiddenForTesting)
+
+        await capturer.startSession() // 首帧失败 → onSessionDone(nil) 异步入主队列
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertFalse(editor.isScrollCapturing, "首帧失败后不得卡在录制态")
+        XCTAssertFalse(editor.isScrollCaptureFinalizing)
+        XCTAssertFalse(editor.isToolbarHiddenForTesting, "首帧失败后应恢复主工具栏可见")
+        XCTAssertFalse(host.scrollCaptureActive)
+        editor.tearDown()
     }
 
     // MARK: - Helpers
@@ -563,6 +1023,145 @@ final class ScrollCaptureCoreTests: XCTestCase {
         context.setFillColor(scrollbarColor.usingColorSpace(.sRGB)!.cgColor)
         context.fill(CGRect(x: width - 8, y: 0, width: 8, height: height))
         return context.makeImage()!
+    }
+
+    /// 线程安全的一次性异步门闩（避免在 async 上下文中调用 semaphore.wait）。
+    private final class AsyncGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var opened = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func open() {
+            let pending: [CheckedContinuation<Void, Never>]
+            lock.lock()
+            opened = true
+            pending = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if opened {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    /// 线程安全的尺寸记录器（@Sendable alignment 闭包内使用）。
+    private final class SizeRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [CGSize] = []
+
+        var sizes: [CGSize] {
+            lock.lock()
+            defer { lock.unlock() }
+            return recorded
+        }
+
+        func record(_ size: CGSize) {
+            lock.lock()
+            recorded.append(size)
+            lock.unlock()
+        }
+    }
+
+    /// 构造水平分色条纹图（bands 使用 CGImage 左上原点 y 范围）。
+    private nonisolated static func makeStripedCGImage(
+        width: Int,
+        height: Int,
+        bands: [(Range<Int>, NSColor)]
+    ) -> CGImage {
+        makeStripedPaddedCGImage(width: width, height: height, bytesPerRow: 0, bands: bands)
+    }
+
+    /// 构造可指定行跨度的水平分色条纹图（bands 使用左上原点 y 范围）。
+    private nonisolated static func makeStripedPaddedCGImage(
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        bands: [(Range<Int>, NSColor)]
+    ) -> CGImage {
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        for (rows, color) in bands {
+            let srgb = color.usingColorSpace(.sRGB) ?? .black
+            context.setFillColor(CGColor(srgbRed: srgb.redComponent, green: srgb.greenComponent, blue: srgb.blueComponent, alpha: 1))
+            // CGContext 原点在左下：左上原点 rows 映射到 [height - upperBound, height - lowerBound)。
+            context.fill(CGRect(x: 0, y: height - rows.upperBound, width: width, height: rows.count))
+        }
+        return context.makeImage()!
+    }
+
+    /// 构造带右缘 10px 滚动条动区 + 6px 静止隔带 + 正文动区的帧。
+    private nonisolated static func makeScrollbarFrame(
+        width: Int,
+        height: Int,
+        bodyColor: NSColor,
+        gutterColor: NSColor,
+        barColor: NSColor
+    ) -> CGImage {
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(bodyColor.usingColorSpace(.sRGB)!.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width - 16, height: height))
+        context.setFillColor(gutterColor.usingColorSpace(.sRGB)!.cgColor)
+        context.fill(CGRect(x: width - 16, y: 0, width: 6, height: height))
+        context.setFillColor(barColor.usingColorSpace(.sRGB)!.cgColor)
+        context.fill(CGRect(x: width - 10, y: 0, width: 10, height: height))
+        return context.makeImage()!
+    }
+
+    /// 断言左上原点坐标 (x, y) 像素颜色与期望 sRGB 颜色近似相等。
+    private static func assertPixel(
+        in image: CGImage,
+        x: Int,
+        y: Int,
+        matches expected: NSColor,
+        message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let ctx = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        // CGImage.cropping 为左上原点：直接裁出目标像素绘制到 1x1 缓冲读值。
+        let cropped = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))!
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let srgb = expected.usingColorSpace(.sRGB)!
+        XCTAssertEqual(Double(pixel[0]) / 255.0, srgb.redComponent, accuracy: 0.05, "\(message) (R)", file: file, line: line)
+        XCTAssertEqual(Double(pixel[1]) / 255.0, srgb.greenComponent, accuracy: 0.05, "\(message) (G)", file: file, line: line)
+        XCTAssertEqual(Double(pixel[2]) / 255.0, srgb.blueComponent, accuracy: 0.05, "\(message) (B)", file: file, line: line)
     }
 
     /// 8bpp 灰度图（非 32bpp，触发受控转换路径）。
