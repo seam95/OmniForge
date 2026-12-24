@@ -147,9 +147,21 @@ final class StickyNoteMarkdownTests: XCTestCase {
         )
 
         XCTAssertTrue(hasRun(in: rendered, containing: "粗体") { run in
-            run.strikethroughStyle == nil && run.link == nil && run.backgroundColor == nil
-        })
-        XCTAssertTrue(hasRun(in: rendered, containing: "斜体") { _ in true })
+            (run.inlinePresentationIntent ?? []).contains(.stronglyEmphasized)
+        }, "**粗体** 必须带 stronglyEmphasized 语义")
+        XCTAssertTrue(hasRun(in: rendered, containing: "斜体") { run in
+            (run.inlinePresentationIntent ?? []).contains(.emphasized)
+        }, "*斜体* 必须带 emphasized 语义")
+        XCTAssertTrue(
+            StickyNoteMarkdownInlineRenderer.derivedFont(size: 13, baseWeight: .regular, bold: true, italic: false)
+                .fontDescriptor.symbolicTraits.contains(.bold),
+            "粗体派生字体必须带 bold 特征"
+        )
+        XCTAssertTrue(
+            StickyNoteMarkdownInlineRenderer.derivedFont(size: 13, baseWeight: .regular, bold: false, italic: true)
+                .fontDescriptor.symbolicTraits.contains(.italic),
+            "斜体派生字体必须带 italic 特征"
+        )
         XCTAssertTrue(hasRun(in: rendered, containing: "删除") { run in
             run.strikethroughStyle == .single
         }, "~~删除~~ 必须渲染出单删除线")
@@ -183,6 +195,51 @@ final class StickyNoteMarkdownTests: XCTestCase {
         XCTAssertTrue(plain.contains("未闭合"), "畸形未闭合标记不得吞字")
     }
 
+    func test_inlineRenderer_completedTaskAppliesStrikethrough() {
+        let palette = StickyNotePalette.palette(for: .mint)
+        let rendered = StickyNoteMarkdownInlineRenderer.render(
+            "已完成事项",
+            fontSize: 13,
+            palette: palette,
+            colorScheme: .light,
+            isCompletedTask: true
+        )
+
+        XCTAssertTrue(hasRun(in: rendered, containing: "已完成事项") { run in
+            run.strikethroughStyle == .single
+        }, "已完成待办项必须叠加单删除线")
+    }
+
+    func test_inlineRenderer_handlesUppercaseAndUnderscoreBareURLs() {
+        let palette = StickyNotePalette.palette(for: .blue)
+        let rendered = StickyNoteMarkdownInlineRenderer.render(
+            "HTTPS://EXAMPLE.COM 和 https://example.com/_test_/doc",
+            fontSize: 13,
+            palette: palette,
+            colorScheme: .light
+        )
+
+        XCTAssertTrue(hasRun(in: rendered, containing: "HTTPS://EXAMPLE.COM") { run in
+            run.link?.absoluteString.lowercased() == "https://example.com"
+        }, "大写协议裸 URL 也须识别为链接")
+        XCTAssertTrue(hasRun(in: rendered, containing: "https://example.com/_test_/doc") { run in
+            run.link == URL(string: "https://example.com/_test_/doc")
+        }, "裸 URL 中的 _test_ 不得被误解析为斜体而损坏链接")
+    }
+
+    func test_parseBlocks_andToggleTask_supportMultipleSpacesAfterListMarker() {
+        let md = "-  [ ] 多空格待办"
+        let blocks = StickyNoteMarkdownParser.parseBlocks(md)
+
+        XCTAssertEqual(blocks.map(\.kind), [
+            .taskItem(lineIndex: 0, indentLevel: 0, isChecked: false, text: "多空格待办"),
+        ])
+        XCTAssertEqual(
+            StickyNoteMarkdownParser.togglingTask(in: md, atLine: 0),
+            "-  [x] 多空格待办"
+        )
+    }
+
     // MARK: - 摘要清洗
 
     func test_plainSummary_stripsMarkdownSyntaxAndSkipsFencesAndDividers() {
@@ -198,6 +255,19 @@ final class StickyNoteMarkdownTests: XCTestCase {
         XCTAssertEqual(StickyNoteMarkdownParser.plainSummary(from: "变量 foo_bar_baz"), "变量 foo_bar_baz")
         XCTAssertEqual(StickyNoteMarkdownParser.plainSummary(from: "   \n\t  "), "")
         XCTAssertEqual(StickyNoteMarkdownParser.plainSummary(from: "---"), "---", "全篇仅有符号时回退首非空行，不误判为空白")
+    }
+
+    func test_plainSummary_pureCodeBlockUsesFirstCodeLineAndProtectsInlineCodeStars() {
+        let pureCode = """
+        ```swift
+        let answer = 42
+        ```
+        """
+        XCTAssertEqual(StickyNoteMarkdownParser.plainSummary(from: pureCode), "let answer = 42")
+        XCTAssertEqual(
+            StickyNoteMarkdownParser.plainSummary(from: "公式 `a * b * c` 保留"),
+            "公式 a * b * c 保留"
+        )
     }
 
     func test_stickyNote_summaryUsesCleanerWhileIsBlankChecksRawContent() {

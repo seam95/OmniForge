@@ -98,6 +98,10 @@ final class StickyNoteWindowRegistry: StickyNoteWindowPresenting {
         controllers[id]?.markSaved()
     }
 
+    func applyContent(id: UUID, content: String) {
+        controllers[id]?.applyContent(content)
+    }
+
     /// 窗口侧动作集合：从 Manager 绑定；Manager 未就绪时安全降级为 no-op。
     private func makeActions() -> StickyNoteViewActions {
         guard let manager else { return .noop }
@@ -119,6 +123,9 @@ final class StickyNoteWindowRegistry: StickyNoteWindowPresenting {
             },
             onSetMarkdownPreview: { id, enabled in
                 manager.setMarkdownPreview(id: id, enabled: enabled)
+            },
+            onToggleTaskItem: { id, lineIndex in
+                manager.toggleTaskItem(id: id, lineIndex: lineIndex)
             },
             onSetFontSize: { id, fontSize in
                 manager.setFontSize(id: id, fontSize: fontSize)

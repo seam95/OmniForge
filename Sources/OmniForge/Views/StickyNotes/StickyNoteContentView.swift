@@ -254,14 +254,7 @@ struct StickyNoteContentView: View {
                     colorScheme: colorScheme,
                     onActivateWindow: onActivateForPreview,
                     onToggleTask: { lineIndex in
-                        let updated = StickyNoteMarkdownParser.togglingTask(
-                            in: note.content,
-                            atLine: lineIndex
-                        )
-                        guard updated != note.content else { return }
-                        viewModel.markSaving()
-                        viewModel.updateContentLocally(updated)
-                        actions().onContentChanged(note.id, updated)
+                        actions().onToggleTaskItem(note.id, lineIndex)
                     },
                     onDoubleTapToEdit: {
                         actions().onSetMarkdownPreview(note.id, false)
@@ -339,7 +332,7 @@ struct StickyNoteContentView: View {
     /// 状态栏右侧 Markdown 模式开关：窄窗口且同时存在提醒文案时收简为纯图标。
     private var markdownModeButton: some View {
         let isPreview = note.isMarkdownPreview
-        let showLabel = !(toolbarWidth < 270 && hasReminderStatus)
+        let showLabel = !(toolbarWidth < StickyNoteChrome.statusBarModeLabelCollapseWidth && hasReminderStatus)
         return Button {
             actions().onToggleMarkdownPreview(note.id)
         } label: {
@@ -757,6 +750,62 @@ final class StickyNoteActivatableTextView: NSTextView {
         storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: fullRange)
         storage.endEditing()
     }
+
+    /// 外部同步文本并保留既有 ⌘Z 撤销栈（如预览态勾选待办后的单字符变更）：
+    /// 计算 UTF-16 最小差异区间并通过 AppKit 标准可撤销替换写入，而非直接覆写 `string`。
+    @discardableResult
+    func applyExternalTextPreservingUndo(_ newText: String) -> Bool {
+        guard !hasMarkedText(), string != newText else { return false }
+        let oldNS = string as NSString
+        let newNS = newText as NSString
+        let oldLen = oldNS.length
+        let newLen = newNS.length
+
+        var prefixLen = 0
+        let minLen = min(oldLen, newLen)
+        while prefixLen < minLen, oldNS.character(at: prefixLen) == newNS.character(at: prefixLen) {
+            prefixLen += 1
+        }
+
+        var suffixLen = 0
+        while suffixLen < (minLen - prefixLen),
+              oldNS.character(at: oldLen - 1 - suffixLen) == newNS.character(at: newLen - 1 - suffixLen) {
+            suffixLen += 1
+        }
+
+        let changeRange = NSRange(location: prefixLen, length: oldLen - prefixLen - suffixLen)
+        let replacement = newNS.substring(with: NSRange(location: prefixLen, length: newLen - prefixLen - suffixLen))
+        let previousRanges = selectedRanges
+        let wasEditable = isEditable
+        if !wasEditable {
+            isEditable = true
+        }
+        defer {
+            if isEditable != wasEditable {
+                isEditable = wasEditable
+            }
+        }
+
+        if shouldChangeText(in: changeRange, replacementString: replacement) {
+            textStorage?.replaceCharacters(in: changeRange, with: replacement)
+            didChangeText()
+        } else {
+            string = newText
+        }
+
+        let clampedRanges: [NSValue] = previousRanges.map { value in
+            let range = value.rangeValue
+            let location = min(range.location, newLen)
+            let length = min(range.length, newLen - location)
+            return NSValue(range: NSRange(location: location, length: length))
+        }
+        if clampedRanges.isEmpty {
+            setSelectedRange(NSRange(location: newLen, length: 0))
+        } else {
+            selectedRanges = clampedRanges
+        }
+        return true
+    }
 }
 
 struct StickyNoteTextEditor: NSViewRepresentable {
@@ -828,7 +877,10 @@ struct StickyNoteTextEditor: NSViewRepresentable {
 
         applyInactiveState(to: textView, scrollView: scrollView)
 
-        if textView.replaceTextPreservingClampedSelection(text) {
+        context.coordinator.isApplyingExternalUpdate = true
+        let changed = textView.applyExternalTextPreservingUndo(text)
+        context.coordinator.isApplyingExternalUpdate = false
+        if changed {
             textView.reapplyParagraphStyleToStorage()
             textView.needsDisplay = true
         }
@@ -888,6 +940,7 @@ struct StickyNoteTextEditor: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onTextChange: (String) -> Void
+        var isApplyingExternalUpdate = false
         fileprivate var lastAppliedStyleKey: StickyNoteEditorStyleKey?
 
         init(onTextChange: @escaping (String) -> Void) {
@@ -895,7 +948,8 @@ struct StickyNoteTextEditor: NSViewRepresentable {
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
+            guard !isApplyingExternalUpdate,
+                  let textView = notification.object as? NSTextView else { return }
             onTextChange(textView.string)
         }
     }

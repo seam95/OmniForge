@@ -366,6 +366,7 @@ final class StickyNoteWindowControllerTests: XCTestCase {
             onToggleCollapse: { _ in },
             onToggleMarkdownPreview: { _ in toggleCount += 1 },
             onSetMarkdownPreview: { _, _ in },
+            onToggleTaskItem: { _, _ in },
             onSetFontSize: { _, _ in },
             onSetLineHeight: { _, _ in },
             onComplete: { _ in },
@@ -453,6 +454,106 @@ final class StickyNoteWindowControllerTests: XCTestCase {
         controller.activateForTyping()
         drainMainRunLoop()
         XCTAssertFalse(panel.firstResponder is NSTextView, "预览态调用 activateForTyping 不得聚焦隐藏输入框")
+    }
+
+    func test_panel_commandEWorksWithCapsLockEnabled() {
+        var toggleCount = 0
+        let actions = StickyNoteViewActions(
+            onContentChanged: { _, _ in },
+            onColorSelected: { _, _ in },
+            onTogglePin: { _ in },
+            onToggleCollapse: { _ in },
+            onToggleMarkdownPreview: { _ in toggleCount += 1 },
+            onSetMarkdownPreview: { _, _ in },
+            onToggleTaskItem: { _, _ in },
+            onSetFontSize: { _, _ in },
+            onSetLineHeight: { _, _ in },
+            onComplete: { _ in },
+            onCreateNew: {},
+            onSetReminder: { _, _ in .failure(.noteNotFound) },
+            onClearReminder: { _ in }
+        )
+        let controller = StickyNoteWindowController(
+            note: StickyNote(content: "hello"),
+            actionsProvider: { actions },
+            stringsProvider: { .en }
+        )
+        controllers.append(controller)
+        guard let panel = panel(of: controller) else { return XCTFail("便签窗口未创建") }
+
+        let cmdEWithCapsLock = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .capsLock],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "E",
+            charactersIgnoringModifiers: "E",
+            isARepeat: false,
+            keyCode: 14
+        )!
+
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdEWithCapsLock), "开启 Caps Lock 时 ⌘E 仍应生效")
+        XCTAssertEqual(toggleCount, 1)
+    }
+
+    func test_exitingPreview_restoresFocusToSameTextViewAndPreservesUndoStackAfterTaskToggle() {
+        var note = StickyNote(content: "- [ ] 任务", isMarkdownPreview: false)
+        let controller = makeController(note: note)
+        guard let panel = panel(of: controller),
+              let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签面板或正文 NSTextView")
+        }
+
+        panel.makeFirstResponder(textView)
+        // 1. 模拟用户在编辑态追加内容（进入 undoManager 撤销栈）
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        textView.insertText("A", replacementRange: textView.selectedRange())
+        XCTAssertEqual(textView.string, "- [ ] 任务A")
+        let textViewID = ObjectIdentifier(textView)
+
+        // 2. 切到预览态并轻量勾选待办
+        note.content = "- [ ] 任务A"
+        note.isMarkdownPreview = true
+        controller.apply(note: note)
+        drainMainRunLoop()
+        controller.applyContent("- [x] 任务A")
+        drainMainRunLoop()
+        XCTAssertEqual(textView.string, "- [x] 任务A")
+
+        // 3. 切回编辑态：仍是同一个 NSTextView 实例，且自动归还焦点
+        note.content = "- [x] 任务A"
+        note.isMarkdownPreview = false
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        XCTAssertEqual(ObjectIdentifier(textView), textViewID)
+        XCTAssertTrue(panel.firstResponder === textView, "退出预览态后必须自动归还焦点")
+        XCTAssertTrue(textView.isEditable)
+
+        // 4. 连续两次撤销应先撤销待办勾选、再撤销编辑态追加的字符
+        textView.undoManager?.undo()
+        XCTAssertEqual(textView.string, "- [ ] 任务A", "第一次撤销应撤销预览态待办勾选")
+        textView.undoManager?.undo()
+        XCTAssertEqual(textView.string, "- [ ] 任务", "第二次撤销应保留并撤销编辑态历史")
+    }
+
+    func test_rapidPreviewSwitch_cancelsPendingAsyncTypingFocus() {
+        var note = StickyNote(content: "快速切换", isMarkdownPreview: false)
+        let controller = makeController(note: note)
+        guard let panel = panel(of: controller),
+              let textView = renderedTextView(in: controller) else {
+            return XCTFail("未找到便签面板或正文 NSTextView")
+        }
+
+        // 先排队异步聚焦，再在异步执行前立刻切入预览态
+        controller.activateForTyping()
+        note.isMarkdownPreview = true
+        controller.apply(note: note)
+        drainMainRunLoop()
+
+        XCTAssertFalse(panel.firstResponder === textView, "快速切入预览态后，排队的异步聚焦不得抢回焦点")
     }
 
     // MARK: - Helpers

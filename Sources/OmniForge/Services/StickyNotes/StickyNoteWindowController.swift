@@ -9,6 +9,7 @@ struct StickyNoteViewActions {
     let onToggleCollapse: (UUID) -> Void
     let onToggleMarkdownPreview: (UUID) -> Void
     let onSetMarkdownPreview: (UUID, Bool) -> Void
+    let onToggleTaskItem: (UUID, Int) -> Void
     let onSetFontSize: (UUID, Double) -> Void
     let onSetLineHeight: (UUID, Double) -> Void
     let onComplete: (UUID) -> Void
@@ -23,6 +24,7 @@ struct StickyNoteViewActions {
         onToggleCollapse: { _ in },
         onToggleMarkdownPreview: { _ in },
         onSetMarkdownPreview: { _, _ in },
+        onToggleTaskItem: { _, _ in },
         onSetFontSize: { _, _ in },
         onSetLineHeight: { _, _ in },
         onComplete: { _ in },
@@ -142,7 +144,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         panel.setContentSize(finalFrame.size)
         panel.minSize = Self.minSize(collapsed: note.collapsed)
         panel.onToggleMarkdownPreviewShortcut = { [weak self] in
-            guard let self, !self.lastCollapsed else { return false }
+            guard let self, !self.viewModel.note.collapsed else { return false }
             self.actionsProvider().onToggleMarkdownPreview(self.noteID)
             return true
         }
@@ -183,6 +185,9 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         applyWindowLevel(pinned: note.pinned)
         let exitedPreview = lastMarkdownPreview && !note.isMarkdownPreview
         lastMarkdownPreview = note.isMarkdownPreview
+        let collapsedChanged = note.collapsed != lastCollapsed
+        lastCollapsed = note.collapsed
+
         if (note.collapsed || note.isMarkdownPreview), panel.firstResponder is NSTextView {
             panel.makeFirstResponder(nil)
         } else if exitedPreview, !note.collapsed {
@@ -190,8 +195,6 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         }
         let isInteracting = dragStartOrigin != nil || resizeStartFrame != nil
         guard !isInteracting else { return }
-        let collapsedChanged = note.collapsed != lastCollapsed
-        lastCollapsed = note.collapsed
         let target = targetFrame(for: note)
         guard Self.framesDiffer(target, panel.frame) else { return }
         panel.minSize = Self.minSize(collapsed: note.collapsed)
@@ -303,6 +306,12 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         viewModel.markSaved()
     }
 
+    /// 轻量正文同步（如预览态勾选待办）：仅更新 ViewModel 与保存指示，不触碰窗口层级或 frame。
+    func applyContent(_ content: String) {
+        viewModel.markSaving()
+        viewModel.updateContentLocally(content)
+    }
+
     func close() {
         trace("window.close")
         diagnosticsTimer?.invalidate()
@@ -329,7 +338,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     /// 幂等守卫：折叠态或预览态拒绝激活；应用、窗口与正文第一响应者均已就绪时直接返回，
     /// 避免编辑中点击光标/拖选文字被重复激活与异步聚焦打断。
     func activateForTyping() {
-        guard !lastCollapsed, !viewModel.note.isMarkdownPreview else { return }
+        guard !viewModel.note.collapsed, !viewModel.note.isMarkdownPreview else { return }
         trace("window.activateForTyping.before")
         if !panel.isKeyWindow {
             panel.makeKeyAndOrderFront(nil)
@@ -346,7 +355,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     /// 预览态点击内容区：仅激活窗口与所属应用（不聚焦隐藏的 NSTextView），
     /// 保证随后按 ⌘E 切换或 ⌘C 复制立即可用。
     func activateWindowForPreview() {
-        guard !lastCollapsed else { return }
+        guard !viewModel.note.collapsed else { return }
         if !panel.isKeyWindow {
             panel.makeKeyAndOrderFront(nil)
         }
@@ -364,13 +373,21 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeTextViewFirstResponder() {
-        // makeKey 当拍内 firstResponder 可能尚未就绪，延后一拍设置；
-        // 若期间用户已点击落好焦点或窗口已折叠，则不再覆盖。
+        // makeKey 当拍内 firstResponder 或 SwiftUI 解隐可能尚未就绪，延后一拍设置；
+        // 若期间窗口已折叠或切入预览态，则不再覆盖，消除异步聚焦竞态。
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.lastCollapsed else { return }
+            guard let self,
+                  !self.viewModel.note.collapsed,
+                  !self.viewModel.note.isMarkdownPreview else { return }
             guard let host = self.panel.contentViewController as? NSHostingController<AnyView>,
-                  let textView = Self.firstTextView(in: host.view),
-                  self.panel.firstResponder !== textView else { return }
+                  let textView = Self.firstTextView(in: host.view) as? NSTextView else { return }
+            if let scrollView = textView.enclosingScrollView, scrollView.isHidden {
+                scrollView.isHidden = false
+            }
+            if !textView.isEditable {
+                textView.isEditable = true
+            }
+            guard self.panel.firstResponder !== textView else { return }
             self.panel.makeFirstResponder(textView)
             self.trace("window.firstResponder.applied")
         }
@@ -540,8 +557,10 @@ final class StickyNoteKeyablePanel: NSPanel {
     var onToggleMarkdownPreviewShortcut: (() -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 仅比对四个核心修饰键，忽略 Caps Lock / Numeric Pad，避免开启大写锁定时 ⌘E 失效。
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.type == .keyDown,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           modifiers == .command,
            event.charactersIgnoringModifiers?.lowercased() == "e",
            onToggleMarkdownPreviewShortcut?() == true {
             return true

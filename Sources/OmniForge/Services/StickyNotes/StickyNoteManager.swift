@@ -187,12 +187,13 @@ final class StickyNoteManager: ObservableObject {
         setMarkdownPreview(id: id, enabled: !note.isMarkdownPreview)
     }
 
-    /// 预览态直接勾选/取消勾选待办项：精准回写对应行并走正常防抖保存。
+    /// 预览态直接勾选/取消勾选待办项：精准回写对应行、轻同步窗口并走正常防抖保存。
     func toggleTaskItem(id: UUID, lineIndex: Int) {
         guard let note = notes.first(where: { $0.id == id }) else { return }
         let updated = StickyNoteMarkdownParser.togglingTask(in: note.content, atLine: lineIndex)
         guard updated != note.content else { return }
         updateContent(id: id, content: updated)
+        windowPresenter.applyContent(id: id, content: updated)
     }
 
     /// 设置正文字号（工具栏 Aa 档位面板）：仅接受档位表内的值。

@@ -31,6 +31,21 @@ struct StickyNoteMarkdownBlock: Equatable, Identifiable {
 /// - `plainSummary`: 清洗管理页与通知正文摘要中的常见 Markdown 标记。
 enum StickyNoteMarkdownParser {
     private static let maxIndentLevel = 3
+    private static let inlineLinkRegex = try? NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\((?:[^()\s]|\([^()\s]*\))+\)"#
+    )
+    private static let inlineCodeRegex = try? NSRegularExpression(pattern: #"`([^`]+)`"#)
+    private static let boldStarRegex = try? NSRegularExpression(pattern: #"\*\*(.+?)\*\*"#)
+    private static let strikethroughRegex = try? NSRegularExpression(pattern: #"~~(.+?)~~"#)
+    private static let boldUnderscoreRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])__(.+?)__(?![A-Za-z0-9])"#
+    )
+    private static let italicStarRegex = try? NSRegularExpression(
+        pattern: #"(?<!\*)\*([^*]+?)\*(?!\*)"#
+    )
+    private static let italicUnderscoreRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_])_([^_]+?)_(?![A-Za-z0-9_])"#
+    )
 
     // MARK: - 块级解析
 
@@ -215,6 +230,7 @@ enum StickyNoteMarkdownParser {
     static func plainSummary(from markdown: String) -> String {
         let lines = splitLinesPreservingIndex(markdown)
         var firstNonEmptyRaw: String?
+        var firstCodeLine: String?
         var activeFence: (marker: Character, length: Int)?
 
         for line in lines {
@@ -227,6 +243,8 @@ enum StickyNoteMarkdownParser {
             if let fence = activeFence {
                 if isFenceClose(line, marker: fence.marker, minLength: fence.length) {
                     activeFence = nil
+                } else if firstCodeLine == nil {
+                    firstCodeLine = trimmed
                 }
                 continue
             }
@@ -246,8 +264,8 @@ enum StickyNoteMarkdownParser {
             }
         }
 
-        // 若全篇均为空白则返回空串；若仅含符号（如 `---`）则回退首个非空行，不误显示为 `(空)`。
-        return firstNonEmptyRaw ?? ""
+        // 纯代码块便签优先取代码正文首行，避免退化为 ```swift；全篇仅符号时回退首个非空行。
+        return firstCodeLine ?? firstNonEmptyRaw ?? ""
     }
 
     // MARK: - 行切分
@@ -409,62 +427,57 @@ enum StickyNoteMarkdownParser {
         return String(rest[cursor...])
     }
 
-    private static func parseTaskLine(_ line: String) -> (indentLevel: Int, isChecked: Bool, text: String)? {
+    private struct TaskMatch {
+        let indentLevel: Int
+        let isChecked: Bool
+        let stateIndex: String.Index
+        let text: String
+    }
+
+    /// 共享待办行匹配：支持列表符后一个或多个空格/Tab（如 `-  [ ]`），返回状态位索引供精确回写。
+    private static func matchTaskLine(_ line: String) -> TaskMatch? {
         let info = leadingSpacesInfo(line)
         let rest = info.afterIndent
         guard let marker = rest.first, marker == "-" || marker == "*" || marker == "+" else {
             return nil
         }
-        let afterMarker = rest.index(after: rest.startIndex)
+        var afterMarker = rest.index(after: rest.startIndex)
         guard afterMarker < rest.endIndex, rest[afterMarker] == " " || rest[afterMarker] == "\t" else {
             return nil
         }
-        let body = rest[rest.index(after: afterMarker)...]
+        while afterMarker < rest.endIndex, rest[afterMarker] == " " || rest[afterMarker] == "\t" {
+            afterMarker = rest.index(after: afterMarker)
+        }
+        let body = rest[afterMarker...]
         guard body.count >= 3 else { return nil }
-        let b0 = body.startIndex
-        let b1 = body.index(after: b0)
-        let b2 = body.index(after: b1)
-        guard body[b0] == "[", body[b2] == "]" else { return nil }
-        let stateChar = body[b1]
+        let openBracketIndex = body.startIndex
+        let stateIndex = body.index(after: openBracketIndex)
+        let closeBracketIndex = body.index(after: stateIndex)
+        guard body[openBracketIndex] == "[", body[closeBracketIndex] == "]" else { return nil }
+        let stateChar = body[stateIndex]
         guard stateChar == " " || stateChar == "x" || stateChar == "X" else { return nil }
 
-        let afterBracket = body.index(after: b2)
+        let afterBracket = body.index(after: closeBracketIndex)
+        let indent = computedIndentLevel(spaces: info.spaceCount, tabs: info.tabCount)
         if afterBracket < body.endIndex {
             guard body[afterBracket] == " " || body[afterBracket] == "\t" else { return nil }
             let text = String(body[body.index(after: afterBracket)...])
-            return (computedIndentLevel(spaces: info.spaceCount, tabs: info.tabCount), stateChar != " ", text)
+            return TaskMatch(indentLevel: indent, isChecked: stateChar != " ", stateIndex: stateIndex, text: text)
         }
-        return (computedIndentLevel(spaces: info.spaceCount, tabs: info.tabCount), stateChar != " ", "")
+        return TaskMatch(indentLevel: indent, isChecked: stateChar != " ", stateIndex: stateIndex, text: "")
+    }
+
+    private static func parseTaskLine(_ line: String) -> (indentLevel: Int, isChecked: Bool, text: String)? {
+        guard let match = matchTaskLine(line) else { return nil }
+        return (match.indentLevel, match.isChecked, match.text)
     }
 
     /// 若 `line` 符合待办格式，精准将 `[ ]` ↔ `[x]`（`[X]` 转为 `[ ]`），保留其余字符原样。
     private static func toggleTaskMarker(in line: String) -> String? {
-        let info = leadingSpacesInfo(line)
-        let rest = info.afterIndent
-        guard let marker = rest.first, marker == "-" || marker == "*" || marker == "+" else {
-            return nil
-        }
-        let afterMarker = rest.index(after: rest.startIndex)
-        guard afterMarker < rest.endIndex, rest[afterMarker] == " " || rest[afterMarker] == "\t" else {
-            return nil
-        }
-        let body = rest[rest.index(after: afterMarker)...]
-        guard body.count >= 3 else { return nil }
-        let b0 = body.startIndex
-        let b1 = body.index(after: b0)
-        let b2 = body.index(after: b1)
-        guard body[b0] == "[", body[b2] == "]" else { return nil }
-        let stateChar = body[b1]
-        guard stateChar == " " || stateChar == "x" || stateChar == "X" else { return nil }
-
-        let afterBracket = body.index(after: b2)
-        if afterBracket < body.endIndex, body[afterBracket] != " " && body[afterBracket] != "\t" {
-            return nil
-        }
-
-        let replacement: String = (stateChar == " ") ? "x" : " "
+        guard let match = matchTaskLine(line) else { return nil }
+        let replacement = match.isChecked ? " " : "x"
         var result = line
-        result.replaceSubrange(b1...b1, with: replacement)
+        result.replaceSubrange(match.stateIndex...match.stateIndex, with: replacement)
         return result
     }
 
@@ -523,32 +536,50 @@ enum StickyNoteMarkdownParser {
         return line.trimmingCharacters(in: .whitespaces)
     }
 
-    /// 剥除常见行内标记，保留词内下划线（如 `foo_bar_baz`）。
+    /// 剥除常见行内标记：先占位保护行内代码字面量（避免误剥 `` `a * b * c` `` 内星号），
+    /// 并保留词内下划线（如 `foo_bar_baz`）。
     private static func stripInlineMarkers(from text: String) -> String {
         var result = text
-        // 1. 链接 [文字](url) -> 文字
-        if let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\((?:[^()\s]|\([^()\s]*\))+\)"#) {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = linkRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
-        }
-        // 2. 行内代码 `code` -> code
-        if let codeRegex = try? NSRegularExpression(pattern: #"`([^`]+)`"#) {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = codeRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
-        }
-        // 3. 粗体 / 删除线：**text**、__text__、~~text~~
-        for pattern in [#"\*\*(.+?)\*\*"#, #"~~(.+?)~~"#, #"(?<![A-Za-z0-9])__(.+?)__(?![A-Za-z0-9])"#] {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        var codePlaceholders: [(token: String, value: String)] = []
+
+        // 1. 先保护行内代码 `code`
+        if let regex = inlineCodeRegex {
+            let nsString = result as NSString
+            let matches = regex.matches(in: result, range: NSRange(location: 0, length: nsString.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for match in matches {
+                    if match.range.location > cursor {
+                        rebuilt += nsString.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                    }
+                    let token = "\u{E000}CODE\(codePlaceholders.count)\u{E001}"
+                    codePlaceholders.append((token, nsString.substring(with: match.range(at: 1))))
+                    rebuilt += token
+                    cursor = match.range.location + match.range.length
+                }
+                if cursor < nsString.length {
+                    rebuilt += nsString.substring(with: NSRange(location: cursor, length: nsString.length - cursor))
+                }
+                result = rebuilt
             }
         }
-        // 4. 斜体：*text* 或非词内 _text_
-        for pattern in [#"(?<!\*)\*([^*]+?)\*(?!\*)"#, #"(?<![A-Za-z0-9_])_([^_]+?)_(?![A-Za-z0-9_])"#] {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
-            }
+
+        // 2. 链接 [文字](url) -> 文字
+        if let regex = inlineLinkRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        }
+
+        // 3. 粗体 / 删除线 / 斜体
+        for regex in [boldStarRegex, strikethroughRegex, boldUnderscoreRegex, italicStarRegex, italicUnderscoreRegex].compactMap({ $0 }) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        }
+
+        // 4. 还原行内代码原始文本
+        for placeholder in codePlaceholders {
+            result = result.replacingOccurrences(of: placeholder.token, with: placeholder.value)
         }
         return result
     }

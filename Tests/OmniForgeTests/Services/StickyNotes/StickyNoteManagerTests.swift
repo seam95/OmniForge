@@ -992,10 +992,15 @@ final class StickyNoteManagerTests: XCTestCase {
         let note = manager.create()!
         manager.updateContent(id: note.id, content: "- [ ] 写单测\n- [x] 已完成")
         store.resetRecording()
+        presenter.resetRecording()
 
         manager.toggleTaskItem(id: note.id, lineIndex: 0)
 
         XCTAssertEqual(manager.notes.first?.content, "- [x] 写单测\n- [x] 已完成")
+        XCTAssertEqual(presenter.appliedContents.count, 1, "应走轻量 applyContent 同步而非整窗 show")
+        XCTAssertEqual(presenter.appliedContents.first?.0, note.id)
+        XCTAssertEqual(presenter.appliedContents.first?.1, "- [x] 写单测\n- [x] 已完成")
+        XCTAssertTrue(presenter.shownNotes.isEmpty)
         XCTAssertTrue(manager.isSaving)
 
         try await Task.sleep(nanoseconds: 120_000_000)
@@ -1108,6 +1113,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
     private(set) var dismissAllCount = 0
     var frontedIDs: [UUID] = []
     var savedIDs: [UUID] = []
+    var appliedContents: [(UUID, String)] = []
 
     /// 清空调用记录。
     func resetRecording() {
@@ -1117,6 +1123,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
         dismissedIDs = []
         frontedIDs = []
         savedIDs = []
+        appliedContents = []
     }
 
     func show(note: StickyNote) { shownNotes.append(note) }
@@ -1131,6 +1138,7 @@ private final class FakeStickyNotePresenter: StickyNoteWindowPresenting {
     func dismissAll() { dismissAllCount += 1 }
     func bringToFront(id: UUID) { frontedIDs.append(id) }
     func markSaved(id: UUID) { savedIDs.append(id) }
+    func applyContent(id: UUID, content: String) { appliedContents.append((id, content)) }
 }
 
 private final class FakeStickyNoteHotkeyClient: StickyNoteHotkeyClient {

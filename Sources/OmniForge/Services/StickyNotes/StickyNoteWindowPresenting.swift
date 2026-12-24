@@ -19,6 +19,8 @@ protocol StickyNoteWindowPresenting: AnyObject {
     func bringToFront(id: UUID)
     /// 防抖落库完成：仅复位该窗口状态栏「保存中…」指示，不触发全量同步或窗口置前。
     func markSaved(id: UUID)
+    /// 轻量正文同步（如预览态勾选待办）：仅更新 ViewModel 与保存指示，不触碰窗口层级或 frame。
+    func applyContent(id: UUID, content: String)
 }
 
 extension StickyNoteWindowPresenting {
@@ -30,4 +32,5 @@ extension StickyNoteWindowPresenting {
     }
 
     func markSaved(id: UUID) {}
+    func applyContent(id: UUID, content: String) {}
 }

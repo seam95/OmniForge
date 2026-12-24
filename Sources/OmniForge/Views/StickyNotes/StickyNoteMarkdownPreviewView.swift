@@ -1,184 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Markdown 行内渲染器（供预览视图与单元测试共用）。
-enum StickyNoteMarkdownInlineRenderer {
-    private static let linkDetector = try? NSDataDetector(
-        types: NSTextCheckingResult.CheckingType.link.rawValue
-    )
-
-    /// 将单块行内 Markdown 文本渲染为带纸质色板样式、字号缩放与裸 URL 链接的 `AttributedString`。
-    static func render(
-        _ text: String,
-        fontSize: CGFloat,
-        baseWeight: NSFont.Weight = .regular,
-        palette: StickyNotePalette,
-        colorScheme: ColorScheme,
-        textOpacity: Double = 1.0,
-        isCompletedTask: Bool = false
-    ) -> AttributedString {
-        guard !text.isEmpty else { return AttributedString("") }
-
-        let baseNSColor = NSColor(palette.text(colorScheme: colorScheme))
-        let resolvedOpacity = isCompletedTask ? min(textOpacity, 0.55) : textOpacity
-        let effectiveTextNSColor = baseNSColor.withAlphaComponent(baseNSColor.alphaComponent * resolvedOpacity)
-        let codeBackgroundColor = NSColor(palette.codeBackground(colorScheme: colorScheme))
-        let linkNSColor = NSColor(palette.linkColor(colorScheme: colorScheme))
-            .withAlphaComponent(isCompletedTask ? 0.65 : 1.0)
-
-        var attributed = parseInlineMarkdown(text)
-        applyFallbackStrikethrough(to: &attributed)
-        applyBareURLs(to: &attributed)
-
-        var styled = AttributedString()
-        for run in attributed.runs {
-            let sliceText = String(attributed[run.range].characters)
-            guard !sliceText.isEmpty else { continue }
-            var piece = AttributedString(sliceText)
-
-            let intent = run.inlinePresentationIntent ?? []
-            let isCode = intent.contains(.code)
-            let isBold = intent.contains(.stronglyEmphasized)
-            let isItalic = intent.contains(.emphasized)
-            let isStrike = intent.contains(.strikethrough) || isCompletedTask
-
-            let resolvedFont: NSFont
-            if isCode {
-                resolvedFont = .monospacedSystemFont(ofSize: max(fontSize * 0.9, 10), weight: .regular)
-            } else {
-                resolvedFont = derivedFont(size: fontSize, baseWeight: baseWeight, bold: isBold, italic: isItalic)
-            }
-
-            var container = AttributeContainer()
-            container.font = Font(resolvedFont)
-            if isCode {
-                container.backgroundColor = Color(nsColor: codeBackgroundColor)
-            }
-            if isStrike {
-                container.strikethroughStyle = .single
-            }
-            if let link = run.link {
-                container.link = link
-                container.foregroundColor = Color(nsColor: linkNSColor)
-                container.underlineStyle = .single
-            } else {
-                container.foregroundColor = Color(nsColor: effectiveTextNSColor)
-            }
-
-            piece.setAttributes(container)
-            styled.append(piece)
-        }
-        return styled
-    }
-
-    private static func parseInlineMarkdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            allowsExtendedAttributes: false,
-            interpretedSyntax: .inlineOnlyPreservingWhitespace,
-            failurePolicy: .returnPartiallyParsedIfPossible
-        )
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-    }
-
-    /// 兜底：若当前系统 Foundation 未把 `~~text~~` 标为 `.strikethrough`，显式剥除成对 `~~` 并打删除线属性。
-    /// 跳过行内代码 run，避免改写代码字面量。
-    private static func applyFallbackStrikethrough(to attributed: inout AttributedString) {
-        let alreadyHasStrikethrough = attributed.runs.contains {
-            ($0.inlinePresentationIntent ?? []).contains(.strikethrough)
-        }
-        guard !alreadyHasStrikethrough else { return }
-        guard String(attributed.characters).contains("~~") else { return }
-        guard let regex = try? NSRegularExpression(pattern: #"~~(.+?)~~"#) else { return }
-
-        // 按 run 处理，避免跨行内代码边界误伤，同时保留原有粗体/斜体/链接等属性。
-        var rebuilt = AttributedString()
-        for run in attributed.runs {
-            let intent = run.inlinePresentationIntent ?? []
-            if intent.contains(.code) {
-                rebuilt.append(attributed[run.range])
-                continue
-            }
-            let slice = String(attributed[run.range].characters)
-            let nsSlice = slice as NSString
-            let matches = regex.matches(in: slice, range: NSRange(location: 0, length: nsSlice.length))
-            guard !matches.isEmpty else {
-                rebuilt.append(attributed[run.range])
-                continue
-            }
-
-            var cursor = 0
-            for match in matches {
-                if match.range.location > cursor {
-                    let prefixRange = NSRange(location: cursor, length: match.range.location - cursor)
-                    var prefix = AttributedString(nsSlice.substring(with: prefixRange))
-                    prefix.setAttributes(run.attributes)
-                    rebuilt.append(prefix)
-                }
-                let inner = nsSlice.substring(with: match.range(at: 1))
-                var struck = AttributedString(inner)
-                var attrs = run.attributes
-                attrs.inlinePresentationIntent = intent.union(.strikethrough)
-                struck.setAttributes(attrs)
-                rebuilt.append(struck)
-                cursor = match.range.location + match.range.length
-            }
-            if cursor < nsSlice.length {
-                let tailRange = NSRange(location: cursor, length: nsSlice.length - cursor)
-                var tail = AttributedString(nsSlice.substring(with: tailRange))
-                tail.setAttributes(run.attributes)
-                rebuilt.append(tail)
-            }
-        }
-        attributed = rebuilt
-    }
-
-    /// 识别 `http` / `https` 裸网址；跳过已有链接或行内代码区间。
-    private static func applyBareURLs(to attributed: inout AttributedString) {
-        guard let detector = linkDetector else { return }
-        let fullText = String(attributed.characters)
-        guard fullText.contains("http://") || fullText.contains("https://") else { return }
-
-        let nsString = fullText as NSString
-        let matches = detector.matches(in: fullText, options: [], range: NSRange(location: 0, length: nsString.length))
-        guard !matches.isEmpty else { return }
-
-        for match in matches {
-            guard let url = match.url,
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let stringRange = Range(match.range, in: fullText),
-                  let attrRange = Range(stringRange, in: attributed) else {
-                continue
-            }
-            let intersectsProtected = attributed[attrRange].runs.contains { run in
-                run.link != nil || (run.inlinePresentationIntent ?? []).contains(.code)
-            }
-            if !intersectsProtected {
-                attributed[attrRange].link = url
-            }
-        }
-    }
-
-    private static func derivedFont(
-        size: CGFloat,
-        baseWeight: NSFont.Weight,
-        bold: Bool,
-        italic: Bool
-    ) -> NSFont {
-        let resolvedWeight: NSFont.Weight = bold ? .bold : baseWeight
-        var font = NSFont.systemFont(ofSize: size, weight: resolvedWeight)
-        if italic {
-            let descriptor = font.fontDescriptor.withSymbolicTraits(
-                font.fontDescriptor.symbolicTraits.union(.italic)
-            )
-            if let italicFont = NSFont(descriptor: descriptor, size: size) {
-                font = italicFont
-            }
-        }
-        return font
-    }
-}
-
 /// 桌面便签纯原生精简 Markdown 预览视图。
 struct StickyNoteMarkdownPreviewView: View {
     let content: String
@@ -192,8 +14,16 @@ struct StickyNoteMarkdownPreviewView: View {
     let onDoubleTapToEdit: () -> Void
     var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
+    /// 缓存块级解析结果，避免保存指示/面板开关等无关重绘触发全量重解析。
+    @State private var cachedContent = ""
+    @State private var cachedBlocks: [StickyNoteMarkdownBlock] = []
+    /// 记录最近一次待办勾选或链接点击时刻，防止连点交互控件误触发父级双击切回编辑。
+    @State private var lastInteractiveActionAt: Date = .distantPast
+
+    private static let interactiveDoubleTapSuppressionWindow: TimeInterval = 0.45
+
     private var blocks: [StickyNoteMarkdownBlock] {
-        StickyNoteMarkdownParser.parseBlocks(content)
+        content == cachedContent ? cachedBlocks : StickyNoteMarkdownParser.parseBlocks(content)
     }
 
     private var lineSpacing: CGFloat {
@@ -205,58 +35,75 @@ struct StickyNoteMarkdownPreviewView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            ZStack(alignment: .topLeading) {
-                // 铺底空白热区：支持单击激活窗口、双击空白处切回编辑。
-                Color.clear
-                    .frame(maxWidth: .infinity, minHeight: 120)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        onDoubleTapToEdit()
-                    }
-                    .onTapGesture(count: 1) {
-                        onActivateWindow()
-                    }
-
-                if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(emptyPlaceholder)
-                        .font(.system(size: fontSize))
-                        .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.45))
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        GeometryReader { proxy in
+            let viewportMinHeight = max(proxy.size.height - 20, 0)
+            ScrollView(.vertical, showsIndicators: true) {
+                ZStack(alignment: .topLeading) {
+                    // 铺底全视口热区：空态与短内容下方大片空白均支持单击激活与双击切回编辑。
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: viewportMinHeight)
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
-                            onDoubleTapToEdit()
+                            handleDoubleTapToEdit()
                         }
                         .onTapGesture(count: 1) {
                             onActivateWindow()
                         }
-                } else {
-                    VStack(alignment: .leading, spacing: blockSpacing) {
-                        ForEach(blocks) { block in
-                            blockView(block)
+
+                    if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(emptyPlaceholder)
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.45))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .allowsHitTesting(false)
+                    } else {
+                        VStack(alignment: .leading, spacing: blockSpacing) {
+                            ForEach(blocks) { block in
+                                blockView(block)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .simultaneousGesture(
+                            TapGesture(count: 1).onEnded {
+                                onActivateWindow()
+                            }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 2).onEnded {
+                                handleDoubleTapToEdit()
+                            }
+                        )
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .simultaneousGesture(
-                        TapGesture(count: 1).onEnded {
-                            onActivateWindow()
-                        }
-                    )
-                    .simultaneousGesture(
-                        TapGesture(count: 2).onEnded {
-                            onDoubleTapToEdit()
-                        }
-                    )
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
+        }
+        .onAppear {
+            syncParsedBlocksCache(for: content)
+        }
+        .onChange(of: content) { _, newValue in
+            syncParsedBlocksCache(for: newValue)
         }
         .environment(\.openURL, OpenURLAction { url in
+            lastInteractiveActionAt = Date()
             onOpenURL(url)
             return .handled
         })
+    }
+
+    private func syncParsedBlocksCache(for newContent: String) {
+        guard cachedContent != newContent else { return }
+        cachedContent = newContent
+        cachedBlocks = StickyNoteMarkdownParser.parseBlocks(newContent)
+    }
+
+    private func handleDoubleTapToEdit() {
+        guard Date().timeIntervalSince(lastInteractiveActionAt) > Self.interactiveDoubleTapSuppressionWindow else {
+            return
+        }
+        onDoubleTapToEdit()
     }
 
     @ViewBuilder
@@ -318,8 +165,10 @@ struct StickyNoteMarkdownPreviewView: View {
         isChecked: Bool,
         text: String
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+        let checkboxSize = max(fontSize * 1.45, 20)
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
             Button {
+                lastInteractiveActionAt = Date()
                 onActivateWindow()
                 onToggleTask(lineIndex)
             } label: {
@@ -330,13 +179,10 @@ struct StickyNoteMarkdownPreviewView: View {
                             ? palette.accent
                             : palette.checkboxUncheckedColor(colorScheme: colorScheme)
                     )
-                    .frame(width: 20, height: 20)
+                    .frame(width: checkboxSize, height: checkboxSize)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .highPriorityGesture(TapGesture(count: 2).onEnded {
-                // 吞掉勾选框上的双击，避免误触发「双击切回编辑」。
-            })
             .alignmentGuide(.firstTextBaseline) { dimensions in
                 dimensions[VerticalAlignment.center] + fontSize * 0.25
             }
@@ -356,11 +202,12 @@ struct StickyNoteMarkdownPreviewView: View {
         case 1: marker = "◦"
         default: marker = "▪"
         }
+        let markerWidth = max(fontSize * 0.8, 10)
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(marker)
                 .font(.system(size: fontSize, weight: .semibold))
                 .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.65))
-                .frame(width: 10, alignment: .center)
+                .frame(width: markerWidth, alignment: .center)
             renderedText(text, size: fontSize)
                 .lineSpacing(lineSpacing)
                 .textSelection(.enabled)
@@ -397,7 +244,8 @@ struct StickyNoteMarkdownPreviewView: View {
     }
 
     private func codeBlockView(language: String?, code: String) -> some View {
-        ZStack(alignment: .topTrailing) {
+        let nonEmptyLanguage = language?.isEmpty == false ? language : nil
+        return ZStack(alignment: .topTrailing) {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: max(fontSize * 0.88, 10), design: .monospaced))
@@ -405,13 +253,13 @@ struct StickyNoteMarkdownPreviewView: View {
                     .lineSpacing(max(lineSpacing * 0.75, 1))
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)
-                    .padding(.top, language == nil ? 8 : 18)
+                    .padding(.top, nonEmptyLanguage == nil ? 8 : 18)
                     .padding(.bottom, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let language, !language.isEmpty {
-                Text(language)
+            if let nonEmptyLanguage {
+                Text(nonEmptyLanguage)
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.text(colorScheme: colorScheme).opacity(0.5))
                     .padding(.horizontal, 7)
