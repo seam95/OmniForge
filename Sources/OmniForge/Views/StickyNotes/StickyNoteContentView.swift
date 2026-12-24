@@ -286,10 +286,6 @@ struct StickyNoteContentView: View {
 
     // MARK: - 状态栏
 
-    private var hasReminderStatus: Bool {
-        note.isReminderFired || note.reminderAt != nil
-    }
-
     private var statusBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
@@ -329,39 +325,30 @@ struct StickyNoteContentView: View {
         }
     }
 
-    /// 状态栏右侧 Markdown 模式开关：窄窗口且同时存在提醒文案时收简为纯图标。
+    /// 状态栏右侧 Markdown 模式切换按钮（纯图标，悬停与无障碍标签提示快捷键）。
     private var markdownModeButton: some View {
         let isPreview = note.isMarkdownPreview
-        let showLabel = !(toolbarWidth < StickyNoteChrome.statusBarModeLabelCollapseWidth && hasReminderStatus)
+        let tooltip = isPreview ? strings.stickyNoteEditTooltip : strings.stickyNotePreviewTooltip
         return Button {
             actions().onToggleMarkdownPreview(note.id)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: isPreview ? "pencil" : "eye")
-                    .font(.system(size: 9.5, weight: .medium))
-                if showLabel {
-                    Text(isPreview ? strings.stickyNoteEdit : strings.stickyNotePreview)
-                        .font(.system(size: 10, weight: isPreview ? .semibold : .regular))
-                        .lineLimit(1)
-                }
-            }
-            .foregroundStyle(
-                isPreview
-                    ? palette.accent
-                    : palette.text(colorScheme: colorScheme).opacity(0.68)
-            )
-            .padding(.horizontal, showLabel ? 6 : 4)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isPreview ? palette.accent.opacity(0.14) : Color.clear)
-            )
-            .contentShape(Rectangle())
+            Image(systemName: isPreview ? "pencil" : "eye")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(
+                    isPreview
+                        ? palette.accent
+                        : palette.text(colorScheme: colorScheme).opacity(0.68)
+                )
+                .frame(width: 22, height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isPreview ? palette.accent.opacity(0.14) : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(1)
-        .help(isPreview ? strings.stickyNoteEditTooltip : strings.stickyNotePreviewTooltip)
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
     }
 
     private func reminderStatusText(for date: Date) -> String {

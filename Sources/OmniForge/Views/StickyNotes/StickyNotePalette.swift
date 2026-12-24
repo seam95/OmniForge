@@ -127,8 +127,6 @@ enum StickyNoteChrome {
     static let toolbarButtonSize: CGFloat = 22
     /// 窄窗口时色点组收起的宽度阈值；五色点组（约 87pt）+ 握把 + 六个工具按钮所需宽度。
     static let colorDotsCollapseWidth: CGFloat = 304
-    /// 窄窗口且同时显示提醒状态时，状态栏「预览 / 编辑」开关收简为纯图标的宽度阈值。
-    static let statusBarModeLabelCollapseWidth: CGFloat = 270
     /// 置顶激活态按钮的橙色底（白图标压其上）。
     static let pinActiveBackground = Color(red: 0.96, green: 0.62, blue: 0.04)
     /// 状态栏「已保存」指示绿点。

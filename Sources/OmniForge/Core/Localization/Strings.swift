@@ -1326,8 +1326,6 @@ struct Strings: Equatable {
     /// 档位面板行高行标签（行高倍数）。
     let stickyNoteLineHeight: String
     let stickyNoteComplete: String
-    let stickyNotePreview: String
-    let stickyNoteEdit: String
     let stickyNotePreviewTooltip: String
     let stickyNoteEditTooltip: String
     let stickyNotePreviewEmpty: String

@@ -1224,8 +1224,6 @@ extension Strings {
         stickyNoteFontSizeLabel: "Size",
         stickyNoteLineHeight: "Leading",
         stickyNoteComplete: "Complete note",
-        stickyNotePreview: "Preview",
-        stickyNoteEdit: "Edit",
         stickyNotePreviewTooltip: "Preview Markdown (⌘E)",
         stickyNoteEditTooltip: "Edit source (⌘E)",
         stickyNotePreviewEmpty: "Empty note, double-click to edit",

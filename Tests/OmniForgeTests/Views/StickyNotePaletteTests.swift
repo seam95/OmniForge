@@ -103,8 +103,6 @@ final class StickyNotePaletteTests: XCTestCase {
 
     func test_markdownPreviewStrings_areNonEmptyInChineseAndEnglish() {
         for strings in [Strings.zhHans, Strings.en] {
-            XCTAssertFalse(strings.stickyNotePreview.isEmpty)
-            XCTAssertFalse(strings.stickyNoteEdit.isEmpty)
             XCTAssertFalse(strings.stickyNotePreviewTooltip.isEmpty)
             XCTAssertFalse(strings.stickyNoteEditTooltip.isEmpty)
             XCTAssertFalse(strings.stickyNotePreviewEmpty.isEmpty)

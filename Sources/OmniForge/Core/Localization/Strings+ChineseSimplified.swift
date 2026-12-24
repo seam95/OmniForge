@@ -1224,8 +1224,6 @@ extension Strings {
         stickyNoteFontSizeLabel: "字号",
         stickyNoteLineHeight: "行高",
         stickyNoteComplete: "完成便签",
-        stickyNotePreview: "预览",
-        stickyNoteEdit: "编辑",
         stickyNotePreviewTooltip: "预览 Markdown（⌘E）",
         stickyNoteEditTooltip: "编辑原文（⌘E）",
         stickyNotePreviewEmpty: "暂无内容，双击开始编辑",
