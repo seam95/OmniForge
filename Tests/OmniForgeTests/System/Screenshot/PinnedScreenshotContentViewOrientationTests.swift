@@ -43,7 +43,7 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         opaqueView.imageOpacity = 1.0
         let opaqueRep = try render(opaqueView)
         let opaqueScale = CGFloat(opaqueRep.pixelsWide) / total
-        let oPx: (CGFloat) -> Int = { Int(($0 * opaqueScale).rounded()) }
+        let oPx: (CGFloat) -> Int = { self.pixelIndex($0, scale: opaqueScale, limit: opaqueRep.pixelsWide) }
         let bottomShadow = sample(opaqueRep, x: oPx(total / 2), y: oPx(imageSize + inset + 6))
         XCTAssertGreaterThan(bottomShadow.a, 20, "默认不透明时图底外侧应有清晰柔和外阴影，got \(bottomShadow)")
         XCTAssertLessThan(bottomShadow.r, 40, "外阴影应为暗色，got \(bottomShadow)")
@@ -58,7 +58,7 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
 
         let rep = try render(view)
         let scale = CGFloat(rep.pixelsWide) / total
-        let toPx: (CGFloat) -> Int = { Int(($0 * scale).rounded()) }
+        let toPx: (CGFloat) -> Int = { self.pixelIndex($0, scale: scale, limit: rep.pixelsWide) }
 
         // getPixel 返回 premultiplied RGBA，校验内部为纯白且保持 ~25% 透明。
         let center = sample(rep, x: toPx(total / 2), y: toPx(total / 2))
@@ -97,7 +97,7 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         let lockedRep = try render(makeView(locked: true))
         let throughRep = try render(makeView(clickThrough: true))
         let scale = CGFloat(defaultRep.pixelsWide) / total
-        let toPx: (CGFloat) -> Int = { Int(($0 * scale).rounded()) }
+        let toPx: (CGFloat) -> Int = { self.pixelIndex($0, scale: scale, limit: defaultRep.pixelsWide) }
         let borderX = toPx(inset - 2.0)
 
         // 沿左边外框多点采样，校验虚线状态存在明显亮暗/透明间隙。
@@ -138,6 +138,36 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         XCTAssertNotNil(view.hitTest(NSPoint(x: inset - 2, y: 60)), "紧贴外框处应命中")
     }
 
+    func test_drawWithShadowInset_at1xBackingScale_samplesContrastBordersAccurately() throws {
+        let inset = PinnedScreenshotGeometry.shadowInset
+        let imageSize: CGFloat = 80
+        let total = imageSize + inset * 2
+        let whiteImage = try makeSolidImage(width: 80, height: 80, r: 255, g: 255, b: 255, a: 255)
+
+        let view = PinnedScreenshotContentView(frame: NSRect(x: 0, y: 0, width: total, height: total))
+        view.image = whiteImage
+        view.shadowInset = inset
+        view.imageOpacity = 0.25
+
+        let rep = try render(view, backingScale: 1)
+        let scale = CGFloat(rep.pixelsWide) / total
+        XCTAssertEqual(scale, 1, accuracy: 0.001, "应以 1x 离屏像素尺度渲染")
+        let toPx: (CGFloat) -> Int = { self.pixelIndex($0, scale: scale, limit: rep.pixelsWide) }
+
+        let center = sample(rep, x: toPx(total / 2), y: toPx(total / 2))
+        XCTAssertGreaterThan(center.a, 45, "半透明图片内部应保留可见透明度，got \(center)")
+        XCTAssertLessThan(center.a, 90, "半透明图片内部不应被阴影底色垫实，got \(center)")
+        XCTAssertGreaterThan(unpremultipliedChannel(center.r, alpha: center.a), 230, "纯白半透明图片内部应保持亮白而非灰黑，got \(center)")
+
+        let midY = toPx(total / 2)
+        let innerBorder = sample(rep, x: toPx(inset - 0.5), y: midY)
+        let outerBorder = sample(rep, x: toPx(inset - 1.5), y: midY)
+        XCTAssertGreaterThan(innerBorder.a, 150, "1x 下内层白框仍需保持清晰，got \(innerBorder)")
+        XCTAssertGreaterThan(unpremultipliedChannel(innerBorder.r, alpha: innerBorder.a), 210, "1x 下内层描边应偏亮，got \(innerBorder)")
+        XCTAssertGreaterThan(outerBorder.a, 40, "1x 下外层暗框仍需可见，got \(outerBorder)")
+        XCTAssertLessThan(unpremultipliedChannel(outerBorder.r, alpha: outerBorder.a), 120, "1x 下外层描边应偏暗，got \(outerBorder)")
+    }
+
     // MARK: - Helpers
 
     private func render(_ view: NSView) throws -> NSBitmapImageRep {
@@ -147,6 +177,33 @@ final class PinnedScreenshotContentViewOrientationTests: XCTestCase {
         }
         view.cacheDisplay(in: view.bounds, to: rep)
         return rep
+    }
+
+    private func render(_ view: NSView, backingScale: CGFloat) throws -> NSBitmapImageRep {
+        let pixelsWide = max(1, Int((view.bounds.width * backingScale).rounded()))
+        let pixelsHigh = max(1, Int((view.bounds.height * backingScale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelsWide,
+            pixelsHigh: pixelsHigh,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            struct RenderError: Error {}
+            throw RenderError()
+        }
+        rep.size = view.bounds.size
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep
+    }
+
+    private func pixelIndex(_ point: CGFloat, scale: CGFloat, limit: Int) -> Int {
+        min(max(0, Int(floor(point * scale))), limit - 1)
     }
 
     private func makeSolidImage(

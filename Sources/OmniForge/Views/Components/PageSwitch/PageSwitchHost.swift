@@ -50,6 +50,8 @@ struct PageSwitchHost<Route: Equatable, Content: View>: View {
     /// 屏障闭包由调用方负责 latest-wins：过期挂载的 proceed 会被宿主
     /// 静默忽略，不会误启动旧目标淡入。
     var onRouteMountedBarrier: (@MainActor (_ route: Route, _ proceed: @escaping @MainActor () -> Void) -> Void)? = nil
+    /// 阶段时钟注入口（测试用）：nil 时沿用真实 `Task.sleep`。
+    var phaseSleep: (@MainActor (TimeInterval) async -> Void)? = nil
     @ViewBuilder let content: (Route) -> Content
 
     enum VisualState {
@@ -82,6 +84,7 @@ struct PageSwitchHost<Route: Equatable, Content: View>: View {
         onPhaseEvent: (@MainActor (PageSwitchPhaseEvent) -> Void)? = nil,
         onDisplayedSurfaceChange: (@MainActor (Route, PageSurface) -> Void)? = nil,
         onRouteMountedBarrier: (@MainActor (_ route: Route, _ proceed: @escaping @MainActor () -> Void) -> Void)? = nil,
+        phaseSleep: (@MainActor (TimeInterval) async -> Void)? = nil,
         @ViewBuilder content: @escaping (Route) -> Content
     ) {
         self.requestedRoute = requestedRoute
@@ -92,6 +95,7 @@ struct PageSwitchHost<Route: Equatable, Content: View>: View {
         self.onPhaseEvent = onPhaseEvent
         self.onDisplayedSurfaceChange = onDisplayedSurfaceChange
         self.onRouteMountedBarrier = onRouteMountedBarrier
+        self.phaseSleep = phaseSleep
         self.content = content
         _machine = State(initialValue: PageSwitchStateMachine(initial: requestedRoute))
         _displayedSurface = State(initialValue: surface(requestedRoute))
@@ -157,7 +161,7 @@ struct PageSwitchHost<Route: Equatable, Content: View>: View {
         }
         transitionTask?.cancel()
         transitionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(motion.exitDuration * 1_000_000_000))
+            await sleepPhase(motion.exitDuration)
             guard !Task.isCancelled else { return }
             swapRoute()
         }
@@ -225,9 +229,17 @@ struct PageSwitchHost<Route: Equatable, Content: View>: View {
         }
         transitionTask?.cancel()
         transitionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(motion.enterDuration * 1_000_000_000))
+            await sleepPhase(motion.enterDuration)
             guard !Task.isCancelled else { return }
             finishEnter()
+        }
+    }
+
+    private func sleepPhase(_ duration: TimeInterval) async {
+        if let phaseSleep {
+            await phaseSleep(duration)
+        } else {
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
         }
     }
 

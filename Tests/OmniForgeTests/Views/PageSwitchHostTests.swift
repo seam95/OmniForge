@@ -94,18 +94,27 @@ final class PageSwitchHostTests: XCTestCase {
     /// 注：离屏环境 AppKit hitTest 对 SwiftUI 内容两种状态均穿透，无区分度；
     /// 事件派发路径（NSApp.sendEvent → SwiftUI 命中分发）是唯一可测通道。
     func test_hitTesting_blocksContentHitsDuringTransition() async throws {
-        let probe = try await mountHarness(initial: "a")
+        let exitGate = PhaseGate()
+        var sleepCount = 0
+        let probe = try await mountHarness(initial: "a") { _ in
+            sleepCount += 1
+            if sleepCount == 1 {
+                await exitGate.pause()
+            }
+        }
 
         // sanity：稳定态探针可接收鼠标事件。
         probe.sendMouseDownAtContentProbe()
         XCTAssertEqual(probe.contentProbeHitCount, 1, "sanity：稳定态内容探针接收事件")
 
         probe.request("b")
-        try await tick(0.02) // 退出窗口（60ms）内
+        await waitUntil { exitGate.isWaiting }
+        try await tick(0.02) // 确保 SwiftUI 已将 allowsHitTesting(false) 刷新到视图树
         probe.sendMouseDownAtContentProbe()
         let blockedDuringExit = probe.contentProbeHitCount == 1
         // 同一窗口内模拟导航点击新 route（导航区不受内容门控影响）。
         probe.request("c")
+        exitGate.release()
         await waitForIdle(probe)
 
         probe.sendMouseDownAtContentProbe()
@@ -120,16 +129,25 @@ final class PageSwitchHostTests: XCTestCase {
     // MARK: - 背景表面（SPEC §8.2.2/§8.2.3）
 
     func test_surfaceUpdatesOnlyAtSwapPoint() async throws {
-        let probe = try await mountHarness(initial: "a")
+        let exitGate = PhaseGate()
+        var sleepCount = 0
+        let probe = try await mountHarness(initial: "a") { _ in
+            sleepCount += 1
+            if sleepCount == 1 {
+                await exitGate.pause()
+            }
+        }
         XCTAssertEqual(probe.displayedSurface?.description, Color.red.description)
 
         probe.request("b")
-        try await tick(0.02) // 退出窗口内：背景仍为旧 route 表面
+        await waitUntil { exitGate.isWaiting }
+        XCTAssertEqual(probe.events, [.exitStarted], "门控暂停期间应确定处于退出阶段")
         XCTAssertEqual(
             probe.displayedSurface, Color.red,
             "旧页面可见期间背景保持不变"
         )
 
+        exitGate.release()
         await waitForIdle(probe)
         XCTAssertEqual(
             probe.displayedSurface, Color.blue,
@@ -141,10 +159,11 @@ final class PageSwitchHostTests: XCTestCase {
 
     private func mountHarness(
         initial: String,
-        reduceMotion: Bool = false
+        reduceMotion: Bool = false,
+        phaseSleep: (@MainActor (TimeInterval) async -> Void)? = nil
     ) async throws -> HostProbe {
         let probe = HostProbe(initialRoute: initial)
-        let harness = ProbeHarness(probe: probe, reduceMotion: reduceMotion)
+        let harness = ProbeHarness(probe: probe, reduceMotion: reduceMotion, phaseSleep: phaseSleep)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 580),
             styleMask: [.borderless],
@@ -161,11 +180,21 @@ final class PageSwitchHostTests: XCTestCase {
     }
 
     private func waitForIdle(_ probe: HostProbe, timeout: TimeInterval = 3) async {
+        await waitUntil(timeout: timeout, message: "状态机必须在超时内收敛到 idle") {
+            probe.isIdle
+        }
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 3,
+        message: String = "等待条件超时",
+        _ condition: @MainActor () -> Bool
+    ) async {
         let deadline = Date().addingTimeInterval(timeout)
-        while !probe.isIdle && Date() < deadline {
+        while !condition() && Date() < deadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertTrue(probe.isIdle, "状态机必须在超时内收敛到 idle")
+        XCTAssertTrue(condition(), message)
     }
 
     private func tick(_ duration: TimeInterval) async throws {
@@ -255,9 +284,43 @@ final class MountTally {
     }
 }
 
+@MainActor
+private final class PhaseGate {
+    private(set) var isWaiting = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        guard !released else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if released {
+                    continuation.resume()
+                    return
+                }
+                isWaiting = true
+                self.continuation = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.release()
+            }
+        }
+    }
+
+    func release() {
+        released = true
+        isWaiting = false
+        guard let pending = continuation else { return }
+        continuation = nil
+        pending.resume()
+    }
+}
+
 private struct ProbeHarness: View {
     @ObservedObject var probe: HostProbe
     let reduceMotion: Bool
+    let phaseSleep: (@MainActor (TimeInterval) async -> Void)?
 
     var body: some View {
         PageSwitchHost(
@@ -271,7 +334,8 @@ private struct ProbeHarness: View {
             onPhaseEvent: { event in probe.record(event) },
             onDisplayedSurfaceChange: { route, surface in
                 probe.displayDidSwap(route: route, surface: surface.background)
-            }
+            },
+            phaseSleep: phaseSleep
         ) { route in
             VStack(spacing: 0) {
                 HitProbeRepresentable { probe.recordContentProbeHit() }
