@@ -6,7 +6,7 @@ import ScreenCaptureKit
 /// ScreenCaptureKit + CGWindowList 实现的屏幕捕获客户端。
 final class ScreenCaptureKitClient: ScreenCaptureClient {
     private let preflightAccess: () -> Bool
-    /// 枚举来源；生产为 `SCShareableContent.current`，测试注入计数器。
+    /// 枚举来源；生产为仅枚举在屏窗口的 `SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)`，测试注入计数器。
     private let contentProvider: () async throws -> SCShareableContent
     /// 枚举结果缓存：TTL 内复用 + 并发单飞。
     private let contentCache: TTLResultCache<SCShareableContent>
@@ -14,7 +14,7 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
     init(
         preflightAccess: @escaping () -> Bool = { true },
         contentProvider: @escaping () async throws -> SCShareableContent = {
-            try await SCShareableContent.current
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         },
         contentCacheTTL: TimeInterval = 2.0
     ) {
@@ -28,11 +28,11 @@ final class ScreenCaptureKitClient: ScreenCaptureClient {
     /// 取消截图后 2 秒内重开，新建了遮罩窗口），则按版本号作废旧结果并最多刷新一次，
     /// 避免旧缓存漏排除新遮罩窗口导致暗化遮罩被烤进底图。
     ///
-    /// 为什么必须复用：`SCShareableContent.current` 要枚举系统全部窗口，成本随窗口数
-    /// 线性上升——本机实测 ~1.05s（3222 个窗口，其中 CursorUIViewService 2855 个），
-    /// 而真正的 `SCScreenshotManager.captureImage` 只要 ~60ms。截图会话里冻屏与
-    /// 「选区先于冻屏就绪」的实时回退各枚举一次，这 1s 就被吃两遍：用户手快时标注
-    /// 工具栏要等第二次枚举 + 捕获，凭空多出一两秒。
+    /// 为什么必须仅枚举在屏窗口并复用：全量 `SCShareableContent.current` 会扫描海量离屏
+    /// 系统窗口（本机实测 CursorUIViewService 离屏窗口达数千个，总计 4184 个，但在屏仅 24 个），
+    /// 耗时随离屏窗口线性涨至 1s+；而真正的 `SCScreenshotManager.captureImage` 只要 ~60ms。
+    /// 改为 `excludingDesktopWindows(false, onScreenWindowsOnly: true)` 跳过离屏窗口，同时保留
+    /// 桌面/壁纸与在屏遮罩窗口；再叠加 TTL 缓存与并发单飞，避免冻屏与回退重复枚举。
     private func shareableContent(excludingWindowIDs: [CGWindowID]) async throws -> SCShareableContent {
         try await Self.resolveContent(
             cache: contentCache,
@@ -188,8 +188,9 @@ extension CGImage {
 /// 带时效的结果缓存，并在生产者在飞时让后来者挂靠同一份结果（单飞）。
 /// 每次生产带单调递增版本号，供调用方发现结果过期/缺失时精确作废并单飞刷新。
 ///
-/// 用途：`SCShareableContent.current` 这类「贵且可短期复用」的系统调用。截图会话里
-/// 冻屏与实时回退会在几十毫秒内接连请求同一份枚举，各查一次就把成本翻倍。
+/// 用途：`SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)`
+/// 这类可短期复用的系统窗口枚举。截图会话里冻屏与实时回退会在几十毫秒内接连请求
+/// 同一份枚举，复用可进一步避免重复 IPC 开销。
 final class TTLResultCache<Value> {
     struct Entry {
         let value: Value

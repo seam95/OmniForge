@@ -97,7 +97,7 @@ final class SCWindowSnapProvider: WindowSnapProvider {
 
     /// - Parameters:
     ///   - windowListProvider: 自定义窗口列表来源(测试注入);
-    ///     默认读 `SCShareableContent.current.windows`（带 0.5s TTL 缓存）。
+    ///     默认读 `SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).windows`（带 0.5s TTL 缓存）。
     ///   - excludedWindowIDs: 排除的窗口 ID（遮罩与本 app 穿透窗）。
     ///   - minSnapSize: 裁切后最小边长。
     init(
@@ -199,6 +199,6 @@ final class SCWindowSnapProvider: WindowSnapProvider {
     }
 
     private static func defaultWindows() async -> [SCWindow] {
-        (try? await SCShareableContent.current.windows) ?? []
+        (try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).windows) ?? []
     }
 }

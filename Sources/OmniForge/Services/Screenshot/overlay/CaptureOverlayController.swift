@@ -331,13 +331,15 @@ final class CaptureOverlayController {
             installCancellationMonitors()
             installHoverRoutingMonitors()
 
-            // 批量显示（禁用动画避免闪烁）
+            // 批量显示（禁用动画避免闪烁），并立即 flush 确保 WindowServer 已纳入新遮罩，
+            // 避免紧随其后的后台冻屏枚举漏见遮罩而触发二次刷新。
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             for panel in overlayPanels {
                 panel.orderFront(nil)
             }
             CATransaction.commit()
+            CATransaction.flush()
 
             // 启动后立即按当前鼠标位置刷一次 hover（不依赖先收到 mouseMoved）。
             routeHover(to: NSEvent.mouseLocation)
@@ -1062,9 +1064,10 @@ extension CaptureOverlayController: SelectionViewDelegate {
     /// 一起被烤进截图——冻屏路径一直排除，回退路径此前漏传，导致「手快」与「手慢」
     /// 两条路径出图不一致（回退图边缘带绿框）。
     ///
-    /// 底层 `ScreenCaptureKitClient` 在 TTL 内复用会话内枚举结果：本机
-    /// `SCShareableContent.current` 实测 ~1.05s（3222 窗），实际捕获仅 ~60ms，
-    /// 复用后回退不再重付这一秒，标注工具栏可以立刻出。
+    /// 底层 `ScreenCaptureKitClient` 改用仅枚举在屏窗口的
+    /// `SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)`
+    /// 避开离屏系统窗口堆积（此前全量 `SCShareableContent.current` 实测 ~1.05s+），
+    /// 并在 TTL 内复用会话内枚举结果，使回退路径不再拖慢标注工具栏出现。
     private func captureRegionFallback(
         client: ScreenCaptureClient,
         rect: CGRect,
