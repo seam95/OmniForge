@@ -11,6 +11,12 @@ enum WhatsNewReleaseCatalog {
     /// 历次版本的更新内容，新版本在前
     static let releases: [WhatsNewRelease] = [
         WhatsNewRelease(
+            version: "4.7.1",
+            entries: [
+                WhatsNewEntry(type: .fixed, text: "修复截图选区完成后标注工具栏弹出延迟：仅枚举在屏可见窗口并在遮罩显示后即时提交画面，避免大量离屏系统窗口拖慢后台冻屏与触发二次刷新"),
+            ]
+        ),
+        WhatsNewRelease(
             version: "4.7.0",
             entries: [
                 WhatsNewEntry(type: .added, text: "桌面便签支持精简 Markdown 预览：状态栏新增纯图标切换按钮并支持 ⌘E 快捷键与双击切回编辑，单张记住模式且保留 ⌘Z 撤销栈，支持待办清单直接勾选回写、五色纸质色板与字号/行高联动，并自动清洗管理页与通知摘要"),
